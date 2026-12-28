@@ -3,7 +3,7 @@ which tests count as matrix tests, the merge rule, and which issue texts get the
 section. Pure functions: no network."""
 import pytest
 
-from tangentswarm import p6launch as L, statematrix as S
+from tangentswarm import tslaunch as L, statematrix as S
 
 TS = 'tangentcode/tangentswarm'
 METH = 'tangentcode/methodology'

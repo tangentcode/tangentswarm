@@ -210,7 +210,7 @@ class Board:
     @property
     def swarm_flow(self):
         """True for a board without staging whose flow the swarm runs (Project 6 today): the
-        MERGE-READY merge (p6merge), the Backlog pull and the no-AI launch (p6launch)."""
+        MERGE-READY merge (p6merge), the Backlog pull and the no-AI launch (tslaunch)."""
         return not self.staging and self.flow == FLOW_SWARM
 
     @property
@@ -597,7 +597,7 @@ def legacy_brief(repo, name, briefs=None):
     """True when the swarm wrote a worker brief for the tree named <repo name>.<slug>. It is the
     record of a worker tree that the swarm made before it wrote the marker (tangentswarm #538);
     a tree made by hand has no brief. Two kinds of brief count:
-      - the launch brief <window code>-<PR>-<slug>.md (p6launch);
+      - the launch brief <window code>-<PR>-<slug>.md (tslaunch);
       - the idle sweep's brief sweep-<repo name>-<PR>.md (sweep.write_brief; Codex on PR #556:
         a PR that the sweep adopted has no launch brief). Its name has no slug, so its text is
         read: its title names the repo (owner/name) and its first line the branch."""

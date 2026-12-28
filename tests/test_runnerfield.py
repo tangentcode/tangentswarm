@@ -106,7 +106,7 @@ def test_ensure_makes_only_the_missing_fields(tmp_path):
 # -- the launchers ----------------------------------------------------------------------------
 
 def test_a_project_6_launch_sets_tmux_and_the_window_on_both_cards(tmp_path, monkeypatch):
-    from test_p6launch import World, SLUG
+    from test_tslaunch import World, SLUG
     B6 = board.for_repo(TS)
     monkeypatch.setenv('SWARM_RUNNER_FIELDS_CACHE', str(tmp_path / 'f.json'))
     g = Gql()

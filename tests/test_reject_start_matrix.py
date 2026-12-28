@@ -16,7 +16,7 @@ full) and the labels at the head of Ready are not read here, so those cells are 
 """
 import pytest
 
-from tangentswarm import board, boardflow, p6launch, tick
+from tangentswarm import board, boardflow, tslaunch, tick
 from tangentswarm import webhook as W
 from test_webhook import P6, _move, _node_fake, p6_move_fake
 
@@ -47,8 +47,8 @@ def world(monkeypatch, tmp_path, repo, live=False, col=IP, state='OPEN', worker=
     ex._g['gql'] = gql
     ex.launched = []
     monkeypatch.setattr(boardflow, 'has_worker', lambda r, n, branch: live if worker is None else worker)
-    monkeypatch.setattr(p6launch, 'in_flight', lambda *a, **k: set(in_flight))
-    monkeypatch.setattr(p6launch, 'queue_pr', lambda r, n, title, brief, **kw: ex.launched.append((r, n, brief)))
+    monkeypatch.setattr(tslaunch, 'in_flight', lambda *a, **k: set(in_flight))
+    monkeypatch.setattr(tslaunch, 'queue_pr', lambda r, n, title, brief, **kw: ex.launched.append((r, n, brief)))
     return ex, host
 
 
@@ -90,9 +90,9 @@ def test_reject_start_matrix(monkeypatch, tmp_path, cell, kind, repo, live, col,
 
 
 def test_p4_reject_with_no_worker_wakes_and_starts_nothing(monkeypatch):
-    """Project 4: the platform's relay (Flow.hand_off) starts its own worker; no p6launch."""
+    """Project 4: the platform's relay (Flow.hand_off) starts its own worker; no tslaunch."""
     launched = []
-    monkeypatch.setattr(p6launch, 'queue_pr', lambda *a, **k: launched.append(a))
+    monkeypatch.setattr(tslaunch, 'queue_pr', lambda *a, **k: launched.append(a))
     ex = _node_fake('PullRequest')
     ex.give = lambda n, text: (ex.relays.append((n, text)) or (False, 'no worker'))
     ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
@@ -179,7 +179,7 @@ def test_a_failed_launch_records_nothing_wakes_and_a_replay_starts_it(monkeypatc
         if len(calls) == 1:
             raise OSError('spool full')
         ex.launched.append((r, n, brief))
-    monkeypatch.setattr(p6launch, 'queue_pr', boom)
+    monkeypatch.setattr(tslaunch, 'queue_pr', boom)
     ex.run(at('reject', TS))
     assert ex.launched == [] and len(ex.wakes) == 1
     assert any('start for the rework failed' in d for d in ex.done)

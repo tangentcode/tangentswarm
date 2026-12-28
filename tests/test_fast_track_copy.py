@@ -217,10 +217,10 @@ def test_a_failed_label_write_leaves_the_setup_pending_for_the_retry(briefs):
 
 # -- the Project 6 launcher --------------------------------------------------------------
 
-def test_the_p6_launcher_copies_fast_track_read_just_before_the_write(tmp_path):
+def test_the_tslauncher_copies_fast_track_read_just_before_the_write(tmp_path):
     """Class 1: the label is added to the issue after the launcher's first read of the issue;
     the copy reads the issue again, so the PR still gets it."""
-    from test_p6launch import TS, World
+    from test_tslaunch import TS, World
     w = World(tmp_path, labels=['bug'])
     sh = w.sh
 
@@ -235,8 +235,8 @@ def test_the_p6_launcher_copies_fast_track_read_just_before_the_write(tmp_path):
     assert 'label fast-track on PR #108' in notes
 
 
-def test_the_p6_launcher_puts_no_fast_track_on_a_normal_issues_pr(tmp_path):
-    from test_p6launch import World
+def test_the_tslauncher_puts_no_fast_track_on_a_normal_issues_pr(tmp_path):
+    from test_tslaunch import World
     w = World(tmp_path)
     w.launcher(check_agent=lambda a: None).run()
     assert not [a for a in w.gh if a[:3] == ['gh', 'api', '-X']]

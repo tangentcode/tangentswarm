@@ -25,7 +25,7 @@ def stats(n, repo=TS):
 
 def test_a_pr_whose_only_ask_was_worker_posted_counts_one_round_to_pass():
     s = eventdb.store()
-    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(7, TS, 'claude', 'tslaunch', now=T0)
     # the worker posted "@codex review" itself: ask() saw it on GitHub and logged no round
     CR.result(7, 'a' * 40, 'clean', 'Codex clean', store=s, now=T0 + H, repo=TS)
     assert stats(7)['rounds_to_pass'] == 1
@@ -35,7 +35,7 @@ def test_a_pr_whose_only_ask_was_worker_posted_counts_one_round_to_pass():
 
 def test_a_logged_ask_and_a_worker_posted_ask_both_count():
     s = eventdb.store()
-    W.log_start(8, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(8, TS, 'claude', 'tslaunch', now=T0)
     CR.log_round(8, 'a' * 40, 'swarm-webhook', store=s, now=T0 + H, repo=TS)       # the swarm's ask
     CR.result(8, 'a' * 40, 'findings', '1 open Codex thread(s)', store=s, now=T0 + H, repo=TS)
     CR.result(8, 'b' * 40, 'clean', 'Codex clean', store=s, now=T0 + 2 * H, repo=TS)  # the worker's ask
@@ -69,7 +69,7 @@ def test_two_result_writers_at_once_log_one_round():
 
 def test_a_result_of_a_methodology_pr_does_not_count_for_the_tangentswarm_pr_with_the_same_number():
     s = eventdb.store()
-    W.log_start(11, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(11, TS, 'claude', 'tslaunch', now=T0)
     CR.log_round(11, 'a' * 40, 'swarm-webhook', store=s, now=T0 + H, repo=TS)
     CR.result(11, 'a' * 40, 'findings', '1 open Codex thread(s)', store=s, now=T0 + H, repo=TS)
     # methodology #11 with the same head: a clean pass there is not a pass of tangentswarm #11
@@ -85,7 +85,7 @@ def test_a_result_of_a_methodology_pr_does_not_count_for_the_tangentswarm_pr_wit
 
 def test_an_old_result_row_with_no_repo_still_counts_by_its_head():
     s = eventdb.store()
-    W.log_start(12, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(12, TS, 'claude', 'tslaunch', now=T0)
     CR.log_round(12, 'a' * 40, 'swarm-webhook', store=s, now=T0 + H, repo=TS)
     s.add_event('codex', CR.RESULT, action='clean', pr=12, notes=['Codex clean'],
                 detail={'head': 'a' * 40, 'status': 'clean', 'detail': ''}, now=T0 + H)

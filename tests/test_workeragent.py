@@ -156,7 +156,7 @@ def test_the_report_per_agent():
     s = eventdb.store()
     h = 3600
     # #1 Claude: 2 rounds, the second passes; Auto Review 2 h after its worker start; merged
-    W.log_start(1, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(1, TS, 'claude', 'tslaunch', now=T0)
     codexrounds.log_round(1, 'a1', 'w', store=s, now=T0 + h, repo=TS)
     codexrounds.result(1, 'a1', 'findings', store=s, now=T0 + h, repo=TS)
     codexrounds.log_round(1, 'a2', 'w', store=s, now=T0 + 2 * h, repo=TS)
@@ -165,8 +165,8 @@ def test_the_report_per_agent():
     move(s, 1, board.AUTO_REVIEW, T0 + 2 * h)
     # #2 Muse: the draft waits 3 h on a memory hold, its worker starts at T0+3h; one Needs Input,
     # Auto Review at T0+9h (6 h after the start), then back to In Progress (reworked); 1 round, clean
-    W.log_start(2, TS, 'muse', 'p6launch', now=T0 + 3 * h)
-    W.log_start(2, TS, 'muse', 'p6launch', now=T0 + 4 * h)  # a later restart: the first start counts
+    W.log_start(2, TS, 'muse', 'tslaunch', now=T0 + 3 * h)
+    W.log_start(2, TS, 'muse', 'tslaunch', now=T0 + 4 * h)  # a later restart: the first start counts
     W.log_start(2, PLAT, 'claude', 'launcher', now=T0)       # platform #2: not tangentswarm #2's
     move(s, 2, board.IN_PROGRESS, T0)
     move(s, 2, board.NEEDS_INPUT, T0 + h)
@@ -177,7 +177,7 @@ def test_the_report_per_agent():
     codexrounds.result(2, 'b1', 'clean', store=s, now=T0 + 6 * h, repo=TS)
     # #3: labelled agent:gemini, but its start row says Muse ran it (the row decides); closed
     # unmerged (abandoned); in Auto Review only before its start: time unknown
-    W.log_start(3, TS, 'muse', 'p6launch', now=T0 + 2 * h)
+    W.log_start(3, TS, 'muse', 'tslaunch', now=T0 + 2 * h)
     move(s, 3, board.AUTO_REVIEW, T0 + h)
     # #4 (two agent labels) and #5 (no label, opened by hand) and #6 (a held draft) have no start
     # row: no worker ran for them, so they are in no agent's totals
@@ -276,9 +276,9 @@ def test_every_move_card_call_passes_the_pr_number():
 
 
 def test_log_start_writes_one_row():
-    W.log_start(7, TS, 'muse', 'p6launch', now=T0)
+    W.log_start(7, TS, 'muse', 'tslaunch', now=T0)
     rows = eventdb.store().rows(f"event='{W.START}'")
-    assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(7, TS, 'muse', 'p6launch')]
+    assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(7, TS, 'muse', 'tslaunch')]
 
 
 # -- tangentswarm #275: a send-back from Human Review or Ready counts as rework -------------------
@@ -291,11 +291,11 @@ def sendback(store, n, kind, at, repo=TS, error=None):
 @pytest.mark.parametrize('kind', ['reject', 'sendback'])  # Human Review -> In Progress; Ready -> In Progress
 def test_a_send_back_row_counts_the_pr_as_reworked_once(kind):
     s = eventdb.store()
-    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(7, TS, 'claude', 'tslaunch', now=T0)
     move(s, 7, board.AUTO_REVIEW, T0 + 10)
     sendback(s, 7, kind, T0 + 20)
     sendback(s, 7, kind, T0 + 20)  # a duplicate webhook delivery: still one reworked PR
-    W.log_start(8, TS, 'claude', 'p6launch', now=T0)  # no send-back: not reworked
+    W.log_start(8, TS, 'claude', 'tslaunch', now=T0)  # no send-back: not reworked
     move(s, 8, board.AUTO_REVIEW, T0 + 10)
     lines = W.report([(TS, pr(7)), (TS, pr(8))], W.event_rows(s))
     assert [(x['agent'], x['started'], x['reworked']) for x in lines] == [('claude', 2, 1)]
@@ -305,14 +305,14 @@ def test_a_send_back_with_no_auto_review_move_row_still_counts():
     """The card reached Human Review or Ready without a move_card row (a hand move): the send-back
     alone shows the rework."""
     s = eventdb.store()
-    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(7, TS, 'claude', 'tslaunch', now=T0)
     sendback(s, 7, 'reject', T0 + 20)
     assert W.pr_stats(pr(7), TS, W.event_rows(s))['reworked'] is True
 
 
 def test_a_send_back_of_another_repo_is_not_this_prs():
     s = eventdb.store()
-    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    W.log_start(7, TS, 'claude', 'tslaunch', now=T0)
     sendback(s, 7, 'reject', T0 + 20, repo='tangentcode/methodology')  # methodology #7
     sendback(s, 7, 'sendback', T0 + 20, repo=None)  # no repo: platform's, not tangentswarm #7
     assert W.pr_stats(pr(7), TS, W.event_rows(s))['reworked'] is False

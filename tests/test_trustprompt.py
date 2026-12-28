@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from tangentswarm import agents, alerts, launches, p6launch as L, panewatch as PW, slots, stuck
+from tangentswarm import agents, alerts, launches, tslaunch as L, panewatch as PW, slots, stuck
 from tangentswarm import swarm_parking as sp, trustprompt as T
-from test_p6launch import SLUG, World
+from test_tslaunch import SLUG, World
 
 FIX = Path(__file__).parent / 'fixtures'
 RAW = agents.strip_ansi((FIX / 'claude_trust_2_1_346.ansi').read_text())

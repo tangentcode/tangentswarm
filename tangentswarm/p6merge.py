@@ -62,9 +62,9 @@ step is reported and the rest go on):
     too); the next Backlog issues of every swarm-flow board in the cross-board order
     (board.cross_board_key, tangentswarm #355: the methodology board first, then fast-track
     issues of other boards, then regular ones; board.pick_key inside each) are each queued as
-    one Project 6 launch (p6launch, tangentswarm #98: branch, draft PR, cards, brief,
+    one Project 6 launch (tslaunch, tangentswarm #98: branch, draft PR, cards, brief,
     worktree, window and Claude, with no AI). Triage is never read, so tickets made from
-    proposals stay there. A launch that fails is one MethBot exception (p6launch.execute).
+    proposals stay there. A launch that fails is one MethBot exception (tslaunch.execute).
     The same pull also runs after a park or worker exit and on swarm-promoted's tick
     (tangentswarm #282: backlog_pull, pull_all), one pull at a time under the pull lock.
 
@@ -917,7 +917,7 @@ class P6Merge:
         if b is None or not b.swarm_flow:  # tangentswarm #220: a manager board launches its own workers
             return self.note(f"Backlog pull: {self.repo} is not on a board that runs the swarm flow: none pulled")
         after = {'repo': self.repo, 'pr': self.n, 'head': self.head}
-        launch = self._launch or (lambda i: p6launch_queue(i, after))
+        launch = self._launch or (lambda i: tslaunch_queue(i, after))
         res = backlog_pull(b, self.gql, live=self._live or (lambda: live_workers(exclude=self.finished(pr))),
                            inflight=self._inflight, backlog=self._backlog, launch=launch)
         self.note(res['note'])
@@ -926,10 +926,10 @@ class P6Merge:
         return []
 
 
-def p6launch_queue(i, after=None):
-    from . import p6launch
+def tslaunch_queue(i, after=None):
+    from . import tslaunch
     # tangentswarm #420: by 'pull', so a failed launch with no merge still tells MethBot
-    return p6launch.queue(i['repo'], i['number'], i.get('title') or '', after=after or {}, by='pull')
+    return tslaunch.queue(i['repo'], i['number'], i.get('title') or '', after=after or {}, by='pull')
 
 
 # -- the Backlog pull: after a merge, after a park or worker exit, and on the daemon tick
@@ -1008,7 +1008,7 @@ def finishing():
 def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lock_wait=PULL_LOCK_WAIT,
                  lock_path=None, host=None, backoff=None, failed=None):
     """The Project 6 Backlog pull of board b: free = p6cap.headroom (tangentswarm #317): LIVE_TARGET
-    - live workers - launches still queued or held (p6launch.in_flight), and no more than the
+    - live workers - launches still queued or held (tslaunch.in_flight), and no more than the
     memory and the load of the host admit (host: the host state function, tests); the next free Backlog issues in pick order (not
     one already queued) are each queued as one Project 6 launch (tangentswarm #98). The daemon
     runs each launch in its own process, so this does not wait for a Claude to start.
@@ -1019,26 +1019,26 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
     The launch itself checks the cap again (p6cap), so a slot taken meanwhile holds it.
 
     tangentswarm #420: an issue whose launch failed is not picked until its backoff passes
-    (backoff: {(repo, n)}, default p6launch.backing_off, read right before the picks), and
-    the note says how many launches failed in the last p6launch.FAIL_WINDOW s (failed: the
-    count function, default p6launch.failed_since). Before, a launch that failed each time
+    (backoff: {(repo, n)}, default tslaunch.backing_off, read right before the picks), and
+    the note says how many launches failed in the last tslaunch.FAIL_WINDOW s (failed: the
+    count function, default tslaunch.failed_since). Before, a launch that failed each time
     was queued again every pull, and the note said only "queued launches".
 
     Returns {pulled: [repo#n], failed: [str], note: str, ran: bool}; ran is False when the
     lock was busy (another pull runs) or the live count could not be read."""
-    from . import p6launch
+    from . import tslaunch
     live = live or (lambda: live_workers(exclude=finishing()))
-    inflight = inflight or p6launch.in_flight
-    launch = launch or p6launch_queue
-    backoff = backoff or p6launch.backing_off
-    failed = failed or p6launch.failed_since
+    inflight = inflight or tslaunch.in_flight
+    launch = launch or tslaunch_queue
+    backoff = backoff or tslaunch.backing_off
+    failed = failed or tslaunch.failed_since
 
     def fails_note():
         try:
             k = int(failed())
         except Exception as e:  # the note only: the pull goes on
             return f" (failed launches not counted: {type(e).__name__})"
-        return f" ({k} failed in the last {p6launch.FAIL_WINDOW // 60} min)" if k else ''
+        return f" ({k} failed in the last {tslaunch.FAIL_WINDOW // 60} min)" if k else ''
     res = {'pulled': [], 'failed': [], 'note': '', 'ran': False}
     with p6cap.slot(timeout=lock_wait, path=lock_path or pull_lock_path()) as got:
         if not got:

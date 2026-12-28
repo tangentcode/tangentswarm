@@ -6,7 +6,7 @@ import pytest
 
 from conftest import _git
 from test_launcher import Run, gate
-from test_p6launch import TS, World
+from test_tslaunch import TS, World
 from tangentswarm import board, flow, launcher, slots, stophook, webhook, worker_mcp
 
 P4, B6 = board.DEFAULT, board.for_repo(TS)

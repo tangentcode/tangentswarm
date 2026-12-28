@@ -33,7 +33,7 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          platform PR while the platform start hold is on, #286; not a PR
                          that the idle sweep records as waiting for a worker slot or whose
                          launch it queued, until the wait passes SWARM_SWEEP_WAIT_MAX_HOURS, #610;
-                         nor a PR whose own launch (a rework start) waits in the p6launch held
+                         nor a PR whose own launch (a rework start) waits in the tslaunch held
                          queue or the spool, within that limit, #688)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
@@ -785,15 +785,15 @@ def sweep_waits(now, failed=None):
 
 
 def pr_launch_waits(now, failed=None):
-    """p6launch.pr_launches(now), or an empty set when it cannot be read (the PRs are then
-    checked as usual; the error goes in failed['p6launch'])."""
-    from . import p6launch
+    """tslaunch.pr_launches(now), or an empty set when it cannot be read (the PRs are then
+    checked as usual; the error goes in failed['tslaunch'])."""
+    from . import tslaunch
     try:
-        return p6launch.pr_launches(now)
+        return tslaunch.pr_launches(now)
     except Exception as e:
         if failed is None:
             raise
-        failed['p6launch'] = f"{type(e).__name__}: {str(e)[:200]}"
+        failed['tslaunch'] = f"{type(e).__name__}: {str(e)[:200]}"
         return set()
 
 
@@ -825,8 +825,8 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     # an In Progress PR that waits for a Claude (unstarted, or a queued revive: tangentswarm #101)
     hold_prs = {(boardcache.REPO, n) for n in slots.waiting(st=st)}
     # tangentswarm #388: a Project 6 PR whose first start the worker gate held waits for its start
-    from . import p6launch
-    hold_prs |= p6launch.held_prs()
+    from . import tslaunch
+    hold_prs |= tslaunch.held_prs()
     # tangentswarm #610: a PR that the sweep queues for a free worker slot, or whose launch it
     # queued, is a queue, not a fault (sweep.waiting_prs; a wait past the sweep's limit counts again)
     hold_prs |= sweep_waits(now, failed)

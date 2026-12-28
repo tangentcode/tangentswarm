@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, board, needsinput as NI, p6launch, parking
+from tangentswarm import alerts, board, needsinput as NI, tslaunch, parking
 from tangentswarm import webhook as W
 
 P, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
@@ -159,7 +159,7 @@ def test_tell_coordinator_tells_minbot_for_a_platform_pr(wake, posts):
     (payload, url), = posts['sent']
     assert url == str(wake[0])
     assert (payload['kind'], payload['repo'], payload['pr'], payload['head']) == ('exception', P, 73, HEAD)
-    assert not list(p6launch.pending_dir().glob('*.json'))
+    assert not list(tslaunch.pending_dir().glob('*.json'))
     assert parking.tell_coordinator(P, 73, 'park-not-ready', 'why', head_fn=lambda r, n: HEAD)[0]
     assert len(posts['sent']) == 1  # class 5: once per repo, PR, head and key
 
@@ -168,10 +168,10 @@ def test_a_failed_tell_to_minbot_is_kept_and_sent_by_the_retry(wake, posts):  # 
     posts['ok'] = False
     ok, note = parking.tell_coordinator(P, 73, 'k', 'why', head_fn=lambda r, n: HEAD)
     assert ok and note.startswith('kept for minbot') and 'the POST to minbot failed' in note
-    kept = [json.loads(p.read_text()) for p in p6launch.pending_dir().glob('*.json')]
+    kept = [json.loads(p.read_text()) for p in tslaunch.pending_dir().glob('*.json')]
     assert [(x['repo'], x['pr'], x['key']) for x in kept] == [(P, 73, 'k')]
     posts['ok'] = True
-    assert p6launch.retry_pending(head_fn=lambda r, n: HEAD) == (1, 0)
+    assert tslaunch.retry_pending(head_fn=lambda r, n: HEAD) == (1, 0)
     assert posts['sent'][-1][0]['repo'] == P and posts['sent'][-1][1] == str(wake[0])
 
 
@@ -179,7 +179,7 @@ def test_with_no_wake_url_tell_coordinator_tells_nobody_and_keeps_nothing(wake, 
     wake[0].unlink()
     ok, note = parking.tell_coordinator(P, 73, 'k', 'why', head_fn=lambda r, n: HEAD)
     assert ok and 'has no board owner bot: nobody is told' in note and posts['sent'] == []
-    assert not list(p6launch.pending_dir().glob('*.json'))
+    assert not list(tslaunch.pending_dir().glob('*.json'))
     assert 'has no board owner bot' in alerts.tell_owner_bot('exception', P, 73, head=HEAD, reason='why')
 
 

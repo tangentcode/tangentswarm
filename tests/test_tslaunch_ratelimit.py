@@ -4,9 +4,9 @@ import time
 
 import pytest
 
-from tangentswarm import gqlmeter, p6launch as L
+from tangentswarm import gqlmeter, tslaunch as L
 
-from test_p6launch import METH, SLUG, TITLE, TS, World
+from test_tslaunch import METH, SLUG, TITLE, TS, World
 
 KEY = f'{TS}#98'
 

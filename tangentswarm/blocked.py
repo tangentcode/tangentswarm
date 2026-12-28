@@ -805,10 +805,10 @@ def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, 
                launch_pr=None):
     """A Project 6 PR: a live or parked Claude (slots.revive_p6) gets the line; a refused send
     raises (retried: never a second worker beside one that exists). With no worker at all,
-    read right before the start, p6launch starts one on the PR's branch for the issue it
+    read right before the start, tslaunch starts one on the PR's branch for the issue it
     closes, with a brief that points at the launch brief. A PR that closes no issue of its repo
     gets a launch keyed by the PR (tangentswarm #474; launch_pr(repo, n): for tests)."""
-    from . import blockers, p6launch, slots
+    from . import blockers, tslaunch, slots
     branch = item.get('headRefName') or slots.gh_pr_branch(repo, n)  # a failed read raises: retried
     if not branch:
         raise RuntimeError(f"{repo}#{n}: its head branch is not known: no worker started")
@@ -825,22 +825,22 @@ def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, 
     if not issues:
         if launch_pr is not None:
             return launch_pr(repo, n)
-        if (repo, int(n)) in p6launch.spooled():
+        if (repo, int(n)) in tslaunch.spooled():
             return f"a launch of PR {repo}#{n} is on its way already"
         from . import noissue
         path = write_brief(repo, n, branch, item.get('url') or '', issues, text, no_issue=noissue.exempt(item))
-        p6launch.queue_pr(repo, n, f"PR #{n}", str(path), by=p6launch.UNBLOCKED)
-        return f"no worker and no issue of {repo} closed: p6launch of PR {repo}#{n} queued with brief {path}"
+        tslaunch.queue_pr(repo, n, f"PR #{n}", str(path), by=tslaunch.UNBLOCKED)
+        return f"no worker and no issue of {repo} closed: tslaunch of PR {repo}#{n} queued with brief {path}"
     i, title = issues[0]
     # Codex on PR #468: a removal by hand overrides only the blockers open now; the launch-time
     # check still holds the launch for any other (a new one). A lift overrides none (all closed).
     allow = (opened or (lambda r, x: blockers.open_blockers(r, x, max_age=0)))(repo, i) if manual else []
     if launch is None:
-        if (repo, int(i)) in p6launch.spooled():
+        if (repo, int(i)) in tslaunch.spooled():
             return f"a launch of {repo}#{i} is on its way already"
         path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
-        p6launch.queue(repo, i, title, brief=str(path), by=p6launch.UNBLOCKED, allow=allow)
-        return f"no worker: p6launch of {repo}#{i} queued with brief {path}"
+        tslaunch.queue(repo, i, title, brief=str(path), by=tslaunch.UNBLOCKED, allow=allow)
+        return f"no worker: tslaunch of {repo}#{i} queued with brief {path}"
     return launch(repo, i, title, allow)
 
 

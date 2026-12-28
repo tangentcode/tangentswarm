@@ -49,7 +49,7 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 | Send a worker an instruction | `tmux send-keys` | covered: `tell_agent`, `send_keys` |
 | Park an idle worker (save the last screen and session id, close the window) and resume it with `claude --resume` | by hand / swarm scripts | partly covered: `tell_agent` resumes a parked worker before it types. There is no park tool. |
 | Kill a hung window or test process | `tmux kill-window`, `kill PID` | missing, by design: `swarm-mcp` has no kill tools. |
-| Launch a worker on a ticket | swarm launcher (p6launch) and manual retries | partly covered: `start_agent` starts an agent in its own worktree, with no brief, card or PR. |
+| Launch a worker on a ticket | swarm launcher (tslaunch) and manual retries | partly covered: `start_agent` starts an agent in its own worktree, with no brief, card or PR. |
 
 ## Git and worktrees
 | Operation | How it's done now | MCP? |

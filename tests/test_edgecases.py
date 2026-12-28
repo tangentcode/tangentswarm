@@ -3,7 +3,7 @@ self-review step, the P0/P1 class line of each Codex relay, and the round flag o
 No network: the PR reads and the event DB are fakes."""
 import pytest
 
-from tangentswarm import advance as A, codexrounds as CR, edgecases as E, eventdb, launcher as L, p6launch, \
+from tangentswarm import advance as A, codexrounds as CR, edgecases as E, eventdb, launcher as L, tslaunch, \
     runners, slots, status_api as S, webhook as W
 
 from test_status_api import Env, node
@@ -34,7 +34,7 @@ def pr_with(*threads):
 # -- the brief ---------------------------------------------------------------------------------
 
 def test_every_item_is_in_the_project_6_brief_with_a_test_rule():
-    text = p6launch.brief_text(TS, 583, 'Cut rounds', 'cut', 685, '/wt', spec='The spec.')
+    text = tslaunch.brief_text(TS, 583, 'Cut rounds', 'cut', 685, '/wt', spec='The spec.')
     assert '## Edge-case checklist (required)' in text and 'add a test for each item' in text
     for name, rule in E.ITEMS:
         assert f'{name}: {rule}' in text

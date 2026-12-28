@@ -372,12 +372,15 @@ def workflow(st, repo, n, path, action, now):
     (lambda st, ie: st.add_event('launcher', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('slots', 'resume', action='done', pr=1, repo=PL, now=NOW), 'dev'),
     # Codex P2 on #676: a worker start of every launcher (workeragent.log_start), and their launch rows
-    (lambda st, ie: st.add_event('p6launch', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('tslaunch', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('cursor', 'worker-start', action='cursor', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('some-new-launcher', 'worker-start', action='x', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('tslaunch', 'tslaunch', action='launched', pr=1, repo=PL, now=NOW), 'dev'),
+    # tangentswarm #905: a row from before the rename
     (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='launched', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='held', pr=1, repo=PL, now=NOW), ''),
-    (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='failed', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: st.add_event('tslaunch', 'tslaunch', action='held', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: st.add_event('tslaunch', 'tslaunch', action='failed', pr=1, repo=PL, now=NOW), ''),
     (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, error='UnknownModel', now=NOW), ''),
     (lambda st, ie: st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW), ''),   # maybe only queued

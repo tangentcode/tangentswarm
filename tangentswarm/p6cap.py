@@ -1,13 +1,13 @@
 """The Project 6 worker cap: one source of truth for every launch path (tangentswarm #285).
 
 Before, only the Backlog pull after a merge (p6merge.pull) read the cap, so a direct launch
-(swarm-p6-launch, a spool 'p6launch' request from swarmbot or the idle sweep) or a resume
+(swarm-tslaunch, a spool 'tslaunch' request from swarmbot or the idle sweep) or a resume
 of a parked worker could start a worker over it (2026-12-07: 7 to 8 live against 4).
 
 Now every start of a Project 6 worker checks the cap here, under one lock:
-  - a launch: P6Launcher.run (every launch path goes through it). Over the cap, the launch
-    is kept in the held queue (p6launch.hold) and nothing is made; swarm-promoted queues it
-    again when a slot is free (p6launch.retry_held).
+  - a launch: TSLauncher.run (every launch path goes through it). Over the cap, the launch
+    is kept in the held queue (tslaunch.hold) and nothing is made; swarm-promoted queues it
+    again when a slot is free (tslaunch.retry_held).
   - a resume: parking._wake of a Project 6 worktree. Over the cap, the wake is held, and
     parking.retry_held tries it again.
   - an agent start: worktrees.spawn_agent (the swarm-mcp start_agent tool and

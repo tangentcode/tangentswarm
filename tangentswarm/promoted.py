@@ -546,7 +546,7 @@ class Promoter:
             self.retry_ready_asks()
         if go:
             self.retry_failed_asks()
-        self.retry_p6launch()
+        self.retry_tslaunch()
         self.retry_ready_wakes()
         if go:
             self.retry_blocked()
@@ -729,27 +729,27 @@ class Promoter:
             say(f"drain during the rate-limit pause: {type(e).__name__}: {str(e)[:160]}")
         return []
 
-    def retry_p6launch(self, now=None, retry=None):
-        """Every p6launch.RETRY_EVERY s: send again the MethBot exceptions of Project 6
+    def retry_tslaunch(self, now=None, retry=None):
+        """Every tslaunch.RETRY_EVERY s: send again the MethBot exceptions of Project 6
         launches whose POST failed (Codex on PR #108). Never raises."""
-        from . import p6launch
+        from . import tslaunch
         now = time.time() if now is None else now
-        if now - self.p6_retry_at < p6launch.RETRY_EVERY:
+        if now - self.p6_retry_at < tslaunch.RETRY_EVERY:
             return
         self.p6_retry_at = now
         try:
-            sent, left = (retry or p6launch.retry_pending)()
+            sent, left = (retry or tslaunch.retry_pending)()
             if sent or left:
-                say(f"p6launch: {sent} kept owner bot exception(s) sent, {left} still kept")
+                say(f"tslaunch: {sent} kept owner bot exception(s) sent, {left} still kept")
         except Exception as e:
-            say(f"p6launch retry: {type(e).__name__}: {e}")
+            say(f"tslaunch retry: {type(e).__name__}: {e}")
 
     def retry_ready_wakes(self, now=None, retry=None):
-        """Every p6launch.RETRY_EVERY s: send again the Ready wakes of boards with their own
+        """Every tslaunch.RETRY_EVERY s: send again the Ready wakes of boards with their own
         owner bot whose POST failed (tangentswarm #220, Codex on PR #276). Never raises."""
-        from . import p6launch, readywake
+        from . import tslaunch, readywake
         now = time.time() if now is None else now
-        if now - getattr(self, 'ready_retry_at', 0.0) < p6launch.RETRY_EVERY:
+        if now - getattr(self, 'ready_retry_at', 0.0) < tslaunch.RETRY_EVERY:
             return
         self.ready_retry_at = now
         try:
@@ -791,21 +791,21 @@ class Promoter:
 
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
-        cap held (p6launch.retry_held), while a slot is free. Never raises."""
-        from . import p6launch
+        cap held (tslaunch.retry_held), while a slot is free. Never raises."""
+        from . import tslaunch
         now = time.time() if now is None else now
         if now - getattr(self, 'p6_held_at', 0.0) < every:
             return
         self.p6_held_at = now
         try:
-            if retry is None and not p6launch.held():
+            if retry is None and not tslaunch.held():
                 return
             if retry is None:  # tangentswarm #311: the labels are read again just before the order is used
-                p6launch.retry_held(out=lambda line: say(f"p6launch: {line}"), fresh=p6launch.read_pick)
+                tslaunch.retry_held(out=lambda line: say(f"tslaunch: {line}"), fresh=tslaunch.read_pick)
             else:
-                retry(out=lambda line: say(f"p6launch: {line}"))
+                retry(out=lambda line: say(f"tslaunch: {line}"))
         except Exception as e:
-            say(f"p6launch held: {type(e).__name__}: {e}")
+            say(f"tslaunch held: {type(e).__name__}: {e}")
 
     def p6_pull(self, now=None, pull=None, live=None, thread=True, live_every=15):
         """tangentswarm #282: the Project 6 Backlog pull outside a merge, in a thread of its own

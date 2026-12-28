@@ -3,7 +3,7 @@ which undid the swarm's draft. The webhook makes such a PR a draft again at once
 texts forbid the step. Fakes only: no network."""
 import pytest
 
-from tangentswarm import board, draftq, gatechecks, gqlmeter, launches, p6launch, webhook as W, worker_mcp
+from tangentswarm import board, draftq, gatechecks, gqlmeter, launches, tslaunch, webhook as W, worker_mcp
 from test_sweep_gone import Fake as GoneFake, HEAD, bounce, card, record, requeue
 
 PLATFORM = 'tangentcode/platform'
@@ -229,5 +229,5 @@ def test_every_worker_text_forbids_the_ready_mark_while_it_waits(tmp_path):
     f = tmp_path / 'b.md'
     f.write_text('x')
     assert rule in launches.brief_line(str(f))
-    assert rule in p6launch.brief_text(TS, 878, 't', 'b', 879, '/wt')
+    assert rule in tslaunch.brief_text(TS, 878, 't', 'b', 879, '/wt')
     assert 'never mark the PR ready' in ' '.join(worker_mcp.INSTRUCTIONS.split())

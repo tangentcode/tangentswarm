@@ -418,7 +418,7 @@ def test_the_sweep_card_and_brief_of_a_dependabot_pr(monkeypatch):
 
 
 def test_the_unblock_and_rework_briefs_of_a_dependabot_pr(monkeypatch, tmp_path):
-    from tangentswarm.p6launch import CLOSING_RULE
+    from tangentswarm.tslaunch import CLOSING_RULE
     monkeypatch.setattr(brief, 'BRIEF_DIR', str(tmp_path))
     bump = blocked.write_brief(TS, 81, 'dependabot/npm/qs', '', [], 'go on', no_issue=True).read_text()
     person = blocked.write_brief(TS, 82, 'b82', '', [], 'go on').read_text()

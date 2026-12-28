@@ -2,9 +2,9 @@
 Every GitHub, git, tmux and Claude call is a fake: no network in these tests."""
 import pytest
 
-from tangentswarm import p6launch as L
+from tangentswarm import tslaunch as L
 
-from test_p6launch import METH, SLUG, TITLE, TS, World
+from test_tslaunch import METH, SLUG, TITLE, TS, World
 
 
 def refusing(name, branch):

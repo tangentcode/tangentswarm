@@ -18,7 +18,7 @@ Two checks:
                for Project 6) skip a blocked issue. They read through the cache (TTL s,
                keyed by owner/repo#n), because GitHub quota is short: only the issues that
                could be picked are read, and only when a slot is free.
-  launch time  launcher.Launcher.launch and p6launch.P6Launcher.run read again (max_age 0)
+  launch time  launcher.Launcher.launch and tslaunch.TSLauncher.run read again (max_age 0)
                right before anything is made, and raise Blocked (nothing made; the issue
                stays in Backlog). So a blocker added after the pick still holds the launch.
 

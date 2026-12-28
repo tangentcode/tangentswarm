@@ -3,8 +3,8 @@ brief's method, so the worker does not stop on a rebase-or-merge menu."""
 import pytest
 
 from tangentswarm import board, launcher, slots, updaterule as U
-from tangentswarm import p6launch as L
-from test_p6launch import TS
+from tangentswarm import tslaunch as L
+from test_tslaunch import TS
 
 # The prompt of the incident (platform #1109, methodology #420).
 INCIDENT = ("Your branch currently conflicts with main. Please rebase onto origin/main, run your targeted "

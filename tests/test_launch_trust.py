@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import agents, launches, p6launch as L, parking, slots, swarm_parking as sp, trust
-from test_p6launch import SLUG, World
+from tangentswarm import agents, launches, tslaunch as L, parking, slots, swarm_parking as sp, trust
+from test_tslaunch import SLUG, World
 
 FIX = Path(__file__).parent / 'fixtures'
 TRUST_SCREEN = agents.strip_ansi((FIX / 'claude_trust.ansi').read_text())
@@ -106,7 +106,7 @@ def test_swarm_launch_uses_the_real_pretrust_by_default(tmp_path, monkeypatch):
 
 
 class StartSP:
-    """swarm_parking as p6launch.start_claude uses it: the order of its calls is kept."""
+    """swarm_parking as tslaunch.start_claude uses it: the order of its calls is kept."""
 
     def __init__(self, monkeypatch, order, trust_result=None):
         import contextlib

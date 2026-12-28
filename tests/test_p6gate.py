@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from tangentswarm import launches, p6cap, p6launch as L, p6merge as M, parking
+from tangentswarm import launches, p6cap, tslaunch as L, p6merge as M, parking
 
-from test_p6launch import TS, World
+from test_tslaunch import TS, World
 from test_p6pull import B6, ISSUES
 from test_parking import FakeHost, FakeSP, parked_ops
 

@@ -485,12 +485,12 @@ the launch tries again. Each answer is a `trust-prompt` row in the events DB.
 
 The swarm's own launch paths do the same (#549): `swarm_parking.pretrust(worktree)` runs
 before the launch line is typed by `swarm-launch` (`launches.start_scoped`), the Project 6
-launch (`p6launch.start_claude`), `swarm-resume`, `swarm-revive` and a wake of a parked
+launch (`tslaunch.start_claude`), `swarm-resume`, `swarm-revive` and a wake of a parked
 worker. A worker that still stops on the trust prompt is a failed launch:
 `swarm_parking.wait_ready` fails at once with "agent is on the trust_prompt screen", and
 `launches.send_brief` sends one alert for that launch. The brief is kept for a retry. The
 platform launcher keeps it in the unstarted record (`slots.brief_pending`). The Project 6
-launch keeps the worker's pane and scope in `p6launch-brief-pending.json` (keyed by
+launch keeps the worker's pane and scope in `tslaunch-brief-pending.json` (keyed by
 `owner/repo#PR`), and the next run of that launch sends only the brief line to that worker.
 
 Any remaining first-run or blocking screen is reported by name as `blocked: {kind, lines,
@@ -1143,7 +1143,7 @@ memory that the kernel can free: the file cache (`active_file` and `inactive_fil
 A worker is Claude unless an issue label picks another agent. The labels are exactly `agent:muse`,
 `agent:gemini` and `agent:claude` (Michal confirmed them on 2026-12-07); `agent:claude` is allowed
 and picks the default. Two agent labels, or an `agent:<name>` the swarm does not know, refuse
-the launch. The Project 6 launcher (`p6launch`) starts the picked agent in its own scope with the
+the launch. The Project 6 launcher (`tslaunch`) starts the picked agent in its own scope with the
 same brief; the platform launcher starts Claude only and refuses any other agent label. A cloud
 launch (tangentswarm #188) records its worker as `cursor`, and `cursor_workers.start` writes its
 `worker-start` row once the Cursor agent is launched. Before it
@@ -1313,7 +1313,7 @@ window_code = { "tangentcode/platform" = "mn", "tangentcode/minavo.app" = "mnv" 
   `board.for_repo` gives the part of a repo. A command that takes a board number
   (`--promote-board 4`, `--ready-sweep 4`) runs on each part that it serves.
 - A repo of the flow part gets what a `[[boards]]` repo gets: the Backlog pull and the no-AI
-  launch (`p6launch`), the MinBot pass from Auto Review, the CI gate and the plain Ready merge
+  launch (`tslaunch`), the MinBot pass from Auto Review, the CI gate and the plain Ready merge
   (`swarm-ready-merge`). Its coordinator and exception bot is minbot, as for platform.
 - The layout is per repo: the plain checkout is `~/ver/<repo name>` and each worker tree is
   `~/ver/<repo name>.<slug>` (`~/ver/minavo.app.<slug>`). The first launch clones a missing
@@ -1750,7 +1750,7 @@ The board card shows the label, as it shows every label of the PR.
   (tangentswarm #623); a PR in Blocked goes to In Progress, and a PR in In
   Progress stays there, and either way its worker gets the work back at once (tangentswarm
   #465): its live or parked Claude gets one line, and a PR with no worker gets a new one
-  (platform: the relay start; Project 6: a p6launch of the issue it closes). This runs once
+  (platform: the relay start; Project 6: a tslaunch of the issue it closes). This runs once
   per lift. A PR in Needs Input stays with its worker; a PR in a merge column (or with no
   card) wakes the board's owner bot (or swarmbot) to final-check and merge.
 - A person who removes the `blocked` label by hand lifts the hold too (tangentswarm #465):
@@ -1985,7 +1985,7 @@ A methodology ticket is not labeled fast-track: it is first because of its board
 `board.cross_board_key` is the rule (`board.pick_key` inside each step). The Backlog pull
 (`p6merge.pull_all`) reads every swarm-flow board and fills the free slots in this order in
 ONE pull; before, the board listed first in config.toml took every free slot. The held
-launches (`p6launch.retry_held`) start in the same order. When the methodology board
+launches (`tslaunch.retry_held`) start in the same order. When the methodology board
 cannot be read, nothing is pulled in that pass; another board that cannot be read is
 skipped with one line. Slow-track tickets still come after all others. The board number is
 `methodology_board` in config.toml, a number or `"owner/number"` (not set: no board goes first).
@@ -2261,7 +2261,7 @@ changes the limit. A carried clean result (same patch, tangentswarm #162) is not
 Fewer rounds (tangentswarm #583, `edgecases.py`). The weekly Codex-rounds review found that most
 rounds came from four cases that the brief did not name. So:
 
-- Every worker brief (`p6launch.brief_text`, `launcher.brief_text`) has a required
+- Every worker brief (`tslaunch.brief_text`, `launcher.brief_text`) has a required
   "Edge-case checklist" section: failure and rollback, stale or out-of-order events, existing
   or legacy state, and concurrent callers. The worker adds a test for each item that applies.
 - The brief tells the worker to review its own diff against the checklist before the first
@@ -2402,12 +2402,14 @@ A held start logs the reason in plain words, for example `MemAvailable 1400 MB (
 (the force launcher's `cap=lambda: None`) can only add a hold; it never bypasses the gate.
 Under one lock, held across the check and the start:
 
-- a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
-  `p6launch` request) at the cap makes nothing. It goes to the held queue
-  (`p6launch-held.json`), and swarm-promoted queues it again when a slot is free. The held
+- a launch (`TSLauncher.run`: the pull, the idle sweep, `swarm-tslaunch` and any spool
+  `tslaunch` request) at the cap makes nothing. It goes to the held queue
+  (`tslaunch-held.json`), and swarm-promoted queues it again when a slot is free. The held
   queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
   time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
   before the order is used. A held launch counts as in flight for the pull.
+  `tslaunch` was named `p6launch` before tangentswarm #905. The first read takes over the old
+  `p6launch-*` state files (`tslaunch.state_file`), and a spool request with the old op still runs.
 - a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
 - `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
 
@@ -2486,7 +2488,7 @@ Claude on its branch, no parked session, no worker on its way, no activity for 2
 no hold (Needs Input, Blocked, or a `blocked` label). Each pick gets a worker with
 the brief `~/var/briefs/sweep-<repo>-<PR>.md`: finish the work, or pre-check the PR and mark
 it ready. Platform starts go through the cascade's start retry; Project 6 starts go through
-`p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
+`tslaunch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
 one `GAVE_UP` line names it. At most 2 starts per sweep.
 
 A parked session is not a live worker (tangentswarm #547). A card that the rules above pick
@@ -2518,7 +2520,7 @@ The sweep records its waits in `sweep.json` (tangentswarm #610): a pick that wai
 worker slot (the `waits:` line in the cascade log), and a pick whose worker start it queued.
 The sanity check reads them: such a PR is a queue, not a fault, so it gets no `no-live-claude`
 incident. A slot wait counts while the last sweeps saw it; a queued start counts while its
-`p6launch` request is in flight. A wait older than `SWARM_SWEEP_WAIT_MAX_HOURS` (24) counts no
+`tslaunch` request is in flight. A wait older than `SWARM_SWEEP_WAIT_MAX_HOURS` (24) counts no
 more, and the sanity check reports the PR again. The `waits:` lines stay in the cascade log.
 
 Before the picks, the sweep records a park for each worker window whose Claude exited by

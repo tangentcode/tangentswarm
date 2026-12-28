@@ -7,7 +7,7 @@ import pytest
 
 from tangentswarm import board, eventdb, p6merge as M, readymerge as R, slots, webhook as W
 
-import test_p6launch as TL
+import test_tslaunch as TL
 import test_p6merge as TM
 import test_readymerge as TR
 

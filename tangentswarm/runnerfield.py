@@ -9,7 +9,7 @@ filled from the swarm's own record at launch.
           cloud agent, the agent's page.
 
 The launchers set both fields on the issue card and the PR card (launcher.Launcher for
-Project 4, p6launch.P6Launcher for Project 6). A board with no such field is skipped with a
+Project 4, tslaunch.TSLauncher for Project 6). A board with no such field is skipped with a
 note: the launch never fails for a missing field. The swarm's own record (slots.json, the
 'cursor' records of cursor_workers) stays the source the steps read; the fields show it on
 the board.

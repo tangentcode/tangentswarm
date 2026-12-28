@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from tangentswarm import board, brief, mergecleanup as C, p6launch, p6merge, slots, worktrees
+from tangentswarm import board, brief, mergecleanup as C, tslaunch, p6merge, slots, worktrees
 from tangentswarm.worktrees import WorktreeError
 
 from test_mergecleanup import World, gone
@@ -187,7 +187,7 @@ def test_a_launch_marks_the_tree_it_starts_its_worker_in(w, monkeypatch):
     marker that owner() found to be the issue's) starts a worker there: it is a worker tree."""
     path = by_hand(w, 'tangentswarm', 'feat')
     monkeypatch.setattr(worktrees, 'ensure_worktree', lambda name, branch, adopt=False: {'path': path, 'source': 'existing'})
-    run = p6launch.P6Launcher(TS, 538, 'title')
+    run = tslaunch.TSLauncher(TS, 538, 'title')
     assert str(run.worktree('feat')) == path and board.is_marked(path)
     assert str(run.worktree('feat')) == path and board.is_marked(path)  # safe to run again
 

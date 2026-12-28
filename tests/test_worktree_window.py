@@ -6,7 +6,7 @@ import contextlib
 
 import pytest
 
-from tangentswarm import launches, p6launch, swarm_parking as sp
+from tangentswarm import launches, tslaunch, swarm_parking as sp
 
 WT = '/home/u/ver/platform.storage-meter-refresh'
 
@@ -83,7 +83,7 @@ def test_launch_passes_the_worktree_window_to_swarm_start_scoped():
 
 
 def test_a_project6_start_uses_the_worktrees_window(monkeypatch):
-    """p6launch.start_claude: the start lock, the live check and the shell are on the window
+    """tslaunch.start_claude: the start lock, the live check and the shell are on the window
     that already has its pane in the worktree."""
     host, asked = object(), []
     monkeypatch.setattr(sp, 'Host', lambda: host)
@@ -95,5 +95,5 @@ def test_a_project6_start_uses_the_worktrees_window(monkeypatch):
     monkeypatch.setattr(sp, 'flocked', busy)
     monkeypatch.setattr(sp, 'resume_lock', lambda window: window)
     with pytest.raises(RuntimeError, match='another start of old-window is running'):
-        p6launch.start_claude('swarm-404-x', WT, '/b.md')
+        tslaunch.start_claude('swarm-404-x', WT, '/b.md')
     assert asked == [(host, WT, 'swarm-404-x')]

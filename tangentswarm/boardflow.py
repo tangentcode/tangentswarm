@@ -18,7 +18,7 @@ move is the approval, whoever made it (Michal or a bot such as minbot, tangentsw
 
 tangentswarm #220: the per-board flow switch (Board.flow). Both flows get this MinBot pass and
 its label routing. A "swarm" board also gets the MERGE-READY merge, the Backlog pull and the
-no-AI launch (p6merge, p6launch); a "manager" board gets none of them: its manager bot merges
+no-AI launch (p6merge, tslaunch); a "manager" board gets none of them: its manager bot merges
 from Ready and launches its own workers, and the sanity check raises no no-live-claude for it.
 On every board a human-review issue stays in Triage until Michal moves it (board.triage_hold).
 
@@ -250,7 +250,7 @@ def rework_reason(n, repo, b, card, d):
     base = b.base_for(repo)
     if d.get('mergeable') == 'CONFLICTING':
         # Codex on PR #423: mergeable is against the PR's own base, which may be the branch of
-        # the PR it builds on (p6launch: a dependency base), not the board's base
+        # the PR it builds on (tslaunch: a dependency base), not the board's base
         own = d.get('baseRefName') or base
         return 'conflict', f"conflicts with {own} (GitHub mergeable)", conflict_text(repo, n, head, own)
     stack = stacked.problem(d, base=base)
@@ -344,7 +344,7 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_
     """tangentswarm #474 (methodology #350): the PR went back to In Progress for rework. When
     it has no worker at all (no live Claude, no parked session: read now, after the move), no
     relay can reach one, so a worker is started on the PR itself, keyed by the PR
-    (p6launch.queue_pr), with a brief that holds the relay text: what to fix. Once per repo,
+    (tslaunch.queue_pr), with a brief that holds the relay text: what to fix. Once per repo,
     PR, head and reason (a state key, set only after the launch was queued); no second launch
     while one is in flight. Only on a board that runs the swarm flow (a manager board starts
     its own workers). Never raises: a failed start is one line, and the idle sweep is the
@@ -364,7 +364,7 @@ def rework_start(adv, repo, n, branch, head, kind, text, why, url='', no_issue=F
     of the PR is in the spool), 'worker' (it has a live Claude or a parked session), 'off' (not
     a swarm-flow repo), 'no-branch' or 'failed'. tangentswarm #691: the webhook relays wake
     swarmbot only when no worker is there and none was started (status not in STARTED)."""
-    from . import p6launch, tick
+    from . import tslaunch, tick
     try:
         if not board.is_flow_repo(repo):
             return 'off', None
@@ -376,12 +376,12 @@ def rework_start(adv, repo, n, branch, head, kind, text, why, url='', no_issue=F
             return 'started-before', None
         if has_worker(repo, n, branch):  # it gets the relay (kept: parking.retry_held sends it)
             return 'worker', None
-        if (repo, int(n)) in p6launch.in_flight():
+        if (repo, int(n)) in tslaunch.in_flight():
             return 'in-flight', _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
         path = rework_brief(repo, n, branch, url, text, why, no_issue=no_issue, by=by)
-        p6launch.queue_pr(repo, n, f"PR #{n}", str(path))
+        tslaunch.queue_pr(repo, n, f"PR #{n}", str(path))
         state.mark(key)
-        status, note = 'queued', f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
+        status, note = 'queued', f"{repo}#{n}: no worker to resume: tslaunch of PR #{n} queued with brief {path}"
     except Exception as e:
         status, note = 'failed', (f"{repo}#{n}: the worker start for the rework failed ({type(e).__name__}: "
                                   f"{str(e)[:160]}); the idle sweep starts one later")
@@ -395,7 +395,7 @@ def rework_brief(repo, n, branch, url, text, why, no_issue=False, by='The MinBot
     no_issue (tangentswarm #576): a Dependabot PR, which needs no closing link."""
     from pathlib import Path
     from . import brief, noissue, sweep
-    from .p6launch import CLOSING_RULE
+    from .tslaunch import CLOSING_RULE
     if no_issue:
         CLOSING_RULE = noissue.BRIEF_RULE
     original = sweep.original_brief({'repo': repo, 'n': int(n)})

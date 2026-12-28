@@ -2596,8 +2596,8 @@ class Executor:
             return self.note(f"would {mode} the worker session of {self.repo}#{n}")
         parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
         if mode == 'wake':
-            from . import p6launch
-            rec = p6launch.held_pr(self.repo, n)
+            from . import tslaunch
+            rec = tslaunch.held_pr(self.repo, n)
             if rec:  # tangentswarm #388: no session was ever started, so a wake could never fire
                 return self.note(f"{self.repo}#{n}: no wake: its first start is held ({rec.get('why')}); "
                                  "the held launch starts its worker when a slot is free")

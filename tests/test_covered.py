@@ -556,8 +556,8 @@ def test_the_project_6_pull_starts_an_answered_issue(monkeypatch, tmp_path):
 # -- the launchers ---------------------------------------------------------------------------------
 
 def test_a_covered_project_6_issue_makes_nothing_and_drops_its_held_record(tmp_path, monkeypatch):
-    from test_p6launch import World
-    from tangentswarm import p6launch as L
+    from test_tslaunch import World
+    from tangentswarm import tslaunch as L
     gh = Gh({PTW: [pr(90, '', [closes(98, TS)])]})
     monkeypatch.setattr(C, '_gh', gh)
     dropped = []
@@ -570,7 +570,7 @@ def test_a_covered_project_6_issue_makes_nothing_and_drops_its_held_record(tmp_p
 
 
 def test_project_6_execute_logs_a_covered_issue_and_tells_methbot_nothing(tmp_path, monkeypatch):
-    from tangentswarm import eventdb, p6launch as L
+    from tangentswarm import eventdb, tslaunch as L
 
     class Lz:
         agent = None
@@ -583,7 +583,7 @@ def test_project_6_execute_logs_a_covered_issue_and_tells_methbot_nothing(tmp_pa
     told = []
     res = L.execute({'repo': TS, 'issue': 98, 'title': 't'}, launcher=Lz, tell=lambda x: told.append(x) or True)
     assert res['ok'] and 'may already have a PR' in res['covered'] and told == []
-    assert [r['action'] for r in eventdb.store().rows("source='p6launch'")] == ['covered']
+    assert [r['action'] for r in eventdb.store().rows("source='tslaunch'")] == ['covered']
 
 
 def test_a_covered_platform_issue_makes_nothing(tmp_path, monkeypatch):

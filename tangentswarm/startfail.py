@@ -74,9 +74,9 @@ def is_worktree_error(text):
 
 def cause_key(repo, pr, branch, text):
     """The id of an error, the same for each PR that it stops: the PR's branch, worktree and
-    window names are left out, and numbers and shas too (p6launch.fingerprint). Of a
+    window names are left out, and numbers and shas too (tslaunch.fingerprint). Of a
     WorktreeError only the first line counts: the list of dirty files under it can change."""
-    from .p6launch import fingerprint
+    from .tslaunch import fingerprint
     if is_worktree_error(text):
         text = text.strip().split('\n')[0]
     if branch:
