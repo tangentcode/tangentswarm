@@ -68,7 +68,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, localcfg, negation
+from . import board, fetchretry, localcfg, negation
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json'))).parent
@@ -110,7 +110,10 @@ def say(line, out=None):
 
 
 def git(cwd, *args, timeout=120):
-    r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+    def run():
+        return subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+    # tangentswarm #916: a fetch that lost a ref-lock race to another worktree runs again
+    r = fetchretry.process(run) if args[0] == 'fetch' else run()
     return r.returncode, (r.stdout or '').strip()
 
 

@@ -48,7 +48,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, localcfg
+from . import board, fetchretry, localcfg
 
 HOME = Path.home()
 REPO = localcfg.MAIN_REPO
@@ -387,7 +387,8 @@ def merge_on_main(commit, n, git=None):
     git = git or run
     if git('merge-base', '--is-ancestor', commit, 'origin/main').returncode == 0:
         return True
-    if git('fetch', '-q', 'origin', 'main').returncode != 0:
+    # tangentswarm #916: a fetch that lost a ref-lock race to another worktree runs again
+    if fetchretry.process(lambda: git('fetch', '-q', 'origin', 'main')).returncode != 0:
         return None
     r = git('merge-base', '--is-ancestor', commit, 'origin/main')
     return r.returncode == 0 if r.returncode in (0, 1) else None

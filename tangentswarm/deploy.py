@@ -11,9 +11,10 @@ runs `python -m tangentswarm.deploy run --sha SHA`. It is not inside any swarm u
 restart of swarm-webhook or swarm-promoted cannot kill it. One deploy runs at a time (LOCK).
 
 The run, on the live checkout ($SWARM_FLOW_LIVE, default ~/ver/tangentswarm.flow-live):
-  1. git fetch origin main. The target is origin/main; it must contain the merged sha. When
-     the live HEAD already contains the target: nothing to do. A live checkout with local
-     changes is never touched (a failure, reported).
+  1. git fetch origin main (again after a ref-lock race: fetchretry, #916). The target is
+     origin/main; it must contain the merged sha. When the live HEAD already contains the
+     target: nothing to do. A live checkout with local changes is never touched (a failure,
+     reported).
   2. The test suite runs on the target in a scratch worktree (git worktree add --detach),
      not in the live checkout, so the services keep the old code. It runs with no service
      setting and with the non-default TEST_KNOBS (#360, #321). A failure: no deploy,
@@ -68,7 +69,7 @@ import uuid
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import localcfg
+from . import fetchretry, localcfg
 
 REPO = localcfg.SWARM_REPO
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
@@ -497,7 +498,9 @@ class Deploy:
         return row
 
     def steps(self, row):
-        rc, out = self.git('fetch', '--quiet', 'origin', 'main', timeout=120)
+        # tangentswarm #916: another worktree's fetch can hold or move origin/main at the same time
+        rc, out = fetchretry.retry(lambda: self.git('fetch', '--quiet', 'origin', 'main', timeout=120),
+                                   lambda r: r[1] if r[0] else '', self.sleep)
         if rc:
             raise RuntimeError(f"git fetch failed: {out[-300:]}")
         target, prev = self.rev('FETCH_HEAD'), self.rev('HEAD')

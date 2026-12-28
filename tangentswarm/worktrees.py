@@ -42,7 +42,7 @@ from contextlib import contextmanager
 
 import yaml
 
-from . import registry, tmux, trust
+from . import fetchretry, registry, tmux, trust
 
 CONFIG_FILE = '.swarm.yaml'
 CONFIG_KEYS = ('symlink', 'copy')
@@ -87,9 +87,12 @@ def _git_env():
 
 
 def git(args, cwd, check=True, timeout=GIT_TIMEOUT):
+    def run():
+        return subprocess.run(['git', *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, env=_git_env(), timeout=timeout)
     try:
-        r = subprocess.run(['git', *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, env=_git_env(), timeout=timeout)
+        # tangentswarm #916: a fetch that lost a ref-lock race to another worktree runs again
+        r = fetchretry.process(run) if args[0] == 'fetch' else run()
     except subprocess.TimeoutExpired:
         raise WorktreeError(f"git {' '.join(args)} timed out after {timeout}s in {cwd}")
     if check and r.returncode != 0:

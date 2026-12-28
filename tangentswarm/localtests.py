@@ -52,6 +52,7 @@ import time
 import uuid
 
 from . import config
+from . import fetchretry
 from . import localcfg
 from . import suiteprogress
 from . import testpg
@@ -1081,20 +1082,29 @@ def _link_venv(link: Path, target: Path | None) -> None:
         link.symlink_to(target)
 
 
+def _fetch(src: Path, log_fp, *refs: str) -> subprocess.CompletedProcess:
+    """git fetch origin [refs] in the shared clone src, with its output in the run's log. A fetch
+    that lost a ref-lock race to another worktree runs again (tangentswarm #916)."""
+    def run():
+        r = subprocess.run(['git', '-C', str(src), 'fetch', 'origin', *refs],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        log_fp.write(r.stdout)
+        log_fp.flush()
+        return r
+    return fetchretry.process(run)
+
+
 def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
     src = checkout(repo)
     wt = worktree(repo)
     has = subprocess.run(['git', '-C', str(src), 'cat-file', '-e', f'{head}^{{commit}}'],
                          capture_output=True)
     if has.returncode != 0:
-        fetch_args = ['git', '-C', str(src), 'fetch', 'origin'] + ([branch] if branch else [])
-        r = subprocess.run(fetch_args, stdout=log_fp, stderr=subprocess.STDOUT)
+        r = _fetch(src, log_fp, *([branch] if branch else []))
         if r.returncode != 0:
-            subprocess.run(['git', '-C', str(src), 'fetch', 'origin'],
-                           stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+            _fetch(src, log_fp).check_returncode()
     # Keep origin/main fresh for the merge base of scripts/affected-tests.
-    subprocess.run(['git', '-C', str(src), 'fetch', 'origin', 'main'],
-                   stdout=log_fp, stderr=subprocess.STDOUT)
+    _fetch(src, log_fp, 'main')
     if not (wt / '.git').exists():
         wt.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['git', '-C', str(src), 'worktree', 'add', '--detach', str(wt), head],
