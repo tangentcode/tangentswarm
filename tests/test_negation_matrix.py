@@ -66,6 +66,33 @@ REAL = [
     'Open questions: none\n\nWaiting on your decision.',
     '- blockers: none\n- need a decision on the port',
 ]
+# Codex on #887: the whole list that the negation governs is negated, in any order.
+NEGATED += [f'I do not need {objects} before I continue.' for objects in (
+    'a decision from Michal or your approval', 'a decision or your approval from Michal', 'your approval',
+    "Michal's approval", 'your approval or a decision from Michal', 'a decision from you or Michal',
+    'a decision, an answer, or your approval', 'a decision on the port or your approval',
+    'a decision from Michal on the port or your approval', 'a decision and your approval',
+    'a decision from Michal, nor do I need your approval', 'a decision or want your input',
+    'a decision or have to wait for your approval', 'Michal', 'Michal to confirm the port',
+    'a decision or for Michal to confirm the port', 'a decision from Michal or\nyour approval',
+    'a decision on A and B from Michal or your approval', 'a decision from Michal/you or your approval',
+    'a decision from **Michal** or **your approval**', 'a decision from Michal or your approval of the port')]
+NEGATED += ['I am not waiting for Michal before I go on.', 'No decision from Michal is needed before I go on.',
+            'The PR needs neither a decision from Michal nor your approval before I continue.',
+            'I need no decision from Michal or your approval before I go on.']
+# ... but a new clause or a new ask after such a list is not.
+REAL += [f'I do not need a decision from Michal {rest} before I continue.' for rest in (
+    'but I need your approval', 'and I need your approval', 'and need your approval', 'or MethBot. I need your approval')]
+# These ask only with the "... before I continue" of WAITING_RE; ASK_RE has no words for them.
+WAITS = [f'I do not need a decision from Michal {rest} before I continue.' for rest in (
+    'and Michal must confirm the port', 'or you, and Michal must confirm the port', 'and your approval is needed',
+    'while your approval is open', ', Michal must confirm the port')]
+WAITS += ['I have no input from you and your decision is needed before I go on.',
+          'Blockers: no\nYour approval before I go on.', 'Blockers: no\nMichal, confirm the port before I go on.',
+          'There is no answer from Michal, so your approval is needed before I go on.']
+REAL += ['I do not need Michal to confirm whilst Step 2 needs your decision.',
+         'I do not need a decision or your approval on A while B needs your decision.',
+         'I need your approval before I go on.']
 # Codex on #887: a real ask after a negated one counts, whatever joins the two.
 JOINS = ['while', 'whereas', 'though', 'although', 'but', 'and', 'yet', 'since', 'because', 'as', 'when', 'once', 'if',
          'except that', 'even though', 'now that', 'given that', 'whilst', '-', '(', ',', ';', '.', '']
@@ -111,6 +138,12 @@ def test_a_real_ask_still_asks(text):
         assert stophook.WAITING_RE.search(t) and stophook.looks_like_asking(t)
         assert qc.question_part(t, stophook.WAITING_RE)
         assert not qc.asks_nothing(t)
+
+
+@pytest.mark.parametrize('text', WAITS)
+def test_a_real_wait_after_a_negated_list_goes_to_needs_input(wt, tmp_path, text):
+    line, calls = stop(wt, tmp_path, text, board.IN_PROGRESS)
+    assert 'Moved the card to Needs Input' in line and calls
 
 
 @pytest.mark.parametrize('join', JOINS)

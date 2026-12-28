@@ -14,6 +14,8 @@ the text asks: a question must not get lost.
 """
 import re
 
+from . import localcfg
+
 _NOT = r"(?:\bnot|\bcannot|\w+n['\u2019]t|\b(?:do|does|did|is|are|was|were|wo|would|should)nt|\bnever|\bno\s+longer)"
 _AUX = r"(?:do|does|did|am|is|are|was|were|will|would|should|have|has|had|be|been)"
 _ADV = (r"(?:yet|currently|actually|really|still|now|even|also|any\s+longer|any\s*more|at\s+all|strictly|"
@@ -43,30 +45,83 @@ _EMPHASIS_RE = re.compile(r"[*_`]+")
 # A line break that ends the sentence: before an empty line, a list item, or a capital letter
 # ("Blockers: none" / "Need a decision on the port."). Before a small letter the line only wraps.
 _BREAK_RE = re.compile(r"\n(?=[ \t]*(?:\n|[^a-z\s]))")
-# The words after a negated ask that belong to it: "(a decision) or approval", "on the port from
-# Michal (before I go on)", "on whether ...". Only these are skipped with it. Every later ask is
-# judged by its own negation, whatever word joins it ("while the API needs your decision", Codex
-# on #887): a list of the words that end a clause is never complete, and a gap in it loses an ask.
-_ABOUT = r"\s+(?:on|about|for|regarding|as\s+to)"
-_OBJECT_RE = re.compile(
-    r"(?:\s+or\s+(?:an?\s+|your\s+)?(?:decision|answer|choice|approval|go-ahead|ok|input)\b)?"
-    r"(?:(?:" + _ABOUT + _FEW + r"{1,6}?)?\s+from\s+\w+)?"
-    r"(?:" + _ABOUT + r"\s+(?:whether|which\s+(?:one|option|way|of))\b)?", re.I)
+# What a negated "need" (want, wait for) or a "no" governs: a list of things and people, in any
+# order and number: "a decision from Michal or your approval (before I go on)", "Michal to confirm
+# the port", "on whether ...". An ask that starts in this list is negated with it (Codex on #887:
+# "or your approval before I continue" came after "from Michal"). A list item must be followed by
+# a word that keeps it an object (_THEN): in "and Michal must confirm ..." a new clause starts, so
+# that asks. Every ask after the list is judged by its own negation, whatever word joins it
+# ("while the API needs your decision"): a list of the words that end a clause is never complete.
+_ABOUT = r"\s+(?:on|of|about|for|regarding|as\s+to)"
+_THING = (r"(?:(?:an?|any|the|your|further|other|more|explicit|final|new|separate|human|\w+['\u2019]s)\s+){0,3}"
+          r"(?:decisions?|answers?|choice|approval|go-ahead|ok|okay|input|call|pick|confirmation|reply|response|"
+          r"feedback|review|sign-off|permission|guidance|help)\b")
+_PERSON = r"(?:" + localcfg.HUMAN_RE + r"|you|any(?:one|body)|some(?:one|body)|the\s+owner|\w+bot)\b(?!['\u2019])"
+_ON = r"(?:\s+(?!(?:needs?|waiting|please|let|your?|" + localcfg.HUMAN_RE + r")\b)" + _WORD + r"){1,6}?"
+_THEN = (r"(?=\s*(?:[.?!;,)/]|$)|\s+(?:before|from|on|of|about|for|regarding|as\s+to|or|nor|and|to|at|in|here|now|yet|"
+         r"either|any\s*more|today|first|again)\b{more})")
+_NEED_RE = re.compile(r"\b(?:needs?|wants?|requires?|(?:wait|waits|waiting)\s+(?:for|on))(?=\s)", re.I)
+_NO_RE = re.compile(r"\b(?:no|neither)(?=\s)", re.I)
+
+
+def _objects(more=''):
+    """The regex of the list that a negated word governs. more: what else may follow an item."""
+    then = _THEN.replace('{more}', more)
+
+    def items(then):
+        return r"(?:for\s+)?(?:" + _THING + r"|" + _PERSON + r")" + then + r"(?:\s+to" + _ON + then + r")?"
+    item = items(then)
+    verb = (r"(?:(?:(?:do|does|did|am|is|are)\s+(?:i|we|it)\s+)?(?:(?:to|have|be|am|is)\s+){0,2}"
+            r"(?:needs?|wants?|requires?|(?:wait|waiting)\s+(?:for|on))\s+)?")  # "or wait for ...", never after "and"
+    # after "and", "your approval is needed" is a new clause, also after a "no"
+    join = (r"(?:\s*,?\s+n?or\s+" + verb + r"|\s*/\s*)" + item +
+            r"|\s*,?\s+and(?:/or)?\s+" + items(_THEN.replace('{more}', '')) +
+            r"|\s*,\s+" + item + r"(?=\s*,|\s+(?:n?or|and)\b)")
+    return re.compile(r"\s+" + item + r"(?:(?:" + _ABOUT + _ON + r"(?:\s+(?:and|or)" + _ON + r")?)?(?:" + join + r"|\s+from\s+" + _PERSON + then +
+                      r"|" + _ABOUT + r"\s+(?:whether|which\s+(?:one|option|way|of))\b))*", re.I)
+
+
+_OBJECTS_RE = _objects()
+_NO_OBJECTS_RE = _objects(r"|\s+(?:(?:is|are|was|were)\s+)?(?:needed|required|necessary)\b")  # "no decision is needed"
 _REACH = 200  # how far back a negation can stand
+
+
+def _lead(text, at, before):
+    """The words of the same sentence before text[at], with no emphasis marks."""
+    lead = (before + text[:at + 1])[-_REACH:]
+    return _EMPHASIS_RE.sub('', _BREAK_RE.split(lead)[-1][:-1])
+
+
+def _negates(rx, word, lead):
+    if rx is _VERB_RE and word[:1].isupper() and not word[:2].isupper():
+        return False  # a capital starts a new sentence, also when its line break was flattened
+    return bool(rx.search(lead)) and not _TWICE_RE.search(lead)
 
 
 def negated(m, before=''):
     """True when the text before match m (of an Asks pattern) negates it. before: the text that
     stands before the searched text (the line that wraps into it)."""
     kind = m.lastgroup
-    if kind not in ('verb', 'noun'):
-        return False
-    said = m.group(kind)
-    if kind == 'verb' and said[:1].isupper() and not said[:2].isupper():
-        return False  # a capital starts a new sentence, also when its line break was flattened
-    lead = (before + m.string[:m.start(kind) + 1])[-_REACH:]
-    lead = _EMPHASIS_RE.sub('', _BREAK_RE.split(lead)[-1][:-1])
-    return bool((_VERB_RE if kind == 'verb' else _NOUN_RE).search(lead)) and not _TWICE_RE.search(lead)
+    return kind in ('verb', 'noun') and _negates(_VERB_RE if kind == 'verb' else _NOUN_RE, m.group(kind),
+                                                 _lead(m.string, m.start(kind), before))
+
+
+def spans(text, before=''):
+    """[(start, end)] of each negated "need" or "no" of text with the list it governs."""
+    # the same length: a mark of emphasis is a space, a line break that ends the sentence is a ";"
+    text = _BREAK_RE.sub(';', _EMPHASIS_RE.sub(lambda m: ' ' * len(m.group()), text))
+    out = []
+    for m in _NEED_RE.finditer(text):
+        objects = _OBJECTS_RE.match(text, m.end())
+        if objects and _negates(_VERB_RE, m.group(), _lead(text, m.start(), before)):
+            out.append((m.start(), objects.end()))
+    for m in _NO_RE.finditer(text):
+        objects = _NO_OBJECTS_RE.match(text, m.end())
+        said = text[m.end():m.end() + 9].lstrip()[:2]
+        fresh = said[:1].isupper() and not said.isupper()  # "Blockers: no Your approval ...": a flattened line break
+        if objects and not (fresh or said == 'A '):
+            out.append((m.start(), objects.end()))
+    return out
 
 
 class Asks:
@@ -79,8 +134,11 @@ class Asks:
         """The first match at or after pos that no negation turns off, else None. The text
         before pos is still read for a negation, so a window ("the last 600 characters") does
         not cut "do not" off its "need a decision"."""
+        off = None
         while m := self.re.search(text, pos):
-            if not negated(m, before):
+            off = spans(text, before) if off is None else off
+            end = max((e for s, e in off if s <= m.start() < e), default=None)
+            if end is None and not negated(m, before):
                 return m
-            pos = _OBJECT_RE.match(text, m.end()).end()
+            pos = end or m.end()
         return None
