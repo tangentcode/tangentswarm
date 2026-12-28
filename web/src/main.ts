@@ -15,7 +15,7 @@ import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersO
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
-import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
+import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, inputMarks, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
@@ -1033,7 +1033,7 @@ function boardHtml(b) {
   const by = new Map(b.columns.map((c) => [c, []]));
   for (const c of b.cards) (by.get(c.status) || by.set(c.status, []).get(c.status)).push(c);
   const head = boardHead(b);
-  const cols = b.columns.map((col) => {
+  const cols = columnOrder(b.columns).map((col) => {
     const cards = by.get(col) || [];
     const open = isOpen(boardKeyOf(b), col) && cards.length > 0;
     const empty = cards.length === 0;

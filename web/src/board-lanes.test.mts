@@ -1,7 +1,8 @@
 // @vitest-environment node
 // tangentswarm #512: the two layouts of "All boards" and the stored swimlane toggle.
+import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {SWIMLANES_KEY, boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, sharedColumns, writeSwimlanes, type Board} from './board-lanes.ts'
+import {SWIMLANES_KEY, boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, sharedColumns, writeSwimlanes, type Board} from './board-lanes.ts'
 
 const card = (status: string, number: number) => ({status, number})
 const MN: Board = {number: 4, key: 'tangentcode/4', owner: 'tangentcode', label: 'mn', title: 'Platform Work',
@@ -88,6 +89,50 @@ describe('merged (swimlanes off)', () => {
     const prog = cells[s.columns.indexOf('In Progress')]
     expect(prog.map((c) => [c.number, c.board.label, c.board.name])).toEqual([[10, 'meth', 'Methodology (tangentcode #6)']])
     expect(cells.flat().map((c) => c.board.label).sort()).toEqual(['bex', 'bex', 'bex', 'meth', 'mn', 'mn', 'mn'])
+  })
+})
+
+describe('columnOrder: Ready between Merging and Done (#892)', () => {
+  const RAW = ['Inbox', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Needs Input', 'Human Review', 'Ready', 'Merging', 'Done', 'Canceled', 'Blocked']
+  const WANT = ['Inbox', 'Auto Review', 'Needs Input', 'Human Review', 'Pre-Merge', 'Merge Queue', 'Merging', 'Ready', 'Done', 'Canceled', 'Blocked']
+
+  it.each<[string, string[], string[]]>([
+    ['the full lifecycle', RAW, WANT],
+    ['already in order', WANT, WANT],
+    ['the older name Staging', ['Human Review', 'Ready', 'Staging', 'Done'], ['Human Review', 'Staging', 'Ready', 'Done']],
+    ['the internal name Pending', ['Human Review', 'Ready', 'Pending', 'Done'], ['Human Review', 'Pending', 'Ready', 'Done']],
+    ['Merging before Human Review', ['Ready', 'Staging', 'Human Review', 'Done'], ['Staging', 'Human Review', 'Ready', 'Done']],
+    ['two Merging columns', ['Human Review', 'Ready', 'Merging', 'Staging', 'Done'], ['Human Review', 'Merging', 'Staging', 'Ready', 'Done']],
+    ['no Merging: Ready stays right before Done', ['Human Review', 'Ready', 'Done'], ['Human Review', 'Ready', 'Done']],
+    ['no Merging, with a queue', ['Merge Queue', 'Human Review', 'Ready', 'Done'], ['Human Review', 'Merge Queue', 'Ready', 'Done']],
+    ['no Merging: a Ready at the start stays', ['Backlog', 'Ready', 'In Progress', 'Done'], ['Backlog', 'Ready', 'In Progress', 'Done']],
+    ['no Ready', ['Human Review', 'Merging', 'Done'], ['Human Review', 'Merging', 'Done']],
+    ['a Merging after Done never pulls Ready past Done', ['Ready', 'Done', 'Merging'], ['Ready', 'Done', 'Merging']],
+    ['no columns', [], []],
+  ])('%s', (_name, cols, want) => {
+    const before = cols.slice()
+    expect(columnOrder(cols)).toEqual(want)
+    expect(cols).toEqual(before)               // the input is not changed
+    expect(columnOrder(want)).toEqual(want)    // a second pass changes nothing
+  })
+
+  it('the lanes and the merged columns use it, and each card stays in its own column', () => {
+    const a: Board = {number: 4, label: 'a', columns: RAW, cards: [card('Ready', 1), card('Merging', 2), card('Merge Queue', 3)]}
+    const b: Board = {number: 6, label: 'b', columns: ['Human Review', 'Ready', 'Done'], cards: [card('Ready', 4), card('Done', 5)]}
+    const s = shared([a, b])
+    expect(s.columns).toEqual(WANT)
+    const cells = merged(s)
+    const at = (col: string) => cells[s.columns.indexOf(col)].map((c) => c.number)
+    expect([at('Merge Queue'), at('Merging'), at('Ready'), at('Done')]).toEqual([[3], [2], [1, 4], [5]])
+    expect(s.counts[s.columns.indexOf('Ready')]).toBe(2)
+  })
+
+  it('the Kanban of one board uses it', () => {
+    // main.ts runs the whole page on import, so read its source
+    const main = readFileSync(new URL('./main.ts', import.meta.url), 'utf8')
+    const body = main.slice(main.indexOf('function boardHtml('), main.indexOf('function sharedHeads('))
+    expect(body).toContain('columnOrder(b.columns).map(')
+    expect(body).not.toContain(' b.columns.map((col)')
   })
 })
 
