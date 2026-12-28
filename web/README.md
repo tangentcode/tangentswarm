@@ -284,10 +284,12 @@ move an issue card.
     shown. Those rows are dimmed, and their tooltip says why they are normally
     hidden. Escape or an empty box gives back the prior view. The search text is not stored.
   - The worker icon (tangentswarm #639, `src/worker-icon.ts`): each row that is not done has
-    a small round icon after its ID. It shows the state of the swarm worker of the ticket: working
-    (green), idle (yellow), waits for its usage limit (yellow, dashed), blocked on a menu or in
-    Needs Input (red), parked (gray), a window with no Claude (red ring), or no worker yet (gray
-    ring). The worker of a row is the best one of the issue and its linked PRs, from the windows
+    a small icon after its ID. The color is the status of the swarm worker of the ticket. The
+    shape is the life of its agent (#894). A disk is a live agent: working (green), idle
+    (yellow), waits for its usage limit (yellow, dashed edge) or blocked on a menu (red). A ring
+    is an agent that ran before and does not run now: parked (gray), in Needs Input (red) or a
+    window with no Claude (red). A gray X is a ticket that never had an agent. A dashed gray ring
+    shows until the windows snapshot is loaded. The worker of a row is the best one of the issue and its linked PRs, from the windows
     snapshot, through the same index as the worker badge of the board cards
     (`server/worker-index.mts`). The icons are painted again on each windows push. Done rows and
     the canceled or closed rows that only the search shows have no icon. Each open board card has

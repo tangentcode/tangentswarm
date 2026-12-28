@@ -2,8 +2,10 @@
 //
 // Each row that is not done has a small round button. Its look says the state of the swarm
 // worker of the ticket: no worker yet, working, idle, at its usage limit, blocked on a menu,
-// needs input, parked, or a window with no Claude. A click opens the worker popup of the
-// Windows view (main.ts: the same modal, the same /status/api/pane and parked-screen
+// needs input, parked, or a window with no Claude. The color is that status. The shape is the
+// life of the agent (#894, style.css): a disk is a live agent, a ring is an agent that ran before
+// and does not run now, and a gray X is a ticket that never had an agent.
+// A click opens the worker popup of the Windows view (main.ts: the same modal, the same /status/api/pane and parked-screen
 // endpoints, the same WebSocket pane push). With no worker the popup says so, and it shows the
 // live screen as soon as a worker starts.
 //
@@ -51,6 +53,7 @@ export function iconState(idx: Index | null | undefined, refs: string[], needsIn
     if (s === 'blocked') return { cls: 'blocked', label: `worker: blocked on a screen that needs attention (${w.window})` };
     return { cls: 'idle', label: `worker: live (${w.window})` };
   }
+  // A ring, also with no worker in the snapshot: an agent ran before, because it asked the question.
   if (needsInput) return { cls: 'input', label: `worker: needs input${w ? ` (${w.window})` : ''}` };
   if (!w) return { cls: 'none', label: 'worker: no worker yet' };
   if (w.kind === 'parked') return { cls: 'parked', label: `worker: parked (${w.window})` };
@@ -106,5 +109,7 @@ export function paintIcons(root: ParentNode, idx: Index | null | undefined): voi
   }
 }
 
-export const ICON_LEGEND = '<span class="k"><span class="wicon w-working"></span><span class="wicon w-idle"></span>'
-  + '<span class="wicon w-parked"></span><span class="wicon w-none"></span> worker: working, idle, parked, none yet (click for its screen)</span>';
+const key = (...cls: string[]): string => cls.map((c) => `<span class="wicon w-${c}"></span>`).join('');
+export const ICON_LEGEND = `<span class="k">${key('working', 'idle', 'blocked')} live worker: working, idle, blocked (click for its screen)</span>`
+  + `<span class="k">${key('parked', 'input')} worker not running: parked, needs input or no Claude</span>`
+  + `<span class="k">${key('none')} worker never started</span>`;
