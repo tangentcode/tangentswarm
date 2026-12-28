@@ -55,11 +55,17 @@ def gh(argv):
 
 
 def _pages(out):
-    """The items of a `gh api --paginate --slurp` answer (one list per page)."""
-    data = json.loads(out) if (out or '').strip() else []
-    if data and all(isinstance(x, list) for x in data):
-        data = [i for page in data for i in page]
-    return [i for i in data if isinstance(i, dict)]
+    """The items of a `gh api --paginate` answer. No --slurp: gh 2.45 (Ubuntu's /usr/bin/gh) does
+    not have it (tangentswarm #893). A gh prints the pages as one merged list or as one list after
+    the other (`[...][...]`), so this reads every JSON list of the text. A cut-off answer raises."""
+    dec, text, at, items = json.JSONDecoder(), (out or '').strip(), 0, []
+    while at < len(text):
+        page, at = dec.raw_decode(text, at)
+        if isinstance(page, list):
+            items += [i for i in page if isinstance(i, dict)]
+        while at < len(text) and text[at].isspace():
+            at += 1
+    return items
 
 
 def _not_found(e):
@@ -71,7 +77,7 @@ def comments(sh, repo, n):
     """The comments of repo#n (issue or PR), oldest first, in the shape of a GraphQL read
     ({id, body, createdAt, url}). A 404 is no comment."""
     try:
-        out = sh(['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/issues/{int(n)}/comments?per_page=100'])
+        out = sh(['gh', 'api', '--paginate', f'repos/{repo}/issues/{int(n)}/comments?per_page=100'])
     except Exception as e:
         if _not_found(e):
             return []
@@ -83,7 +89,7 @@ def comments(sh, repo, n):
 def blocked_by(sh, repo, n):
     """The native "Blocked by" items of repo#n: [{ref, title, url, state}]. A 404 is none."""
     try:
-        out = sh(['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/issues/{int(n)}/dependencies/blocked_by'])
+        out = sh(['gh', 'api', '--paginate', f'repos/{repo}/issues/{int(n)}/dependencies/blocked_by'])
     except Exception as e:
         if _not_found(e):
             return []
