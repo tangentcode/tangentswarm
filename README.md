@@ -2050,16 +2050,28 @@ site (Project 6 and the boards after it) have one snapshot file each:
 `~/.cache/swarm-boards/<owner>-<number>.json` (`SWARM_BOARDS_SNAPSHOT_DIR`). It holds the
 open PR cards of the board (`boards.snapshot`). The board pass and the sanity check of
 `swarm-advance` and `swarm-promoted` read that file, not the board, while it is younger than
-`SWARM_BOARDS_TTL` seconds (default 300; 0 turns the snapshot off). `swarm-webhook` marks the
-file old on each `projects_v2_item`, `pull_request` and `issues` delivery of the board, and
-each swarm card move marks it too. The next reader then reads the board once and keeps the
-answer. The snapshot gives the list of cards only: each move reads its own card again first
+`SWARM_BOARDS_TTL` seconds (default 1800; 0 turns the snapshot off). The events keep it current
+(tangentswarm #902): `swarm-webhook` adds each `projects_v2_item`, `pull_request` and `issues`
+delivery of the board to the journal in the file, and each swarm card move is added too. The
+next reader folds them into the cards (`tangentswarm/boardfold.py`), in the order of GitHub's
+own times. An event that only names a card (a new card, an edited PR body) makes the reader
+read that one card. The whole board is read only after `SWARM_BOARDS_TTL`, after a gap (the
+journal keeps 500 operations), after a failed swarm move, or for an event that cannot be
+placed (no time, a reorder after a card that is not kept). The Backlog pull follows the same
+journal: it reads a board's open issues again only after `SWARM_P6_BACKLOG_TTL` seconds
+(default 1800) or a gap. The snapshot gives the list of cards only: each move reads its own card again first
 (about 1 point). The `--minbot N` event reads the one card of its PR from the PR itself
 (`boards.pr_item`), never the board. The Ready sweep takes its list from the same snapshot
 (tangentswarm #568); each merge reads its own PR and card again, and after a merge the sweep
 reads the board. Check the points with `python -m tangentswarm.gqlmeter --since 60`: the
 `organization.projectV2.items` lines are the board reads. For a past hour, add `--until MINUTES`: `--since 180 --until 120` is
 the hour that ended 2 hours ago.
+
+**The event-built board store (tangentswarm #217, #902).** `swarm-promoted` keeps
+`~/.local/state/swarm-flow/swarm-board.sqlite` (`tangentswarm/boardstore.py`,
+[docs/board-store.md](docs/board-store.md)): it seeds each board once from GitHub, folds the
+new events every `SWARM_BOARD_STORE_EVERY` seconds (default 60; 0 turns it off), and compares
+each board with GitHub once a day.
 
 **One pause after a rate limit (tangentswarm #551).** When a GraphQL read fails on a rate limit
 and the reset time is known, the swarm stops its GraphQL reads until the reset

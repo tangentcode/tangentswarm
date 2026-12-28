@@ -9,8 +9,10 @@ The rules here:
   pr_item      the --minbot N event reads the one card of its PR from the PR itself.
   snapshot     boards.snapshot keeps the answer of boards.open_prs in one file for each board.
                Every program reads that file while it is younger than SNAP_TTL.
-  invalidate   a webhook delivery of the board (projects_v2_item, pull_request, issues) and
-               each card move of the swarm make the next reader read the board again.
+  events       a webhook delivery of the board (projects_v2_item, pull_request, issues) and
+               each card move of the swarm are folded into the file (tangentswarm #902,
+               tests/test_board_fold_matrix.py). A delivery with no time or number, as the
+               short ones here, and a failed move make the next reader read the board again.
   movers       the snapshot gives the list of cards only. A mover reads its own card again
                right before the move, so an old snapshot never moves a card.
 
@@ -364,13 +366,14 @@ def test_the_same_delivery_twice_and_a_late_delivery_only_cost_one_more_read():
     assert AR not in boards.snapshot(down, B6)
 
 
-def test_a_card_move_of_the_swarm_marks_the_snapshot():
+def test_a_card_move_of_the_swarm_is_in_the_snapshot_with_no_board_read():
+    """tangentswarm #902: before, the move made the next reader read the whole board."""
     gql, calls = Gql([node(40, AR), node(41, RD)]), []
     boards.snapshot(gql, B6)
     board._move({}, 'I40', RD, sh=lambda argv: calls.append(argv), b=B6)
     assert calls and calls[0][:3] == ['gh', 'project', 'item-edit']
-    gql.nodes = [node(40, RD), node(41, RD)]
-    assert [p['number'] for p in boards.snapshot(gql, B6)[RD]] == [40, 41] and gql.pages == 4
+    cols = boards.snapshot(down, B6)
+    assert [p['number'] for p in cols[RD]] == [40, 41] and AR not in cols
 
 
 def test_a_failed_card_move_marks_the_snapshot_too():
@@ -470,11 +473,11 @@ def test_a_card_the_snapshot_does_not_hold_yet_is_checked_by_its_event(monkeypat
     assert [(m[0], m[2]) for m in moved] == [('I40', RD)] and gql.pages == 0 and gql.prs == [(TS, 40)]
 
 
-def test_the_move_of_the_event_check_makes_the_next_pass_read_the_board(monkeypatch):
-    """The real board.move_card path of a board without staging marks the snapshot."""
+def test_the_next_pass_sees_the_move_of_the_event_check_with_no_board_read(monkeypatch):
+    """The real board.move_card path of a board without staging updates the snapshot (#902)."""
     adv, moved, gql = run(monkeypatch, [node(40, AR), node(41, RD)])
     boards.snapshot(Gql([node(40, AR), node(41, RD)]), B6)
     assert boardflow.board_pass(adv, B6) == [40] and gql.pages == 0
     board._move({}, 'I40', RD, sh=lambda argv: None, b=B6)  # what board.move_card runs for the move
     gql.nodes = [node(40, RD), node(41, RD)]
-    assert boardflow.board_pass(adv, B6) == [] and gql.pages == 2
+    assert boardflow.board_pass(adv, B6) == [] and gql.pages == 0

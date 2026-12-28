@@ -13,6 +13,26 @@ the GitHub board and says one of two things:
 
 Until the match holds day after day, GitHub is authoritative and the store is only a check.
 
+## Who keeps it (tangentswarm #902)
+
+`swarm-promoted` keeps the store. Every `SWARM_BOARD_STORE_EVERY` seconds (default 60; 0 turns
+it off) it runs one pass (`boardstore.keep`) in its own thread:
+
+1. It makes the store when there is none. A new store starts at the newest events row, because
+   the seed has everything that the older rows say.
+2. It folds the new events (no GitHub read).
+3. It seeds each board that has no seed (one full GitHub read).
+4. It runs the check of each board whose last GitHub read is `SWARM_BOARD_STORE_RECONCILE`
+   seconds old (default 86400). When the board differs, the check row is written first, with
+   every difference. Then the board is seeded again.
+
+A failed read is tried again after `SWARM_BOARD_STORE_RETRY` seconds (default 1800). A rate limit
+ends the pass. When the events DB was replaced (the cursor is past its newest row), every board
+is seeded again.
+
+A reader calls `boardstore.current()`: it folds the newest events first, so the answer does not
+depend on the time of the last pass. It never reads GitHub.
+
 The code is `tangentswarm/boardstore.py`. The tests are `tests/test_boardstore.py`.
 
 ## Where it lives
@@ -54,7 +74,7 @@ Rules:
 
 ```
 swarm-board-store update                 # fold the new events (no GitHub read)
-swarm-board-store seed  [--board 4,6]    # start a board from one GitHub read (once)
+swarm-board-store seed  [--board 4,6]    # start a board from one GitHub read
 swarm-board-store check [--board 4,6]    # the daily check; exit 1 when a board differs
 swarm-board-store show  [--board 4] [--json]   # the board as the store has it
 swarm-board-store status                 # the last check of each board
@@ -66,11 +86,12 @@ seed writes a field only when the store holds it with a stamp older than the sta
 read, so a change that another `update` or `check` folded while the read ran is kept. A card
 that GitHub does not have at all becomes a tombstone, unless an event put it on the board at
 or after the start of the read (an event that makes a card stamps when it joined the board). The check never copies GitHub's places
-into the store: a difference stays until someone reseeds, so the record of each check is honest.
+into the store: a difference stays until the board is seeded again (by `swarm-promoted`, or by
+hand), and its row stays in `checks`, so the record of each check is honest.
 
 A card that changed within `SKEW` seconds (default 10, `$SWARM_BOARD_STORE_SKEW`) of the
 start of the GitHub read is not counted as a difference: the read may have seen either side.
 The check lists such cards as `during`.
 
-The daily timer is `deploy/swarm-board-store-check.service` and `.timer` (06:30 ET). It is
-not installed by this change.
+The daily timer `deploy/swarm-board-store-check.service` and `.timer` (06:30 ET) is not needed
+while `swarm-promoted` keeps the store: the pass runs the same check.
