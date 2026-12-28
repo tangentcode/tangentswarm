@@ -507,7 +507,7 @@ class Watchdog:
         return self.panes.once(prs, now)
 
     def needs_input_pass(self, snap):
-        from . import boardcache, needsinput
+        from . import boardcache, falsequestion, needsinput
         cards = {c['number']: c.get('title') or '' for it, c in boardcache.open_prs(snap) + boardcache.open_issues(snap)
                  if boardcache.col(it) == board.NEEDS_INPUT}
         # tangentswarm #362: only a card the snapshot shows in another column has left Needs
@@ -519,10 +519,17 @@ class Watchdog:
                      and (it['content'].get('state') != 'OPEN' or boardcache.col(it) != board.NEEDS_INPUT)}
         if self.dry:
             return []
-        out = [f"woke swarmbot: #{n} is new in Needs Input"
-               for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards, elsewhere=elsewhere)]
-        # tangentswarm #187: the owner bot gets the question with priority; Michal after 15 min
         read = lambda n: needsinput.read_question(self.g['gql'], boardcache.REPO, n)  # noqa: E731
+        # tangentswarm #909: a status report that was taken for a question goes back to work first
+        try:
+            freed, said = falsequestion.release_pass(self.g, cards, boardcache.REPO, read, elsewhere=elsewhere)
+        except Exception as e:  # the questions are still routed
+            freed, said = set(), [f"the false question check failed: {type(e).__name__}: {str(e)[:160]}"]
+        cards = {n: t for n, t in cards.items() if n not in freed}
+        elsewhere |= freed
+        out = [f"woke swarmbot: #{n} is new in Needs Input"
+               for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards, elsewhere=elsewhere)] + said
+        # tangentswarm #187: the owner bot gets the question with priority; Michal after 15 min
         return out + needsinput.route(self.st, cards, boardcache.REPO, read, escalate=self.alert,
                                       elsewhere=elsewhere)
 

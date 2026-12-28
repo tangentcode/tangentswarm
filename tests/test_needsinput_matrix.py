@@ -91,7 +91,8 @@ def test_needs_input_routing_matrix(monkeypatch, cell, items, owner, asked, answ
     pings = [a for a in w.alerts if a.startswith('Needs Input: #')]  # the entry ping of #40, unchanged
     assert len(pings) == sum(1 for i in items if i['content']['repository']['nameWithOwner'] == P
                              and i['fieldValueByName']['name'] == NI_), cell
-    assert len([a for a in w.alerts if a.startswith('For Michal')]) == escalations, cell
+    who = 'For Michal' if owner else 'For minbot'  # tangentswarm #909: with no wake URL it goes to minbot by swarmbot
+    assert len([a for a in w.alerts if a.startswith(who)]) == escalations, cell
     assert len(w.alerts) == len(pings) + escalations, cell
 
 

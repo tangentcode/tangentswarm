@@ -460,6 +460,10 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
     qid = _qid(raw) if raw else 'no-question'
     if bot is None:
         e.update(woken=e['since'], qid=qid, owner=None)
+        mute = alerts.unreachable_bot(repo)
+        if mute:
+            return [f"{repo}#{n} is in Needs Input: {_no_url(mute)}; swarmbot gets the question for it after "
+                    f"{escalate_after() // 60} min"]
         return [f"{repo}#{n} is in Needs Input: {repo} has no owner bot; {localcfg.HUMAN} gets it after "
                 f"{escalate_after() // 60} min"]
     once = f"needs-input-owner:{repo}#{n}:{qid}"
@@ -495,6 +499,10 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
             + ('' if q else ' (no question comment found)')]
 
 
+def _no_url(bot):
+    return f"{bot['name']} answers for this board, but it was not woken (no wake URL in {bot['url_file']})"
+
+
 def _escalate(st, e, repo, n, read, escalate, owner_of, t):
     failed = not e.get('woken')  # Codex on PR #525: no wake went through since e['failed']
     try:
@@ -508,6 +516,16 @@ def _escalate(st, e, repo, n, read, escalate, owner_of, t):
         return [f"{repo}#{n}: the Needs Input question has an answer: no escalation"]
     mins = int((t - (e['failed'] if failed else e['woken'])) // 60)
     who = e.get('owner')
+    from . import alerts
+    mute = None if failed or who else alerts.unreachable_bot(repo)
+    if mute:  # tangentswarm #909: the board has an owner bot: the question is for it, not for Michal
+        escalate(f"For {mute['name']}: {repo}#{n} has been in Needs Input {mins} min. {_no_url(mute)}. Pass this "
+                 f"question to {mute['name']}. It answers in a comment on the PR whose first line starts with "
+                 f"\"Answer from {mute['name']}:\". Only what it cannot decide goes to {localcfg.HUMAN}: {_url(repo, n)}"
+                 + (f"\n{q['text'][:1500]}" if q and q.get('text') else ''),
+                 key=f"needs-input-escalate:{repo}#{n}:{e.get('qid')}", pr=n, st=st)
+        e['escalated'] = t
+        return [f"escalated to {mute['name']} through swarmbot: {repo}#{n} unanswered in Needs Input for {mins} min"]
     text = (f"For {localcfg.HUMAN}: {repo}#{n} has been in Needs Input {mins} min"
             + (f" and nobody was woken: {e.get('failed_why') or 'the wake failed'}" if failed
                else f" and {who} has not answered" if who else f" ({repo} has no owner bot)")

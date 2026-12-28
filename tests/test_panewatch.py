@@ -100,6 +100,7 @@ class Rig:
         self.calls, self.told, self.handoffs, self.routes, self.wakes, self.incidents = [], [], [], [], [], []
         self.parks = []
         self.procs = []  # the worker's own processes in its worktree (tangentswarm #479)
+        self.slot_runs = []  # test-slot jobs under the pane's process (tangentswarm #909)
         self.results = {}
         self.st = alerts.state()
 
@@ -119,7 +120,7 @@ class Rig:
             incident=lambda key, title, what, **kw: self.incidents.append((key, title, what, kw.get('fix'))),
             st=self.st, shell_root=lambda pid: shell_root, spawn=sync,
             park=lambda pane, n, why: self.parks.append((pane, n, why)) or (True, f'{pane}: parked'),
-            procs=lambda top: list(self.procs))
+            procs=lambda top: list(self.procs), slot_runs=lambda p: list(self.slot_runs))
         self.prs = {'feat': pr} if pr else {}
 
     def run(self, now):
@@ -445,12 +446,37 @@ def test_a_dirty_worker_that_waits_for_its_own_test_run_is_left_alone(worker, mo
     up to BUSY_WAIT s of an unchanged screen; then the nudge."""
     monkeypatch.setattr(PW, 'BUSY_WAIT', 400)
     r = Rig(dict(worker, ahead=1), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
-    r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    r.procs = [(4154130, 'npx vitest run')]
     for t in (0, 60, 120, 399):
         assert r.run(t) == []
     assert r.told == [] and r.wakes == [] and r.incidents == []
     assert 'waits' in PW.read_report()['panes']['%1']['note']
     assert 'nudged' in r.run(400)[0] and len(r.told) == 1 and r.wakes == []
+
+
+@pytest.mark.parametrize('seen_in', ['the worktree', 'the process tree'])
+def test_a_worker_whose_test_slot_job_waits_is_never_nudged(worker, monkeypatch, seen_in):
+    """tangentswarm #909: platform #1342 and #1336 were told to push untested work while their job
+    waited for the slot. BUSY_WAIT does not end this wait. A job whose command line names "mcp"
+    is only in the process tree (workerprocs.leftovers leaves it out)."""
+    monkeypatch.setattr(PW, 'BUSY_WAIT', 100)
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 100)
+    r = Rig(dict(worker, ahead=2), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    if seen_in == 'the worktree':
+        r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    else:
+        r.slot_runs = [4154130]
+    for t in (0, 60, 1000, 100000):
+        assert r.run(t) == []
+    assert r.told == [] and r.wakes == [] and r.incidents == []
+    assert 'test-slot job' in PW.read_report()['panes']['%1']['note']
+    r.procs, r.slot_runs = [], []
+    assert 'nudged' in r.run(100060)[0] and len(r.told) == 1  # the job ended: the nudge is due
+
+
+def test_the_nudge_does_not_lead_a_worker_to_write_about_decisions():
+    """tangentswarm #909: "If you need a decision from Michal" got "I do not need a decision"."""
+    assert 'decision' not in PW.NUDGE and 'test slot is not a question' in PW.NUDGE
 
 
 def test_the_worker_starts_a_test_run_after_the_nudge_so_no_wake_yet(worker, monkeypatch):
@@ -475,7 +501,7 @@ def test_a_test_run_past_busy_wait_gets_the_nudge_but_never_the_wake(worker, mon
     monkeypatch.setattr(PW, 'BUSY_WAIT', 300)
     monkeypatch.setattr(PW, 'NUDGE_WAIT', 100)
     r = Rig(dict(worker, ahead=1), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
-    r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    r.procs = [(4154130, 'npx vitest run')]
     r.run(0)
     assert r.run(299) == [] and r.told == []
     assert 'nudged' in r.run(300)[0] and len(r.told) == 1

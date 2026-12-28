@@ -475,7 +475,8 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
             say(f"#{n}: the summary was not added to the PR body: {type(e).__name__}: {str(e)[:160]}", out)
         _, head = pushed_head(cwd) if cwd else (None, '')
         conflict = qc.conflicts(pr, cwd, head, merges or merges_onto_main)
-        body = qc.body(QUESTION_MARK, n, q, pr, issues, conflict)
+        # tangentswarm #909: a question asked on purpose says so; falsequestion never releases it
+        body = qc.body(QUESTION_MARK, n, q, pr, issues, conflict, how='asked for the worker' if question else '')
         for noun, num, suffix in todo:
             sh(qc.comment_argv(noun, num, REPO, body))
             _mark_seen(key + suffix)

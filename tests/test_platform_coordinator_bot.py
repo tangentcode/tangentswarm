@@ -119,15 +119,20 @@ def test_a_platform_needs_input_card_wakes_minbot_and_names_it_in_the_escalation
     assert len(posts['sent']) == 1  # class 5: the later pass did not wake minbot again
 
 
-def test_with_no_wake_url_the_platform_question_still_goes_to_michal(wake, posts):
+def test_with_no_wake_url_the_platform_question_goes_to_minbot_through_swarmbot(wake, posts):
+    """tangentswarm #909: the escalation said "has no owner bot", so the question went to Michal."""
     wake[0].unlink()
     c = Cards()
     c.run({})
     c.ask(923)
-    assert 'has no owner bot' in c.run({923: ''})[0] and posts['sent'] == []
+    line = c.run({923: ''})[0]
+    assert 'has no owner bot' not in line and 'minbot answers for this board' in line and posts['sent'] == []
     c.t += NI.escalate_after()
     c.run({923: ''})
-    assert len(c.alerts) == 1 and f"({P} has no owner bot)" in c.alerts[0][0]
+    c.run({923: ''})
+    (text, _), = c.alerts
+    assert text.startswith('For minbot:') and 'has no owner bot' not in text and str(wake[0]) in text
+    assert 'Answer from minbot:' in text and 'Blue or red?' in text
 
 
 def test_a_failed_post_to_minbot_marks_nothing_and_the_next_pass_tries_again(wake, posts):  # class 3

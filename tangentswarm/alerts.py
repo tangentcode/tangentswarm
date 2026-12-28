@@ -225,6 +225,15 @@ def coordinator_bot(repo):
     return bot if bot is not None and _has_url(bot['url_file']) else None
 
 
+def unreachable_bot(repo):
+    """tangentswarm #909: the bot that answers repo's Needs Input questions but cannot be woken
+    (coordinator_bot is None only because its wake URL file holds no URL), or None."""
+    from . import board
+    if not repo or coordinator_bot(repo) is not None:
+        return None
+    return _builtin_minbot(board.for_repo(repo))
+
+
 # tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
 # only an author of type Bot (GraphQL) or with the "[bot]" suffix (REST) is the bot.
 MINBOT_LOGIN = localcfg.MINBOT_LOGIN   # the platform board's owner bot (webhook.MINBOT_APP)

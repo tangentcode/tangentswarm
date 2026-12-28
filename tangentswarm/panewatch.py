@@ -38,7 +38,8 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             incident ticket; a handoff that cannot finish in HANDOFF_WAIT goes to swarmbot
             dirty or unpushed: while the worker's own processes (a test run that waits for
             a test slot) still run in its worktree, it waits for them, up to BUSY_WAIT s of an
-            unchanged screen; then one nudge to commit and push or call needs_input. Only a
+            unchanged screen (with no limit while a test-slot job waits or runs, tangentswarm
+            #909); then one nudge to commit and push or call needs_input. Only a
             worker still idle in the same state NUDGE_WAIT s after the nudge goes once to
             swarmbot (the board's bot) with an incident ticket (tangentswarm #479: a nudge that
             works wakes no one)
@@ -67,7 +68,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board, localcfg, resumedialog, trustprompt, usagelimit
+from . import board, resumedialog, trustprompt, usagelimit
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -90,8 +91,8 @@ INCIDENT_RETRY = int(os.environ.get('SWARM_PANE_INCIDENT_RETRY', '300'))  # s be
 INCIDENT_BODY_MAX = 60000  # GitHub takes at most 65536 characters in an issue body
 INCIDENT_MAX_FINDINGS = 20  # findings in one incident; the rest wait in the queue for the next one
 NUDGE = ("Coordinator: #{n}: you stopped with {bits} in your worktree. Commit and push your work. "
-         f"If you need a decision from {localcfg.HUMAN}, call the needs_input tool of the tangentswarm MCP server "
-         "instead of asking here.")
+         "Waiting for the test slot is not a question: do not report it as one. Only for a real question, call the "
+         "needs_input tool of the tangentswarm MCP server; never ask here.")
 
 
 # -- pure ------------------------------------------------------------------------------
@@ -282,7 +283,7 @@ class PaneWatch:
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
                  report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None, trust=None,
-                 sent_back=None, redeliver=None):
+                 sent_back=None, redeliver=None, slot_runs=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -298,6 +299,7 @@ class PaneWatch:
         self.trust = trust or self._trust
         self.transcript = transcript or transcript_of
         self.procs = procs or self._procs
+        self.slot_runs = slot_runs or self._slot_runs
         self.sent_back = sent_back or self._sent_back
         self.redeliver = redeliver or self._redeliver
         self.reworked = {}  # once-key -> the time of the last try to deliver a failure report
@@ -329,6 +331,13 @@ class PaneWatch:
         """[(pid, command line)] of the worker's own processes still running in its worktree."""
         from . import workerprocs
         return workerprocs.leftovers(top)
+
+    @staticmethod
+    def _slot_runs(p):
+        """The pids of the test-slot jobs under the pane's process (tangentswarm #909). procs
+        does not list each one: it leaves out a command line that names "mcp"."""
+        from . import livestate, parking
+        return parking.test_slot_runs(livestate.procs(), p['pane_pid']) if p.get('pane_pid') else []
 
     @staticmethod
     def _handoff(wt, transcript):
@@ -617,6 +626,11 @@ class PaneWatch:
             return None
         left = self.procs(p['wt'].get('top') or p.get('path'))
         nudged = self.seen(key)
+        # tangentswarm #909: a push asked for now would be untested. test-slot ends a job at its max
+        from .parking import TEST_SLOT_RE
+        if any(TEST_SLOT_RE.search(cmd) for _, cmd in left) or self.slot_runs(p):
+            p['note'] = f"idle with {detail}, but its test-slot job waits or runs: waits"
+            return None
         # BUSY_WAIT bounds only the wait before the nudge; swarmbot is never woken while a
         # process of the worker's own still runs (Codex on PR #484; the watchdog kills hung runs)
         if left and (nudged or (p.get('unchanged_s') or 0) < BUSY_WAIT):

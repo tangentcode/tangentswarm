@@ -316,6 +316,7 @@ tangentswarm/
   mcp_server.py    swarm-mcp (stdio, or Streamable HTTP with OAuth or an API key)
   status_client.py read-only client of the status page API (board and status tools of swarm-mcp)
   agent_mcp_server.py  swarm-agent: agents' message tools (stdio, or one shared HTTP server)
+  falsequestion.py releases a card whose Needs Input question is only a status report (#909)
   agent_report.py  report_status: agent done / needs-input / blocked reports and the swarm's actions
   http_app.py      Streamable HTTP app + auth wiring shared by swarm-mcp and swarm-agent
   queue/           swarm-hub: SQLite message queue, its HTTP server and client
@@ -1889,9 +1890,18 @@ Project 4 also has minbot for its Needs Input questions and its coordinator tell
 minbot through the same two files, and Michal gets the question only when minbot has not
 answered after `escalate_after`. A `[needs_input.owners."<repo>"]` entry or the board's
 `owner_bot` key wins. This applies only while the wake URL file holds a URL. With no URL
-there is no bot: the question goes to Michal after the wait as "no owner bot", and a
-coordinator tell is told to nobody. minbot is not an owner bot here, so the plain Ready merge
+minbot cannot be woken: after the wait, swarmbot gets the question with the text "For minbot"
+and the name of the empty file (tangentswarm #909), and a coordinator tell is told to nobody.
+A board with no bot at all still says "no owner bot", and its question goes to Michal. minbot is not an owner bot here, so the plain Ready merge
 stays on.
+
+A status report that the Stop hook took for a question is released (tangentswarm #909,
+`tangentswarm/falsequestion.py`). Before the routing, the watchdog runs the current question
+detector on the posted question of each platform PR in Needs Input, once per detector version,
+so a deploy that fixes the detector also frees the cards that are there already. When the text
+asks nothing, the worker is told to go on (or its done report runs again) and the card goes back
+to In Progress. Only a question that the Stop hook made is released, never one that was asked on
+purpose. A failed release is tried again after `SWARM_FALSE_QUESTION_RETRY` s (300).
 
 A wake that keeps failing still reaches Michal (Codex on PR #525). The POST to the owner bot
 is tried again on each pass. When no wake went through for `escalate_after` after the first
@@ -2158,7 +2168,8 @@ did not change for a minute has finished or stopped. It then acts on a worker pa
   `SWARM_HANDOFF_WAIT` s goes to swarmbot once, with an incident
 - idle with uncommitted files or unpushed commits: while the worker's own processes still
   run in its worktree (a test run that waits for a test slot), the watcher waits, up to
-  `SWARM_BUSY_WAIT` s (1800) of an unchanged screen. Then one nudge. swarmbot is told once,
+  `SWARM_BUSY_WAIT` s (1800) of an unchanged screen. While a test-slot job of its own waits or
+  runs, the wait has no limit (tangentswarm #909). Then one nudge. swarmbot is told once,
   with an incident, only when the worker is still idle in the same state `SWARM_NUDGE_WAIT` s
   (600) after the nudge: a nudge that works wakes no one (tangentswarm #479). The card is not
   moved

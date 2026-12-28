@@ -258,13 +258,13 @@ def test_the_same_number_in_two_repos_does_not_collide(w):  # class 4
 
 
 def test_a_repo_with_no_owner_bot_escalates_to_michal_after_15_minutes(w):
-    w.bots = {}
-    w.run({})
-    w.ask(7)
-    assert 'no owner bot' in w.run({7: ''})[0] and w.posts == []
+    w.bots = {}                                  # tangentswarm #909: platform always has minbot
+    w.run({}, repo=OTHER)
+    w.ask(7, repo=OTHER)
+    assert 'no owner bot' in w.run({7: ''}, repo=OTHER)[0] and w.posts == []
     w.t += NI.ESCALATE_AFTER
-    w.run({7: ''})
-    assert len(w.alerts) == 1 and 'has no owner bot' in w.alerts[0][0]
+    w.run({7: ''}, repo=OTHER)
+    assert len(w.alerts) == 1 and w.alerts[0][0].startswith('For Michal') and 'has no owner bot' in w.alerts[0][0]
 
 
 def test_the_first_look_records_old_cards_without_waking(w):
@@ -324,7 +324,7 @@ def test_the_watchdog_pass_routes_the_platform_cards(monkeypatch):
     monkeypatch.setattr(boardcache, 'open_issues', lambda snap: [])
     monkeypatch.setattr(boardcache, 'col', lambda it: it['col'])
     wd = watchdog.Watchdog.__new__(watchdog.Watchdog)
-    wd.dry, wd.st, wd.alert, wd._g = False, alerts.state(), lambda *a, **k: True, {'gql': None}
+    wd.dry, wd.st, wd.alert, wd._g = False, alerts.state(), lambda *a, **k: True, {'gql': lambda q, **v: {}}
     assert wd.needs_input_pass({}) == ['x'] and seen == [({7: 'T'}, boardcache.REPO)]
 
 
@@ -392,9 +392,9 @@ def test_the_start_hold_suppresses_the_no_owner_bot_escalation(w):
         assert w.run({7: ''}) == []
     assert w.alerts == []
     __import__('tangentswarm.sanity').sanity.start_hold_path().unlink()
-    w.run({7: ''})                               # the hold is lifted: Michal gets it once
+    w.run({7: ''})                               # the hold is lifted: it is sent once, for minbot (#909)
     w.run({7: ''})
-    assert len(w.alerts) == 1 and 'has no owner bot' in w.alerts[0][0]
+    assert len(w.alerts) == 1 and w.alerts[0][0].startswith('For minbot')
 
 
 def test_the_start_hold_keeps_a_repo_that_it_does_not_hold(w):

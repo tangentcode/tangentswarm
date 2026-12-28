@@ -94,7 +94,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, stacked, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, runners, stacked, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -277,7 +277,8 @@ def pr_brief_text(repo, pr, branch, wt, b=None):
         f"1. The spec: read the PR, its commits, reviews and comments: gh pr view {int(pr)} --repo {repo} "
         "--comments. When the PR body names an issue (in this repo or in another one, as OWNER/REPO#N), "
         f"read that issue too. PR #{int(pr)} is a PR number, not an issue number.\n"
-        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
+        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass. "
+        f"{runners.SLOT_RULE} {runners.NO_DECISION_RULE}\n"
         f"3. Commit and push. Rebase on {b.base_for(repo)} when the branch conflicts; never merge it in. "
         f"Run `gh pr ready {int(pr)} -R {repo}`, then comment `@codex review` ONCE per head, then end your "
         "turn: the swarm relays the Codex review to you and resumes you.\n"
@@ -326,7 +327,8 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
         "if so, report that with evidence through needs_input and stop. Other workers build other "
         f"Project {b.number} issues in parallel PRs; keep your change focused, and rebase on {base} if one "
         "merges first.\n"
-        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
+        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass. "
+        f"{runners.SLOT_RULE} {runners.NO_DECISION_RULE}\n"
         f"3. Commit and push. No force-push of shared history and never merge {base} into the branch: "
         f"rebase instead, which is fine before it is merged. {updaterule.REBASE_RULE} {edgecases.SELF_REVIEW} "
         f"Run `gh pr ready {pr} -R {repo}`, then "
