@@ -52,10 +52,11 @@ class GitHub:
                 {'id': 'ITEM', 'isArchived': False, 'project': {'id': self.b.id}, 'fieldValueByName': self.value()}]}}
             return json.dumps({'data': {'repository': {'issueOrPullRequest': node},
                                         'field': {'options': [{'name': n, 'id': i} for n, i in self.options]}}})
-        if '--slurp' in argv:
+        assert '--slurp' not in argv   # gh 2.45 has no such flag (tangentswarm #893)
+        if '--paginate' in argv:
             if self.fail_read:
                 raise RuntimeError('HTTP 502')
-            return json.dumps([self.comments])
+            return json.dumps(self.comments)
         if argv[:4] == ['gh', 'api', '-X', 'POST']:
             if self.before_post:
                 self.before_post()

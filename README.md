@@ -2683,6 +2683,10 @@ Host setup (CornerBot owns root and systemd): the restart needs a sudoers rule f
 `SWARM_WEB_RESTART` that restarts it. For the cut-over, the unit runs
 `node ~/ver/tangentswarm.flow-live/web/dist-server/server.mjs` with
 `TANGENTSWARM_SRC=~/ver/tangentswarm.flow-live`, so its Python readers are the live code.
+The unit is `deploy/swarm-status-page.service`, a system unit. It sets `PATH` with
+`/home/memnar/bin` first, because a system unit gets no login `PATH` and then finds the older
+`/usr/bin/gh` (tangentswarm #893). The deploy does not install it: copy it by hand (the steps
+are in the file).
 
 ### swarm-repo-deploy: an optional deploy unit per repo (tangentswarm #689)
 

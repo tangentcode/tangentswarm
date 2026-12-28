@@ -2,6 +2,8 @@
 marks (tangentswarm #788): the Needs Input question and the Blocked reason, read through REST."""
 import io
 import json
+import os
+import shlex
 from pathlib import Path
 
 import pytest
@@ -33,12 +35,14 @@ def dep(repo, n, state='open', title=''):
 
 
 def fake(comments=None, deps=None, fail=()):
-    """A gh that answers from comments {ref: [comment]} and deps {ref: [dep]} (one page each).
+    """A gh that answers from comments {ref: [comment]} and deps {ref: dep} (one page each).
     fail: refs whose reads raise. A ref with no entry is a 404 on its blocked_by read."""
     calls = []
 
     def sh(argv):
         calls.append(argv)
+        if '--slurp' in argv:
+            raise RuntimeError('unknown flag: --slurp')   # gh 2.45 (tangentswarm #893)
         path = argv[-1]
         repo = '/'.join(path.split('/')[1:3])
         n = int(path.split('/')[4])
@@ -49,7 +53,7 @@ def fake(comments=None, deps=None, fail=()):
             if ref not in (deps or {}):
                 raise RuntimeError('gh: Not Found (HTTP 404)')
             return json.dumps([deps[ref]])
-        return json.dumps([(comments or {}).get(ref, [])])
+        return json.dumps((comments or {}).get(ref, []))
     sh.calls = calls
     return sh
 
@@ -185,3 +189,50 @@ def test_a_lift_on_one_ref_ends_only_its_own_hold_in_either_order(wc):
     both = fake({f'{SW}#1': [c(hold_body([(SW, 10)], 'a'), '2026-12-20T10:00:00Z', '1'), c(f'{LIFT_MARK}\nx', '2026-12-20T11:00:00Z', '2')],
                  f'{SW}#2': [c(hold_body([(SW, 20)], 'b'), '2026-12-20T09:00:00Z', '3'), c(f'{LIFT_MARK}\ny', '2026-12-20T09:30:00Z', '4')]})
     assert wc.why([f'{SW}#1', f'{SW}#2'], sh=both)['blocked']['source'] == ''
+
+
+@pytest.mark.parametrize('sep', ['', '\n', None], ids=['joined', 'newline', 'merged'])
+def test_every_page_is_read_in_each_output_form_of_gh(wc, sep):
+    """tangentswarm #893: gh prints the pages one after the other, or merged into one list."""
+    def text(pages):
+        return json.dumps(sum(pages, [])) if sep is None else sep.join(json.dumps(p) for p in pages) + '\n'
+
+    def sh(argv):
+        if argv[-1].endswith('/blocked_by'):
+            return text([[dep(PL, 1)], [dep(PL, 2)]])
+        return text([[c(f'{QUESTION_MARK}\nold ][ ask', '2026-12-20T10:00:00Z', '1')],
+                     [c(f'{QUESTION_MARK}\nnew ask', '2026-12-20T12:00:00Z', '2')], []])
+    got = wc.why([f'{PL}#5'], sh=sh)
+    assert got['errors'] == [] and got['question']['text'] == 'new ask'
+    assert [b['ref'] for b in got['blocked']['by']] == [f'{PL}#1', f'{PL}#2']
+
+
+def test_an_empty_answer_has_no_items_and_a_cut_off_one_is_an_error(wc):
+    assert wc._pages('') == wc._pages(None) == wc._pages('[]') == wc._pages('[][]\n') == []
+    got = wc.why([f'{PL}#5'], sh=lambda argv: '[{"body": "a"}][{"bo')
+    assert got['ok'] is False and len(got['errors']) == 1
+
+
+def test_a_gh_with_no_slurp_flag_answers(wc, monkeypatch, tmp_path):
+    """The real gh() runs a gh on PATH that refuses --slurp, as Ubuntu's gh 2.45 does."""
+    pages = json.dumps([c('talk', '2026-12-20T10:00:00Z', '1')]) + json.dumps([c(f'{QUESTION_MARK}\nask', '2026-12-20T11:00:00Z', '2')])
+    exe = tmp_path / 'gh'
+    exe.write_text('#!/bin/sh\nfor a in "$@"; do\n  case "$a" in\n'
+                   '    --slurp) echo "unknown flag: --slurp" >&2; exit 1;;\n'
+                   '    */blocked_by) echo "[]"; exit 0;;\n  esac\ndone\n'
+                   f"printf '%s' {shlex.quote(pages)}\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv('PATH', f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    got = wc.why([f'{PL}#5'])
+    assert got['errors'] == [] and got['question']['text'] == 'ask'
+
+
+def test_the_status_page_unit_finds_the_gh_of_memnar_first():
+    """deploy/swarm-status-page.service is a system unit: it gets no login PATH, so it sets one."""
+    text = (WEB_SERVER.parents[1] / 'deploy' / 'swarm-status-page.service').read_text()
+    paths = [ln.split('PATH=', 1)[1].split(':') for ln in text.splitlines() if ln.startswith('Environment=PATH=')]
+    assert len(paths) == 1
+    assert paths[0][0] == '/home/memnar/bin' and {'/usr/local/bin', '/usr/bin', '/bin'} <= set(paths[0])
+    # the shim reads as the minbot app; the page posts replies as the user (needs_input_reply.py)
+    assert not any('ghshim' in p for p in paths[0])
+    assert '%h' not in text.split('[Unit]', 1)[1]   # in a system unit %h is root's home

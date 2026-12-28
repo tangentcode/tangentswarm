@@ -1,0 +1,37 @@
+# swarm-status-page: the Node server of the swarm status page (swarm.tangentcode.com/status/).
+# A SYSTEM unit that runs as memnar. A system unit gets no login PATH, and %h is root's home in
+# it, so PATH and the other paths are written out. PATH starts with /home/memnar/bin: the gh
+# there is newer than Ubuntu's /usr/bin/gh 2.45 (tangentswarm #893). Do not add ~/bin/ghshim:
+# it reads as the minbot app, and the page posts replies as the user.
+# Install: sudo cp deploy/swarm-status-page.service /etc/systemd/system/
+#          && sudo systemctl daemon-reload && sudo systemctl restart swarm-status-page
+#          (needs Michal's OK)
+[Unit]
+Description=swarm-status-page read-only tmux status API (swarm.tangentcode.com/status/)
+After=network.target
+
+[Service]
+Type=simple
+User=memnar
+Group=memnar
+WorkingDirectory=/home/memnar/ver/tangentswarm.flow-live
+Environment=PATH=/home/memnar/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=STATUS_PORT=8781
+Environment=STATUS_PYTHON=/home/memnar/.venvs/swarm-tmux/bin/python
+Environment=TANGENTSWARM_SRC=/home/memnar/ver/tangentswarm.flow-live
+Environment=SWARM_TMUX_SESSION=agents
+Environment=STATUS_CACHE_MS=2000
+ExecStart=/usr/local/bin/node web/dist-server/server.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
