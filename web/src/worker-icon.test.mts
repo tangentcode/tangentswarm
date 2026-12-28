@@ -5,7 +5,8 @@ import {dirname, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {describe, expect, it} from 'vitest'
 import {ICON_LEGEND, bestWorker, iconHtml, iconState, isNeedsInput, paintIcons, retarget, workerTarget, workersOf} from './worker-icon.ts'
-import {buildTable, rowRefs, tableHtml, type Row} from './table-view.ts'
+import {effectiveStatus} from './status-tone.ts'
+import {buildTable, prStatuses, rowRefs, rowStatus, tableHtml, type Row} from './table-view.ts'
 import {cleanState} from './page-state.ts'
 import type {Board} from './board-lanes.ts'
 
@@ -65,55 +66,121 @@ describe('icon state', () => {
   })
 })
 
-// #894: the shape is the life of the agent, the color is the status.
+// #894: the shape is the life of the agent. #917: the color is the workflow status of the ticket.
 describe('icon glyph', () => {
   const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'style.css'), 'utf8')
-  // The declarations of .wicon.w-<cls>, of all its rules in order.
-  const decls = (cls: string) => [...css.matchAll(/^([^{}\n]*\.wicon\.w-[^{}\n]*)\{([^}]*)\}/gm)]
-    .filter((m) => m[1].split(',').some((s) => s.trim() === `.wicon.w-${cls}`)).map((m) => m[2].trim()).join(' ')
-  const shape = (cls: string) => {
-    const d = decls(cls)
-    if (/background: linear-gradient\(45deg.*linear-gradient\(-45deg/.test(d) && d.includes('border: 0;')) return 'x'
-    if (d.includes('background: var(--wc);')) return 'disk'
-    return d.includes('border-color: var(--wc);') && !d.includes('background') ? 'ring' : ''
+  const probe = (html: string): HTMLElement => {
+    const el = document.createElement('div')
+    el.innerHTML = html
+    return el.querySelector<HTMLElement>('.wicon')!
   }
-  const color = (cls: string) => (decls(cls).match(/--wc: var\(--(\w+)\)/) || [])[1]
-  const glyph = (cls: string) => `${color(cls)} ${shape(cls)}`
+  // The declarations of each rule on .wicon that the element matches, in order.
+  const decls = (el: HTMLElement) => [...css.matchAll(/^([^{}\n]*\.wicon[^{}\n]*)\{([^}]*)\}/gm)]
+    .filter((m) => !m[1].includes(':hover') && el.matches(m[1].trim())).map((m) => m[2].trim()).join(' ')
+  const shape = (el: HTMLElement) => {
+    const d = decls(el)
+    if (/background: linear-gradient\(45deg.*linear-gradient\(-45deg/.test(d) && d.includes('border: 0;')) return 'x'
+    if (d.includes('background: var(--mk);')) return 'disk'
+    return d.includes('border-color: var(--mk);') ? 'ring' : ''
+  }
+  const glyph = (el: HTMLElement) => {
+    if (shape(el) === 'x') return `${(decls(el).match(/45deg, transparent \d+%, var\(--(\w+)\)/) || [])[1]} x`
+    return `${[...decls(el).matchAll(/--mk: var\(--(\w+)\)/g)].pop()?.[1]} ${shape(el)}`
+  }
+  const icon = (idx: ReturnType<typeof workersOf>, n: number, status: string | null, needs = false) =>
+    glyph(probe(iconHtml([ref(n)], 'w', needs, idx, status)))
+  // status -> its color, as the squares of the Table have it
+  const STATUS: Record<string, string> = {
+    'In Progress': 'working', 'Active': 'working', 'Auto Review': 'program',
+    'Needs Input': 'idle', 'Human Review': 'idle', 'Triage': 'idle', 'Discuss': 'idle', 'Blocked': 'error',
+    'Pre-Merge': 'merging', 'Merge Queue': 'merging', 'Merging': 'merging', 'Staging': 'merging',
+    'Backlog': 'muted', 'Ready': 'muted', 'Inbox': 'muted', '': 'muted',
+  }
 
-  it('is a gray X for a ticket that never had an agent', () => {
-    expect(glyph(iconState(workersOf(snap()), [ref(1)]).cls)).toBe('muted x')
+  it('is a gray X for a ticket that never had an agent, in each status', () => {
+    for (const status of Object.keys(STATUS)) expect(icon(workersOf(snap()), 1, status)).toBe('muted x')
   })
 
-  it('is a disk in the status color for each live agent, also in Needs Input', () => {
-    const states = {working: 'working', idle: 'idle', limit: 'idle', blocked: 'error'}
-    for (const [state, c] of Object.entries(states)) {
-      const idx = workersOf(snap([win('w', state, '%1', tk(1))]))
-      for (const needs of [false, true]) expect(glyph(iconState(idx, [ref(1)], needs).cls)).toBe(`${c} disk`)
+  it('has an X that is smaller and thinner than the ring and the disk (#917)', () => {
+    const d = decls(probe(iconHtml([ref(1)], 'w', false, workersOf(snap()), 'Backlog')))
+    const box = Number(d.match(/width: (\d+)px/)![1]), ring = Number(d.match(/border: (\d+)px solid/)![1])
+    const lines = [...d.matchAll(/transparent (\d+)%, var\(--muted\) (\d+)% (\d+)%, transparent (\d+)%\) center \/ (\d+)px \5px no-repeat/g)]
+    expect(lines).toHaveLength(2)
+    for (const m of lines) {
+      const [from, a, b, to, size] = m.slice(1).map(Number)
+      expect(size).toBeLessThan(box)
+      // the line at half opacity, over the diagonal of its square
+      const stroke = ((to + b) / 2 - (from + a) / 2) / 100 * size * Math.SQRT2
+      expect(stroke).toBeGreaterThan(1)
+      expect(stroke).toBeLessThan(ring)
     }
   })
 
-  it('is a ring in the status color for an agent that does not run now', () => {
+  it('is a disk in the color of the status for each live agent', () => {
+    for (const state of ['working', 'idle', 'limit', 'blocked']) {
+      const idx = workersOf(snap([win('w', state, '%1', tk(1))]))
+      for (const [status, c] of Object.entries(STATUS)) {
+        for (const needs of [false, true]) expect(icon(idx, 1, status, needs)).toBe(`${c} disk`)
+      }
+    }
+  })
+
+  it('is a ring in the color of the status for an agent that does not run now', () => {
     const idx = workersOf(snap([
       win('w1', 'shell', '%1', tk(1)), win('w2', 'program', '%2', tk(2)),
       win('w3', 'shell', '%3', tk(3), {found_session: '0123abcd-0123-4567-89ab-0123456789ab'}),
     ], [parked('w4', 'k4', tk(4))]))
-    expect([1, 2, 3, 4].map((n) => glyph(iconState(idx, [ref(n)]).cls))).toEqual(['error ring', 'error ring', 'shell ring', 'shell ring'])
+    for (const [status, c] of Object.entries(STATUS)) {
+      for (const n of [1, 2, 3, 4]) expect(icon(idx, n, status)).toBe(`${c} ring`)
+    }
     // 5 has no worker in the snapshot, but its agent asked the question
-    expect([1, 3, 4, 5].map((n) => glyph(iconState(idx, [ref(n)], true).cls))).toEqual(Array(4).fill('error ring'))
+    expect(icon(idx, 5, 'Needs Input', true)).toBe('idle ring')
   })
 
-  it('is blue for an interactive session: a disk while its agent runs, else a ring (#895)', () => {
+  it('is blue for an interactive session with no ticket, and has the status color on a ticket (#895, #917)', () => {
     const idx = workersOf(snap([
       win('a', 'idle', '%1', tk(1), {interactive: true}),
       win('b', 'shell', '%2', tk(2), {interactive: true, found_session: '0123abcd-0123-4567-89ab-0123456789ab'}),
     ]))
-    expect([1, 2].map((n) => glyph(iconState(idx, [ref(n)]).cls))).toEqual(['interactive disk', 'interactive ring'])
+    expect([1, 2].map((n) => icon(idx, n, null))).toEqual(['interactive disk', 'interactive ring'])
+    expect([1, 2].map((n) => icon(idx, n, 'Merging'))).toEqual(['merging disk', 'merging ring'])
+    expect([1, 2].map((n) => icon(idx, n, 'Backlog'))).toEqual(['muted disk', 'muted ring'])
+  })
+
+  it('keeps the status color when a new windows snapshot paints it', () => {
+    const el = document.createElement('div')
+    el.innerHTML = iconHtml([ref(1)], 'w', false, workersOf(snap()), 'Merging')
+    paintIcons(el, workersOf(snap([win('w', 'working', '%1', tk(1))])))
+    expect(glyph(el.querySelector<HTMLElement>('.wicon')!)).toBe('merging disk')
   })
 
   it('has a legend with each shape', () => {
-    const shapes = [...ICON_LEGEND.matchAll(/class="wicon w-([\w-]+)"/g)].map((m) => shape(m[1]))
-    expect(shapes).toEqual(['disk', 'disk', 'disk', 'ring', 'ring', 'x', 'disk', 'ring'])   // the last two: interactive (#895)
+    const el = document.createElement('div')
+    el.innerHTML = ICON_LEGEND
+    expect(Array.from(el.querySelectorAll<HTMLElement>('.wicon')).map(glyph))
+      .toEqual(['working disk', 'working ring', 'muted x', 'interactive disk', 'interactive ring'])
     expect(ICON_LEGEND).toContain('never started')
+  })
+})
+
+describe('workflow status of a ticket (#917)', () => {
+  it('is the status of the PR, else of the ticket', () => {
+    expect(effectiveStatus('In Progress', [])).toBe('In Progress')
+    expect(effectiveStatus('In Progress', ['Merging'])).toBe('Merging')
+    expect(effectiveStatus('Needs Input', ['Ready'])).toBe('Ready')
+  })
+
+  it('does not count a PR that is done', () => {
+    expect(effectiveStatus('In Progress', ['Done', 'Canceled'])).toBe('In Progress')
+    expect(effectiveStatus('In Progress', ['Done', 'Merging'])).toBe('Merging')
+  })
+
+  it('takes the PR that needs attention first, in each order', () => {
+    const order = ['Human Review', 'Blocked', 'In Progress', 'Auto Review', 'Merge Queue', 'Ready']
+    for (let i = 0; i < order.length; i++) {
+      expect(effectiveStatus('Active', order.slice(i))).toBe(order[i])
+      expect(effectiveStatus('Active', order.slice(i).reverse())).toBe(order[i])
+    }
   })
 })
 
@@ -165,11 +232,26 @@ describe('Table view icon', () => {
     const rows = t.groups[0].rows
     expect(rowRefs(rows.find((r: Row) => r.number === 2)!)).toEqual([ref(2), ref(3)])
     const h = tableHtml(t, undefined, workersOf(snap([win('w', 'working', '%7', tk(3))])))
-    expect(rowHtmlOf(h, 2)).toContain(`<button type="button" class="wicon w-working" data-wrefs="${ref(2)} ${ref(3)}"`)
+    expect(rowHtmlOf(h, 2)).toContain(`<button type="button" class="wicon w-working" data-wrefs="${ref(2)} ${ref(3)}" data-tone="active"`)
     expect(rowHtmlOf(h, 1)).toContain('class="wicon w-none"')   // a Backlog card: no worker yet, still clickable
-    expect(rowHtmlOf(h, 4)).toMatch(/class="wicon w-input" data-wrefs="[^"]*" data-winput="1"/)
+    expect(rowHtmlOf(h, 4)).toMatch(/class="wicon w-input" data-wrefs="[^"]*" data-tone="human" data-winput="1"/)
     expect(rowHtmlOf(h, 5)).toContain('<td class="t wk"></td>')   // done: no icon
     expect(rowHtmlOf(h, 5)).not.toBe('')
+  })
+
+  it('has the status of the PR over that of the issue, and of the issue with no usable PR (#917)', () => {
+    const b: Board = {...B, cards: [
+      issue(1, 'In Progress'), pr(11, 'Merging', [ref(1)]),
+      issue(2, 'Needs Input'), {...pr(12, 'Done', [ref(2)]), state: 'MERGED', closed: '2026-12-16T10:00:00Z'},
+      issue(3, 'Blocked', {closedBy: [{ref: ref(13), title: 'on no loaded board'}]}),
+      issue(4, 'Active'),
+      pr(15, 'Human Review', []),
+    ]}
+    const t = buildTable([b], 'all', false, {now: NOW, hidden: []})
+    const status = (n: number) => rowStatus(t.groups[0].rows.find((r: Row) => r.number === n)!)
+    expect([1, 2, 3, 4, 15].map(status)).toEqual(['Merging', 'Needs Input', 'Blocked', 'Active', 'Human Review'])
+    const h = tableHtml(t, undefined, workersOf(snap([], [parked('w', 'k', tk(1))])))
+    expect(rowHtmlOf(h, 1)).toContain(`class="wicon w-parked" data-wrefs="${ref(1)} ${ref(11)}" data-tone="queue"`)
   })
 
   it('has no icon on a canceled or closed row that only the search shows', () => {
@@ -185,14 +267,31 @@ describe('Table view icon', () => {
   })
 
   it('escapes the popup label', () => {
-    expect(iconHtml([ref(1)], 'Worker: <b>"x"', false, null)).toContain('data-wlabel="Worker: &lt;b&gt;&quot;x&quot;"')
+    expect(iconHtml([ref(1)], 'Worker: <b>"x"', false, null, 'Active')).toContain('data-wlabel="Worker: &lt;b&gt;&quot;x&quot;"')
+  })
+})
+
+describe('the PR statuses of the board cards (#917)', () => {
+  it('links by closes and by closedBy, over all boards, and counts each PR card once', () => {
+    const other: Board = {...B, number: 4, key: 'tangentcode/4', cards: [pr(11, 'Merging', [ref(1).toUpperCase()]), pr(12, 'Auto Review', [])]}
+    const b: Board = {...B, cards: [issue(1, 'Active', {closedBy: [{ref: ref(11)}]}), issue(2, 'Active', {closedBy: [{ref: ref(12)}]}), issue(3, 'Active')]}
+    const m = prStatuses([b, other])
+    expect([...m]).toEqual([[ref(1), ['Merging']], [ref(2), ['Auto Review']]])
+  })
+
+  it('leaves out a closed or done PR, and keys by repo', () => {
+    const b: Board = {...B, cards: [
+      issue(1, 'Active'), {...pr(11, 'In Progress', [ref(1)]), state: 'CLOSED'}, pr(12, 'Done', [ref(1)]),
+      pr(13, 'Merging', ['tangentcode/minnow#1']),
+    ]}
+    expect([...prStatuses([b])]).toEqual([['tangentcode/minnow#1', ['Merging']]])
   })
 })
 
 describe('paint', () => {
   it('paints the icons in place with a new snapshot', () => {
     const el = document.createElement('div')
-    el.innerHTML = iconHtml([ref(1)], 'Worker: meth-1', false, workersOf(snap())) + iconHtml([ref(4)], 'w', true, null)
+    el.innerHTML = iconHtml([ref(1)], 'Worker: meth-1', false, workersOf(snap()), 'Active') + iconHtml([ref(4)], 'w', true, null, 'Needs Input')
     paintIcons(el, workersOf(snap([win('w', 'idle', '%2', tk(1))])))
     const [a, b] = Array.from(el.querySelectorAll('button.wicon')) as HTMLElement[]
     expect(a.className).toBe('wicon w-idle')

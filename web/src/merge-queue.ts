@@ -3,7 +3,8 @@
 // The local Merge Queue / Merging runner shows its live output in one tmux window of the swarm
 // (tangentswarm/mergequeue.py, default name 'merge-queue'). The button opens that window in the
 // live pane modal (main.ts, #pane-modal, /status/api/pane). Next to it, the indicator says what
-// the runner does and how long ago that changed: the worker icon colors (.wicon) for the icon,
+// the runner does and how long ago that changed: the worker icon (.wicon) for the icon, in the
+// color of the column of its PRs (#917: Merging or Merge Queue; red for a failed run),
 // and the stopwatch age and heat of the Table view (fmtAge, heatOf) for the age.
 //
 // The data is `merge_queue` of the windows snapshot (web/server/dump_status.py):
@@ -14,6 +15,7 @@
 // so a run that stopped moving still shows red.
 // This file is plain data and strings, so it is tested in node.
 import { fmtStamp } from './display-tz.ts';
+import { statusTone } from './status-tone.ts';
 import { fmtAge, heatOf } from './table-view.ts';
 
 export interface MergeQueue {
@@ -28,6 +30,9 @@ export interface MergeQueue {
   entered?: number | null;
   suites?: { done: number; total: number; failed: number } | null;
 }
+
+// The column of the PRs that a state is about (#917): the color of the icon.
+const COLUMN: Record<string, string> = { running: 'Merging', waiting: 'Merge Queue' };
 
 export interface Indicator {
   icon: string;   // the class of the icon: 'ok' (a check mark) or a worker icon class (w-<icon>)
@@ -67,10 +72,11 @@ export function indicator(mq: MergeQueue | null | undefined, now: number): Indic
 export function indicatorHtml(mq: MergeQueue | null | undefined, now: number): string {
   const s = indicator(mq, now);
   if (!s) return '';
+  const tone = s.icon === 'error' ? '' : statusTone(COLUMN[mq?.state || '']);
   const icon = s.icon === 'ok'
     ? '<span class="mq-ok" aria-hidden="true">\u2713</span>'
     // 'none' is a state that is not known. The X of w-none says "never started" (#894).
-    : `<span class="wicon w-${esc(s.icon === 'none' ? 'unknown' : s.icon)}" aria-hidden="true"></span>`;
+    : `<span class="wicon w-${esc(s.icon === 'none' ? 'unknown' : s.icon)}"${tone ? ` data-tone="${tone}"` : ''} aria-hidden="true"></span>`;
   const age = s.age ? ` <span class="mq-age${s.heat ? ` age-${esc(s.heat)}` : ''}">${esc(s.age)}</span>` : '';
   return `${icon} <span class="mq-text">${esc(s.text)}</span>${age}`;
 }

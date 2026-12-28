@@ -2,9 +2,10 @@
 //
 // Each row that is not done has a small round button. Its look says the state of the swarm
 // worker of the ticket: no worker yet, working, idle, at its usage limit, blocked on a menu,
-// needs input, parked, or a window with no Claude. The color is that status. The shape is the
+// needs input, parked, or a window with no Claude. The tooltip says that state. The shape is the
 // life of the agent (#894, style.css): a disk is a live agent, a ring is an agent that ran before
-// and does not run now, and a gray X is a ticket that never had an agent.
+// and does not run now, and a thin gray X is a ticket that never had an agent. The color of a disk
+// or a ring is the workflow status of the ticket (#917, status-tone.ts): of its PR, else its own.
 // A click opens the worker popup of the Windows view (main.ts: the same modal, the same /status/api/pane and parked-screen
 // endpoints, the same WebSocket pane push). With no worker the popup says so, and it shows the
 // live screen as soon as a worker starts.
@@ -13,6 +14,7 @@
 // index as the worker badge of the board cards (server/worker-index.mts). A row is the issue
 // and its linked PRs: the best worker of any of them is the worker of the row.
 // This file is plain data and strings, so it is tested in node.
+import { statusTone } from './status-tone.ts';
 import { beats, isInteractive, workerIndex, type Worker } from '../server/worker-index.mts';
 
 export type Index = Map<string, Worker>;
@@ -39,7 +41,8 @@ export function bestWorker(idx: Index | null | undefined, refs: string[]): Worke
   return best;
 }
 
-// An interactive session (#895) is blue: a disk while its agent runs, a ring when none runs.
+// An interactive session (#895): a disk while its agent runs, a ring when none runs. It is blue
+// when it has no ticket (#917).
 const LIVE_WORDS: Record<string, string> = {
   working: 'working', idle: 'idle at prompt', limit: 'waits for its usage limit to reset',
   blocked: 'blocked on a screen that needs attention',
@@ -94,11 +97,12 @@ function esc(s: unknown): string {
 
 // The icon button. refs: the ticket and its linked PRs. label: the title of the popup.
 // main.ts paints it again in place on each windows push (paintIcons), so it stays live
-// between two board pushes.
-export function iconHtml(refs: string[], label: string, needsInput: boolean, idx: Index | null | undefined): string {
+// between two board pushes. status: the workflow status of the ticket (#917), its color; null when
+// there is no ticket. A status with no tone (Backlog, Ready, ...) gives data-tone="": muted.
+export function iconHtml(refs: string[], label: string, needsInput: boolean, idx: Index | null | undefined, status: string | null): string {
   const s = iconState(idx, refs, needsInput);
   const tip = `${s.label}. Click to see its screen.`;
-  return `<button type="button" class="wicon w-${esc(s.cls)}" data-wrefs="${esc(refs.join(' '))}"`
+  return `<button type="button" class="wicon w-${esc(s.cls)}" data-wrefs="${esc(refs.join(' '))}"${status === null ? '' : ` data-tone="${statusTone(status)}"`}`
     + `${needsInput ? ' data-winput="1"' : ''} data-wlabel="${esc(label)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
 }
 
@@ -106,7 +110,8 @@ export function iconHtml(refs: string[], label: string, needsInput: boolean, idx
 export const iconRefs = (el: { dataset: Record<string, string | undefined> }): string[] =>
   (el.dataset.wrefs || '').split(' ').filter(Boolean);
 
-// Paint every icon under root with the state of idx.
+// Paint every icon under root with the state of idx. The color (data-tone) is of the board data, so
+// it stays until the next board push draws the icon again.
 export function paintIcons(root: ParentNode, idx: Index | null | undefined): void {
   for (const el of Array.from(root.querySelectorAll<HTMLElement>('button.wicon'))) {
     const s = iconState(idx, iconRefs(el), el.dataset.winput === '1');
@@ -117,8 +122,7 @@ export function paintIcons(root: ParentNode, idx: Index | null | undefined): voi
   }
 }
 
-const key = (...cls: string[]): string => cls.map((c) => `<span class="wicon w-${c}"></span>`).join('');
-export const ICON_LEGEND = `<span class="k">${key('working', 'idle', 'blocked')} live worker: working, idle, blocked (click for its screen)</span>`
-  + `<span class="k">${key('parked', 'input')} worker not running: parked, needs input or no Claude</span>`
+const key = (cls: string, tone?: string): string => `<span class="wicon w-${cls}"${tone ? ` data-tone="${tone}"` : ''}></span>`;
+export const ICON_LEGEND = `<span class="k">worker, in the color of the PR's column, else the issue's: ${key('working', 'active')} its agent runs (click for its screen) ${key('parked', 'active')} it ran before, and does not run now</span>`
   + `<span class="k">${key('none')} worker never started</span>`
-  + `<span class="k">${key('user', 'user-off')} interactive session: agent runs, no agent runs now</span>`;
+  + `<span class="k">${key('user')}${key('user-off')} interactive session with no ticket: agent runs, no agent runs now</span>`;

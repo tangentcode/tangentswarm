@@ -6,6 +6,7 @@
 import { boardKeyOf, boardTag, columnOfStatus, columnOrder, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { WINDOW_PREFIX, isInteractive, windowKey } from '../server/worker-index.mts';
 import { bestWorker, ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
+import { effectiveStatus, statusTone, type Tone } from './status-tone.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { fmtStamp } from './display-tz.ts';
 import { labelClass, labelHtml, mergeLabels } from './label-pill.ts';
@@ -647,23 +648,12 @@ export function markTip(m: Mark): string {
 // The move cue of a mark (#642, move-cue.ts): a mark that just moved or is new flashes.
 export type MarkCue = (m: Mark) => { tip: string } | null;
 
-// The color of a mark (#782): one scheme for issues and PRs, by the mark's column.
-// active: green, review: blue, human: gold, blocked: red, queue: purple, done: dim.
-// Triage and Discuss wait for a person too: gold (#843).
-// Any other column (Inbox, Backlog, Deferred, Ready, ...) has no tone: muted.
-export type MarkTone = 'active' | 'review' | 'human' | 'blocked' | 'queue' | 'done' | '';
-const TONES: Record<string, MarkTone> = {
-  'in progress': 'active', 'active': 'active',
-  'auto review': 'review',
-  'needs input': 'human', 'human review': 'human', 'triage': 'human', 'discuss': 'human',
-  'blocked': 'blocked',
-  'pre-merge': 'queue', 'merge queue': 'queue', 'staging': 'queue', 'merging': 'queue',  // #795
-  'done': 'done', 'canceled': 'done', 'cancelled': 'done',
-};
+// The color of a mark (#782): one scheme for issues and PRs, by the mark's column (status-tone.ts).
+export type MarkTone = Tone;
 export function markTone(m: Pick<Mark, 'column' | 'offboard'>): MarkTone {
   // A PR on no loaded board is drawn in its issue's column: that column is not its state.
   if (m.offboard) return '';
-  return TONES[String(m.column || '').trim().toLowerCase()] || '';
+  return statusTone(m.column);
 }
 
 // why: the row's answer of /status/api/why (#788), when it is loaded: a mark in Needs Input or
@@ -800,10 +790,39 @@ export function rowRefs(r: Row): string[] {
   return refs;
 }
 const rowNeedsInput = (r: Row): boolean => r.marks.some((m) => !m.offboard && isNeedsInput(m.column));
+// The workflow status of a row (#917), the color of its icon: of its PRs, else of its own card.
+// null: a session row has no ticket (#895). An offboard PR is drawn in its issue's column, so
+// its own status is not known.
+export const rowStatus = (r: Row): string | null => (r.session ? null
+  : effectiveStatus(r.column, r.marks.filter((m) => m.kind === 'pr' && !m.offboard).map((m) => m.column)));
+// The statuses of the open PRs of each issue ('owner/repo#n' in lower case), for the board cards
+// (#917). boards: all loaded boards, as a PR can be on another board than its issue. The links
+// are those of tableRows: the PR's "closes" and the issue's "closedBy".
+export function prStatuses(boards: Board[]): Map<string, string[]> {
+  const cards = boards.flatMap((b) => (b.cards || []) as TCard[]);
+  const issuesOf = new Map<string, Set<string>>();   // PR ref -> the issues that it closes
+  const add = (pr: string, issue: string) => {
+    if (pr && issue) (issuesOf.get(pr) || issuesOf.set(pr, new Set()).get(pr)!).add(issue);
+  };
+  for (const c of cards) {
+    const ref = refOf(c.repo, c.number);
+    if (c.kind === 'issue') {
+      for (const p of Array.isArray(c.closedBy) ? c.closedBy : []) if (p && typeof p.ref === 'string') add(p.ref.toLowerCase(), ref);
+    } else if (c.kind === 'pr') {
+      for (const k of c.closes || []) add(ref, String(k).toLowerCase());
+    }
+  }
+  const out = new Map<string, string[]>();
+  for (const c of cards) {
+    if (c.kind !== 'pr' || !isOpenCard(c)) continue;
+    for (const k of issuesOf.get(refOf(c.repo, c.number)) || []) (out.get(k) || out.set(k, []).get(k)!).push(colOf(c));
+  }
+  return out;
+}
 export function rowIcon(r: Row, workers: Index | null | undefined): string {
   if (r.done || r.gone) return '';
   const label = r.session ? `Interactive session: ${r.title}` : `Worker: ${rowId(r)} ${r.title || ''}`.trim();
-  return iconHtml(rowRefs(r), label, rowNeedsInput(r), workers);
+  return iconHtml(rowRefs(r), label, rowNeedsInput(r), workers, rowStatus(r));
 }
 // The state of a row's icon, as rowIcon draws it (the worker sort, #717).
 export const rowIconState = (r: Row, workers: Index | null | undefined): IconState =>
@@ -1104,7 +1123,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (focus: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working" data-tone="active"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';

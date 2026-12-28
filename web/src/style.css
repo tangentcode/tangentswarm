@@ -474,14 +474,16 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table tr.clickable { cursor: pointer; }
 /* A mark's color comes from its column (#782, markTone in table-view.ts): the same for issues and
    PRs. A mark with no tone (Inbox, Backlog, Ready, ..., or a PR on no loaded board) is
-   muted. Every tone reads on the even, odd and hovered cells. */
+   muted. Every tone reads on the even, odd and hovered cells. The worker icons (.wicon) have the
+   same colors, by the workflow status of their ticket (#917, status-tone.ts). */
+.wicon { --mk: var(--muted); }
 .sq { --mk: var(--muted); display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin: 1px; }
-.sq[data-tone="active"] { --mk: var(--working); }
-.sq[data-tone="review"] { --mk: var(--program); }
-.sq[data-tone="human"] { --mk: var(--idle); }
-.sq[data-tone="blocked"] { --mk: var(--error); }
-.sq[data-tone="queue"] { --mk: var(--merging); }
-.sq[data-tone="done"] { --mk: var(--shell); }
+.wicon[data-tone="active"], .sq[data-tone="active"] { --mk: var(--working); }
+.wicon[data-tone="review"], .sq[data-tone="review"] { --mk: var(--program); }
+.wicon[data-tone="human"], .sq[data-tone="human"] { --mk: var(--idle); }
+.wicon[data-tone="blocked"], .sq[data-tone="blocked"] { --mk: var(--error); }
+.wicon[data-tone="queue"], .sq[data-tone="queue"] { --mk: var(--merging); }
+.wicon[data-tone="done"], .sq[data-tone="done"] { --mk: var(--shell); }
 .sq.issue { background: var(--mk); border-radius: 2px; }
 .sq.pr { background: var(--mk); transform: rotate(45deg) scale(0.78); border-radius: 2px; }
 .sq.pr.draft { background: transparent; border: 2px solid var(--mk); }
@@ -530,22 +532,18 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .sq.moved { animation: sq-moved 2.4s ease-out 1; }
 @media (prefers-reduced-motion: reduce) { .kcard.moved { animation: sq-moved 2.4s ease-out 1; } }
 /* the worker status icon (#639): a Table row and a board card. A click opens the worker popup.
-   The color (--wc) is the status. The shape is the life of the agent (#894): a disk is a live
-   agent, a ring is an agent that ran before and does not run now, an X is no agent yet. A
-   dashed ring is not known. */
+   The color (--mk) is the workflow status of the ticket (#917, above). The shape is the life of
+   the agent (#894): a disk is a live agent, a ring is an agent that ran before and does not run
+   now, an X is no agent yet. A dashed ring is not known. */
 .wicon { display: inline-block; width: 12px; height: 12px; padding: 0; border-radius: 50%; border: 2px solid transparent; background: none; cursor: pointer; vertical-align: middle; box-sizing: border-box; }
 .legend .wicon { cursor: default; margin-right: 2px; }
 .wicon:hover, .wicon:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
-.wicon.w-working { --wc: var(--working); }
-.wicon.w-idle, .wicon.w-limit { --wc: var(--idle); }
-.wicon.w-blocked, .wicon.w-input, .wicon.w-dead { --wc: var(--error); }
-.wicon.w-parked { --wc: var(--shell); }
-.wicon.w-none { --wc: var(--muted); }
-.wicon.w-user, .wicon.w-user-off { --wc: var(--interactive); }   /* an interactive session (#895) */
-.wicon.w-working, .wicon.w-idle, .wicon.w-limit, .wicon.w-blocked, .wicon.w-user { background: var(--wc); }
+.wicon.w-user:not([data-tone]), .wicon.w-user-off:not([data-tone]) { --mk: var(--interactive); }   /* an interactive session with no ticket (#895) */
+.wicon.w-working, .wicon.w-idle, .wicon.w-limit, .wicon.w-blocked, .wicon.w-user { background: var(--mk); }
 .wicon.w-limit { border: 2px dashed var(--muted); }
-.wicon.w-input, .wicon.w-parked, .wicon.w-dead, .wicon.w-user-off { border-color: var(--wc); }
-.wicon.w-none { border: 0; border-radius: 0; background: linear-gradient(45deg, transparent 42%, var(--wc) 42% 58%, transparent 58%), linear-gradient(-45deg, transparent 42%, var(--wc) 42% 58%, transparent 58%); }
+.wicon.w-input, .wicon.w-parked, .wicon.w-dead, .wicon.w-user-off { border-color: var(--mk); }
+/* a thin X, 8px wide in the 12px box, with a line of about 1.4px (#917): never a status color */
+.wicon.w-none { border: 0; border-radius: 0; background: linear-gradient(45deg, transparent 42%, var(--muted) 46% 54%, transparent 58%) center / 8px 8px no-repeat, linear-gradient(-45deg, transparent 42%, var(--muted) 46% 54%, transparent 58%) center / 8px 8px no-repeat; }
 .wicon.w-unknown { border: 2px dashed var(--muted); }
 .tv-table td.wk, .tv-table th.wk { width: 1%; padding-left: 0; padding-right: 0; text-align: center; }
 .kref .wicon { margin-left: 2px; }
