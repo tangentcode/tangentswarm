@@ -87,6 +87,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            anyone's move, a card added to the board already in Backlog, or a fast-track label
            added to an open issue on the board. Project 4: the cascade; Project 6: the
            Backlog pull of swarm-promoted (p6merge.request_pull); a manager board: nothing
+  backlog_hold  the `blocked` label is added to an issue or PR, or a card comes into Backlog by
+           anyone's move (tangentswarm #898): a blocked item in Backlog goes to Blocked, after a
+           fresh read (blocked.hold_backlog). It runs before the fill and pr_col of the same move
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
@@ -572,6 +575,14 @@ def unblocked_action(n, item, what):
                   dict(stamp=item.get('updated_at') or ''))
 
 
+def blocked_label_action(action, p, n, what):
+    """tangentswarm #898: the 'backlog_hold' Action of a `labeled` event of the `blocked` label, by
+    anyone, or None. A blocked item in Backlog goes to Blocked."""
+    if action != 'labeled' or ((p.get('label') or {}).get('name') or '').strip().lower() != BLOCKED_LABEL:
+        return None
+    return Action('backlog_hold', n, f"{what} #{n} got the {BLOCKED_LABEL} label")
+
+
 def closes_item(event, p):
     """True for the close or merge of an issue or PR: it may be the blocker of a `blocked`
     item (tangentswarm #245)."""
@@ -709,6 +720,9 @@ def _classify(event, p):
         main = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
         if unblocked_by_hand(action, p):
             return [unblocked_action(n, pr, 'PR')]
+        held = blocked_label_action(action, p, n, 'PR')
+        if held:
+            return [held]
         if action in ('labeled', 'unlabeled', 'assigned', 'unassigned', 'review_requested',
                       'review_request_removed', 'milestoned', 'demilestoned', 'locked', 'unlocked'):
             return [Action('skip', pr=n, why=f'pull_request {action}')]
@@ -769,6 +783,9 @@ def _classify(event, p):
                            dict(reason=reason))]
         if unblocked_by_hand(action, p):
             return [unblocked_action(i.get('number'), i, 'issue')]
+        held = blocked_label_action(action, p, i.get('number'), 'issue')
+        if held:
+            return [held]
         name = ((p.get('label') or {}).get('name') or '').strip()
         if action == 'labeled' and board.is_fast_track([name]) and (i.get('state') or 'open') == 'open':
             # tangentswarm #495: a fast-track label changes what the fill starts next
@@ -806,6 +823,9 @@ def project_move(p):
     i = _issue_col_action(p)
     if i is not None:
         acts = [a for a in acts if a.kind != 'skip'] + [i]
+    h = _backlog_hold_action(p)
+    if h is not None and not any(a.kind == 'answered' for a in acts):  # do_answered holds it itself (#432)
+        acts = [a for a in acts if a.kind != 'skip'] + [h]  # before pr_col and the fill
     r = _pr_col_action(p)
     if r is not None:
         acts = [a for a in acts if a.kind != 'skip'] + [r]
@@ -916,6 +936,25 @@ def _pr_col_action(p):
         return None
     return Action('pr_col', 0, f"card moved {frm} -> {to}: a pull request card in an issue column",
                   dict(node=node, item=it, board=b.number, to=to))
+
+
+def _backlog_hold_action(p):
+    """tangentswarm #898: the 'backlog_hold' Action of a card that comes into Backlog by anyone's
+    move, or is added to the board there, or None. A draft issue has no labels and no links."""
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return None
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node = item.get('content_node_id')
+    if frm == to or to != board.BACKLOG or not node or item.get('content_type') == 'DraftIssue' or \
+            all(x.manager for x in board.parts(b)):  # a manager bot runs its own flow
+        return None
+    return Action('backlog_hold', 0, f"card moved {frm} -> {to}: a blocked item does not stay there",
+                  dict(node=node, board=b.number))
 
 
 def _done_labels_action(p):
@@ -2576,6 +2615,28 @@ class Executor:
         if self.dry:
             return self.note(f"would run the unblock step of {self.repo}#{a.pr}")
         self.note((self.unlabeled or blocked.unlabeled)(self.repo, a.pr, a.args.get('stamp') or ''))
+
+    hold_backlog = None  # tangentswarm #898: blocked.hold_backlog; tests set a fake
+
+    def do_backlog_hold(self, a):
+        """tangentswarm #898: an item got the `blocked` label or came into Backlog. When it is in
+        Backlog now and is blocked (the label, or an open native blocker), its card goes to
+        Blocked. blocked.hold_backlog reads the item again first, under its lock, so a late or
+        repeated event changes nothing. A failure is an error of this action; the sweep of
+        swarm-promoted looks again within blocked.SWEEP_EVERY s."""
+        from . import blocked
+        n = a.pr or self.pr_of(a.args['node'])
+        if not n:
+            return self.note('backlog_hold: not an issue or PR of this board')
+        if self.dry:
+            return self.note(f"would move {self.repo}#{n} {board.BACKLOG} -> {board.BLOCKED} if it is blocked")
+
+        def move(repo, x, kind, card, to, frm):
+            board.move_card(self.g, card, to, self._sh, n=x, b=self.board_, repo=repo, kind=kind, frm=frm)
+        r = (self.hold_backlog or blocked.hold_backlog)(self.repo, n, gql=self.g.get('gql'), sh=self._sh, move=move)
+        if r['state'] == 'error':
+            raise RuntimeError(r['why'])
+        self.note(r['why'])
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])

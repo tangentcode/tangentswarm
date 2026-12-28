@@ -1711,6 +1711,16 @@ The board card shows the label, as it shows every label of the PR.
   label. When it has none, the PR goes to In Progress and its worker is resumed. A blocker that
   cannot be read changes nothing: the next sweep tries again. So a Needs Input PR that someone
   moves to Blocked by hand comes back to the flow before the sanity check reports its issue.
+- A blocked item never sits in Backlog (tangentswarm #898). An issue or PR in Backlog with the
+  `blocked` label, or with an open native blocker, goes to Blocked. An issue with an open
+  blocker and no label gets the label first. For a PR, a hold or an open blocker of the issue it
+  closes counts too. swarm-webhook does this at once when the label is added and when anyone
+  moves a card into Backlog. The 5-minute sweep reads the Backlog of every board (not a board
+  with `flow = "manager"`, and not a board without a Blocked column) as the backstop. The sweep
+  also finds a "Blocked by" link that was added to a card already in Backlog: the webhook gets
+  no event for that. An item with no label and no open blocker stays in Backlog. A person who
+  removes the label while a native blocker is still open sees the issue go back to Blocked
+  with the label: remove the link to release it.
 - A card that waits only on unlanded tickets goes to Blocked, with native blocked-by links and
   the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
   Blocked (tangentswarm #432).
