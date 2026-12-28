@@ -5,6 +5,7 @@ import {DEFAULT_TZ, setDisplayTz} from './display-tz.ts'
 import {heldHtml, launchIndicator, type HeldLaunch, type Launcher} from './launch-status.ts'
 import {SHELL_HTML} from './shell.ts'
 
+const src = (name: string) => readFileSync(new URL(name, import.meta.url), 'utf8')
 const LOAD_WHY = 'load 5.5 on 4 cores (holds at 6.0)'
 const room = (o = {}) => ({free: 3, why: '', live: 2, cap: 10, queued: 0, load: 1.25, cpus: 4, load_max: 6, ...o})
 const row = (o: Partial<HeldLaunch> = {}): HeldLaunch => ({repo: 'acme/tool', issue: 7, title: 'Fix it', kind: 'issue',
@@ -84,7 +85,7 @@ describe('the page', () => {
   })
 
   it('is painted on each snapshot and on a change of the time zone', () => {
-    const main = readFileSync(new URL('./main.ts', import.meta.url), 'utf8')
+    const main = src('./main.ts')
     expect(main).toMatch(/mqChanged\(\);\n\s*paintLaunch\(\);/)
     expect(main).toMatch(/onDisplayTz\(\(\) => \{[^}]*paintLaunch\(\);/)
   })
