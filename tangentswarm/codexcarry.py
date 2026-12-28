@@ -44,6 +44,13 @@ so a hunk with the same context lines could also have moved. landed() leaves out
 that are the same and placed, so a merge that both lands some hunks on main and moves the
 context of others still carries.
 
+A commit can also change only the test selection of the PR (tangentswarm #888: 9 rounds in one
+week on platform, all clean): it adds a path to scripts/affected-tests after the local CI audit
+failed. find() also carries when the PR's own change differs only in the files of
+SELECTION_FILES: every other file has the same own lines in the same place (placed()), and no
+other file was added to or dropped from the PR's change. The compare is always against the
+last head that Codex reviewed, so two such commits in a row carry too.
+
 When no carry fires, find() says why with a short code (Why.code: one of MISS_CODES), and
 codexrounds logs it on the round row (detail "no_carry"), so the weekly review can count the
 misses by cause (tangentswarm #822).
@@ -65,6 +72,9 @@ MARK = '<!-- swarm-codex-carry'
 MARK_RE = re.compile(r'<!-- swarm-codex-carry\s*(\{.*?\})\s*-->', re.S)
 AUTHORS = (localcfg.HUMAN_LOGIN, localcfg.MINBOT_LOGIN)  # the swarm's gh identities
 MAX_FILES = 300  # GitHub compare lists at most 300 files
+# The test selection of a repo and its audit: no product code (tangentswarm #888).
+SELECTION_FILES = frozenset({'scripts/affected-tests', 'test/ci/test_affected_tests.py'})
+SELECTION = 'affected-tests'  # the marker's "only" value for a SELECTION_FILES carry
 
 
 def _login(node):
@@ -72,11 +82,19 @@ def _login(node):
     return name[:-len('[bot]')] if name.endswith('[bot]') else name
 
 
-def body(head, frm, pid, landed=False, own=False):
+def body(head, frm, pid, landed=False, own=False, selection=False):
     """The marker comment for head, carried from frm. landed: the patch only dropped changes
     that main already landed (tangentswarm #790). own: the PR's own lines are the same, only
-    their context moved (tangentswarm #822)."""
-    d = json.dumps({'head': head, 'from': frm, 'patch': pid})
+    their context moved (tangentswarm #822). selection: only SELECTION_FILES differ
+    (tangentswarm #888); the marker then has "only", for the readers' text (how())."""
+    d = {'head': head, 'from': frm, 'patch': pid}
+    if selection:
+        d['only'] = SELECTION
+    d = json.dumps(d)
+    if selection:
+        return (f"Codex review skipped for {head[:8]}: since {frm[:8]}, where Codex was clean, the PR's own "
+                f"change differs only in the test selection ({', '.join(sorted(SELECTION_FILES))}). "
+                f"The clean result carries forward (tangentswarm #888).\n\n{MARK} {d} -->")
     if own:
         return (f"Codex review skipped for {head[:8]}: the PR's own added and removed lines are the same as "
                 f"on {frm[:8]}, where Codex was clean. Only the context lines around them moved (main changed). "
@@ -117,16 +135,33 @@ def codex_clean_on(pr, head):
         return False
 
 
-def carried(pr):
-    """The head the PR head's clean result is carried from, or None. Only a swarm marker that
-    names the head, from a head where Codex is clean in this read."""
+def _carry_mark(pr):
+    """The marker that carries a clean result to the PR head, or None."""
     head = pr.get('headRefOid') or ''
     if not head:
         return None
     for d in reversed(marks(pr)):
         if d['head'] == head and d['from'] != head and codex_clean_on(pr, d['from']):
-            return d['from']
+            return d
     return None
+
+
+def carried(pr):
+    """The head the PR head's clean result is carried from, or None. Only a swarm marker that
+    names the head, from a head where Codex is clean in this read."""
+    d = _carry_mark(pr)
+    return d['from'] if d else None
+
+
+def selection_only(pr):
+    """True when the PR head's clean result is carried over a change of only SELECTION_FILES
+    (tangentswarm #888). A marker from before #888 has no "only": False."""
+    return (_carry_mark(pr) or {}).get('only') == SELECTION
+
+
+def how(pr):
+    """Why the PR head's result is carried, in a few words for a status line."""
+    return f'only {SELECTION} changed' if selection_only(pr) else 'same patch'
 
 
 def open_threads(pr):
@@ -457,6 +492,7 @@ def last_head(n, repo, store):
 
 LANDED_WHY = 'only drops changes that main landed'
 OWN_WHY = "the PR's own lines are the same"
+SELECTION_WHY = f'only {SELECTION}'
 
 # Why a carry did not fire (Why.code), logged on the round row (tangentswarm #822).
 MISS_CODES = (
@@ -495,6 +531,21 @@ def only_dropped(old, new):
     return all(k in oo and _subseq(v, oo[k]) for k, v in no.items())
 
 
+def _is_selection(key):
+    """True when an own() key is a file of SELECTION_FILES (and not a rename from another file)."""
+    _status, prev, name = key
+    return name in SELECTION_FILES and (not prev or prev in SELECTION_FILES)
+
+
+def only_selection(oo, no, same):
+    """True when the own changes oo and no (own()) differ only in SELECTION_FILES: every other
+    file is in both with the same own lines, and in the same place (same, from placed()). Pure
+    (tangentswarm #888)."""
+    old = {k: v for k, v in oo.items() if not _is_selection(k)}
+    new = {k: v for k, v in no.items() if not _is_selection(k)}
+    return old == new and set(old) <= set(same)
+
+
 def find(n, head, full, repo, store, patch_of=None, compare_of=None):
     """(from_head, patch id, why) when head can carry the clean result of the last reviewed
     head, else (None, None, why). why is a Why: why.code says the cause of a miss. compare_of(
@@ -529,14 +580,16 @@ def find(n, head, full, repo, store, patch_of=None, compare_of=None):
         if mb and nmb:
             moved = [] if mb == nmb else ((compare_of(repo, mb, nmb) or {}).get('files'))
         same = placed(old, new, moved)
-        if oo == no:
-            if same == set(oo):
-                if old == new:
-                    return frm, str(new), Why(f"same patch as {frm[:8]}, where Codex was clean", 'carry')
-                return frm, str(new), Why(f"{OWN_WHY} as on {frm[:8]}, where Codex was clean (main moved "
-                                          'only the context)', 'carry')
-            code = 'own-lines-moved' if isinstance(moved, list) else 'main-unknown'
-            return None, None, Why(f"the patch differs from {frm[:8]} ({code})", code)
+        if oo == no and same == set(oo):
+            if old == new:
+                return frm, str(new), Why(f"same patch as {frm[:8]}, where Codex was clean", 'carry')
+            return frm, str(new), Why(f"{OWN_WHY} as on {frm[:8]}, where Codex was clean (main moved "
+                                      'only the context)', 'carry')
+    if (oo or no) and only_selection(oo, no, same):  # tangentswarm #888
+        return frm, str(new), Why(f"{SELECTION_WHY} differs from {frm[:8]}, where Codex was clean", 'carry')
+    if oo and oo == no:
+        code = 'own-lines-moved' if isinstance(moved, list) else 'main-unknown'
+        return None, None, Why(f"the patch differs from {frm[:8]} ({code})", code)
     code = 'own-lines-differ'
     if mb and getattr(old, 'hunks', None) is not None and getattr(new, 'hunks', None) is not None:
         main = compare_of(repo, mb, base)

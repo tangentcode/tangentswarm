@@ -2269,6 +2269,12 @@ give in full gets a Codex review. The Codex readers (`advance.codex_decision`,
 and only when Codex is clean on its "from" head in the same read. Codex findings on the head
 still win. When a read does not show the marker, the ask comes as a retry after the wait.
 
+A commit that changes only the test selection also carries (tangentswarm #888). When the PR's own
+change differs from the last Codex-clean head only in `scripts/affected-tests` and
+`test/ci/test_affected_tests.py` (`codexcarry.SELECTION_FILES`), the row is "skipped: only
+affected-tests". Any other file that differs, or whose lines moved to another place, gets a
+Codex review.
+
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `tangentcode/methodology`, `tangentcode/minbot`; tangentswarm #19, #89, #356): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.
