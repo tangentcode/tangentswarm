@@ -182,7 +182,7 @@ def codex_decision(pr, carry=True):
         from . import codexcarry
         frm = codexcarry.carried(pr)
         if frm:
-            return 'clean', f'Codex clean on {frm[:8]}, carried to {head[:8]} (same patch)'
+            return 'clean', f'Codex clean on {frm[:8]}, carried to {head[:8]} ({codexcarry.how(pr)})'
     return 'pending', f'no Codex result on {head[:8]}'
 
 

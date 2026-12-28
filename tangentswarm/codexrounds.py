@@ -29,7 +29,8 @@ An ask is known from the events DB (a round, retry or carry row with the head), 
 once-key in the tick state, or a person's "@codex review" on GitHub after the head commit.
 Before a first ask, a head with the same patch as the last reviewed head, where Codex was
 clean, gets no ask: the clean result carries forward with a marker comment and a codex-carry
-row "skipped: same patch" (tangentswarm #162, codexcarry).
+row "skipped: same patch" (tangentswarm #162, codexcarry). A head that differs from it only in
+the test selection (scripts/affected-tests) carries too: "skipped: only affected-tests" (#888).
 
     swarm-codex-rounds [--days 7] [--top 10]   the PRs with the most rounds, with each
                                                round's head and result
@@ -632,10 +633,12 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         if kind == 'carry':
             landed = codexcarry.LANDED_WHY in why
             own = codexcarry.OWN_WHY in why
-            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid, landed=landed, own=own), sleep=sleep,
-                            still=unchanged)
+            selection = why.startswith(f'skipped: {codexcarry.SELECTION_WHY}')
+            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid, landed=landed, own=own,
+                                                         selection=selection), sleep=sleep, still=unchanged)
             state.mark(key)
-            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo, landed=landed, own=own)
+            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo, landed=landed, own=own,
+                      selection=selection)
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         ghretry.comment(sh, repo, n, ASK, sleep=sleep, still=unchanged)
         state.mark(key)
@@ -678,11 +681,15 @@ def log_retry(n, head, by, why, store=None, now=None, repo=REPO):
     return k
 
 
-def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO, landed=False, own=False):
+def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO, landed=False, own=False,
+              selection=False):
     """Log a carried clean result: head has the same patch as frm, or (landed) the patch of frm
     less changes that main landed (tangentswarm #790), or (own) the same own added and removed
-    lines as frm, with other context (tangentswarm #822). Not a round."""
-    what = 'main landed the rest of the patch' if landed else 'same own lines' if own else 'same patch'
+    lines as frm, with other context (tangentswarm #822), or (selection) a change that differs
+    from frm only in codexcarry.SELECTION_FILES (tangentswarm #888). Not a round."""
+    from . import codexcarry
+    what = ('main landed the rest of the patch' if landed else 'same own lines' if own
+            else codexcarry.SELECTION_WHY if selection else 'same patch')
     try:
         (store or _store()).add_event('codex', CARRY, action=f"skipped: {what}", pr=int(n), actor=by, repo=repo,
                                       notes=[f"skipped: {what} on {(head or '')[:8]} as {(frm or '')[:8]}"],

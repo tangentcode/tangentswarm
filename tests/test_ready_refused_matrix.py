@@ -439,3 +439,17 @@ def test_a_bot_post_with_no_url_file_answers_false_and_never_raises():
     assert 'the POST to minbot failed' in sent
     assert alerts.tell_owner_bot('exception', PTW, 7, head=HS, reason='why', bot=alerts.exception_bot(PTW),
                                  post=lambda p: True) is True  # nothing was marked by the failed POST
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+def test_the_note_of_an_affected_tests_carry_does_not_say_same_patch(repo):
+    """tangentswarm #888: the head differs in the test selection, so the note must say that."""
+    from tangentswarm import advance
+    R.note_staged(repo, 7, HS, board.READY)
+    c = dict(carry(), body=codexcarry.body(HS, OLD, 'p2', selection=True))
+    full = opr(repo=repo, threads=[thread('T1')], comments=[receipt(CLEAN, head=OLD), c])
+    assert 'only affected-tests changed' in advance.codex_decision(full)[1]
+    w = GWorld([full], repo=repo)
+    assert w.m(7).run()['state'] == 'merged'
+    (note,) = [v['body'] for k, v in w.muts if k == 'reply']
+    assert OLD[:8] in note and HS[:8] in note and 'affected-tests' in note and 'same patch' not in note

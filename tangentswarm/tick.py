@@ -308,7 +308,7 @@ def codex_status(pr):
         return 'clean', 'Codex reviewed the head; no open inline thread'
     frm = codexcarry.carried(pr)
     if frm:
-        return 'clean', f'Codex clean on {frm[:8]}, carried to the head (same patch)'
+        return 'clean', f'Codex clean on {frm[:8]}, carried to the head ({codexcarry.how(pr)})'
     return 'pending', 'no Codex result on head'
 
 

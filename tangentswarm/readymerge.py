@@ -189,7 +189,7 @@ def passed_outdated(pr, head):
             return [], None
         if advance.codex_decision(pr, carry=True)[0] != 'clean':
             return [], None
-        rec = dict(rec, carried_from=frm)
+        rec = dict(rec, carried_from=frm, selection_only=codexcarry.selection_only(pr))
     ids = [t.get('id') for t in (pr.get('reviewThreads') or {}).get('nodes') or []
            if t.get('id') and not t.get('isResolved') and t.get('isOutdated')
            and advance._codex(((t.get('comments') or {}).get('nodes') or [{}])[0])]
@@ -575,8 +575,9 @@ class ReadyMerge:
                 continue
             try:
                 frm = (rec or {}).get('carried_from')
-                what = (f"Codex passed {frm[:8]} with no major issues ({url}), and the head {head[:8]} has the "
-                        "same patch (only the base moved)" if frm
+                same = ("differs from it only in the test selection (affected-tests)"
+                        if (rec or {}).get('selection_only') else "has the same patch (only the base moved)")
+                what = (f"Codex passed {frm[:8]} with no major issues ({url}), and the head {head[:8]} {same}" if frm
                         else f"Codex passed the head {head[:8]} with no major issues ({url})")
                 self.gql(REPLY_Q, id=tid, body=f"Outdated. {what}. The Ready sweep resolved this thread.")
             except Exception as e:
