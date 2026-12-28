@@ -314,6 +314,7 @@ tangentswarm/
   git.py           git helpers
   worktrees.py     one worktree per agent: layout, sync, .swarm.yaml, spawn/list/remove
   mcp_server.py    swarm-mcp (stdio, or Streamable HTTP with OAuth or an API key)
+  status_client.py read-only client of the status page API (board and status tools of swarm-mcp)
   agent_mcp_server.py  swarm-agent: agents' message tools (stdio, or one shared HTTP server)
   agent_report.py  report_status: agent done / needs-input / blocked reports and the swarm's actions
   http_app.py      Streamable HTTP app + auth wiring shared by swarm-mcp and swarm-agent
@@ -581,6 +582,23 @@ expose port 5002 or 5003.
 | `cloud_send_message(session_id, text)` | shell | send to a cloud session |
 | `cloud_get_latest_response(session_id)` | read | last transcript message |
 | `cloud_wait_for_response(session_id, text?, timeout_sec=120, poll_ms=1500)` | shell | send, then poll until settled (max 600s) |
+| `status_page_health` | read | does the status page service answer (the tools below need it) |
+| `list_boards` | read | the project boards, with the card count of each column |
+| `board_cards(board?, column?, label?, repo?, number?, include_closed=false, limit=100)` | read | cards grouped by board and column |
+| `merge_queue` | read | the PR in Merging, the queue in merge order, and the Ready, Pre-Merge, Merge Queue and Merging cards |
+| `why_card_waits(repo, number)` | read | the Needs Input question and the open blockers of a card |
+| `swarm_windows(repo?, number?, state?, parked_limit=20)` | read | live and parked workers with their ticket, PR and column; the start capacity |
+| `usage_limits` | read | AI account usage, and the GitHub REST and GraphQL limits |
+| `worker_transcript(pane? or parked?, before?, limit=30, max_chars=2000)` | read | one page of a worker's Claude transcript |
+| `parked_screen(key, lines=100)` | read | the saved screen of a parked worker, as text |
+| `recently_touched(repo?, board?, limit=30)` | read | issues and PRs by last real activity |
+| `merged_prs(repo?, hours=24, limit=50)` | read | PRs merged to a default branch |
+| `issue_events(repo, number, include_linked=true, include_noise=false, limit=50)` | read | the event timeline of an issue or PR |
+
+The last twelve tools (tangentswarm #900, `tangentswarm/status_client.py`) send only `GET` requests to
+the loopback API of the [status page](web/README.md), which caches its data. They make no GitHub
+GraphQL call of their own. When the service is down, the tool error says so. The address is `[web]` `host`
+and `port` of the config; `SWARM_STATUS_URL` (for example `http://127.0.0.1:8781`) overrides it.
 
 [docs/mcp-gaps.md](docs/mcp-gaps.md) lists what MethBot still does by shell and which
 operations no tool covers yet.

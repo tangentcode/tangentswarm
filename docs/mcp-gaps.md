@@ -6,7 +6,8 @@ each operation and says if an MCP tool of this repo covers it (tangentswarm #435
 The MCP servers of this repo:
 
 - `swarm-mcp` (`tangentswarm/mcp_server.py`): the operator server. It reads and drives tmux
-  panes, agents, worktrees and cloud sessions. It has no kill tool and no arbitrary command,
+  panes, agents, worktrees and cloud sessions, and it reads the boards and the swarm status from
+  the status page's cache (tangentswarm #900). It has no kill tool and no arbitrary command,
   by design.
 - `swarm-agent` (`tangentswarm/agent_mcp_server.py`): the message tools of the agents.
 - `swarm-worker-mcp` (`tangentswarm/worker_mcp.py`): a worker's tools about its OWN worktree
@@ -18,11 +19,11 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 ## Board (Projects 4 and 6)
 | Operation | How it's done now | MCP? |
 |---|---|---|
-| List cards by column, with counts | `gh project item-list` / GraphQL `projectItems` | missing. `worker_status` shows only the caller's own card column. |
+| List cards by column, with counts | `gh project item-list` / GraphQL `projectItems` | covered: `list_boards` (counts), `board_cards` (cards by column, with filters), `merge_queue` |
 | Move a Project 6 card | `P6_MOVE_MAX_WAIT=120 ~/bin/p6-card-move <repo> N '<Status>'` | missing. `handoff` and `needs_input` move only the caller's own card, to fixed columns. |
 | Move a Project 4 card | `gh project item-edit` with project, field, option and item ids | missing |
 | Add an issue or PR to a board | `gh project item-add 6 --owner tangentcode --url ...` | missing |
-| Read a card's history and webhook outcome | journal and webhook logs on tcode | missing |
+| Read a card's history and webhook outcome | journal and webhook logs on tcode | partly covered: `issue_events` gives the events of an issue or PR with the outcome of each webhook, from the events DB. It does not read the journal. |
 
 ## Tickets
 | Operation | How it's done now | MCP? |
@@ -39,12 +40,12 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 | Check that the head is the reviewed sha, the Codex receipt and findings, open threads, mergeability, CI on the head | `gh pr view --json`, `gh api` for threads, checks and receipts | partly covered: `worker_status` gives head, Codex state on the head and CI checks, but only for the caller's own PR. No open threads or mergeability. |
 | Merge (queue order, fast-track first) | `gh pr merge --merge --match-head-commit SHA`, REST merge endpoint as a fallback | missing. `handoff` in a Project 6 worktree reports done and the swarm merges, but MethBot has no merge tool. |
 | Rerun a cancelled or failed CI run | `gh run rerun` | missing |
-| Find which open PRs belong to which worktree or branch | `gh pr list --json headRefName` | partly covered: `list_worktrees` gives the branch of each worktree, but not its PR. |
+| Find which open PRs belong to which worktree or branch | `gh pr list --json headRefName` | partly covered: `list_worktrees` gives the branch of each worktree, but not its PR. `swarm_windows` gives the PR of each worker window. |
 
 ## Workers (tmux and Claude sessions)
 | Operation | How it's done now | MCP? |
 |---|---|---|
-| List worker windows and what each is doing | `tmux list-windows`, `tmux capture-pane` | covered: `list_sessions`, `list_panes`, `capture_pane`, `agent_status`, `swarm_status` |
+| List worker windows and what each is doing | `tmux list-windows`, `tmux capture-pane` | covered: `list_sessions`, `list_panes`, `capture_pane`, `agent_status`, `swarm_status`, `swarm_windows` |
 | Send a worker an instruction | `tmux send-keys` | covered: `tell_agent`, `send_keys` |
 | Park an idle worker (save the last screen and session id, close the window) and resume it with `claude --resume` | by hand / swarm scripts | partly covered: `tell_agent` resumes a parked worker before it types. There is no park tool. |
 | Kill a hung window or test process | `tmux kill-window`, `kill PID` | missing, by design: `swarm-mcp` has no kill tools. |
@@ -63,19 +64,19 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 | Check a deploy unit and its log (`deploy-tangentswarm-<sha>`) | `systemctl --user status`, `journalctl --user -u` | missing |
 | Check swarm service and timer health (webhook, fill, blocked sweep, usage timer) | `systemctl --user`, journalctl | missing |
 | Change swarm config (for example `SWARM_P6_LIVE_TARGET` drop-ins, environment.d) | edit files and run daemon-reload | missing |
-| Check the live status page | curl swarm.tangentcode.com | missing. The page reads `swarm-api` over HTTP, not MCP. |
+| Check the live status page | curl swarm.tangentcode.com | partly covered: `status_page_health` checks the status page service on loopback. It does not check nginx, the login or the public site. |
 
 ## Limits and usage
 | Operation | How it's done now | MCP? |
 |---|---|---|
-| GitHub REST and GraphQL rate limits | `gh api rate_limit` | missing |
-| Agent usage cache (Claude, Codex, Muse, Gemini) | read `usage.py` output | missing |
+| GitHub REST and GraphQL rate limits | `gh api rate_limit` | covered: `usage_limits` |
+| Agent usage cache (Claude, Codex, Muse, Gemini) | read `usage.py` output | covered: `usage_limits` |
 
 ## Summary
 
-- Covered: 2 of 28 (reading and telling workers).
-- Partly covered: 7 of 28.
-- Missing: 19 of 28. All board, ticket, deploy, service, config and limit operations are
+- Covered: 5 of 28 (reading and telling workers, board reads, limits and usage).
+- Partly covered: 9 of 28.
+- Missing: 14 of 28. All board writes and all ticket, deploy, service and config operations are
   missing, and so are merge and CI rerun.
 - A verdict comes from the code, not from a docstring: a tool can cover an operation as a
   side effect (the repair row).
