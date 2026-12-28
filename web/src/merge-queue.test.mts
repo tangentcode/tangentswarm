@@ -55,6 +55,12 @@ describe('the Merge Queue indicator', () => {
     expect(indicator({state: 'running', icon: '<x>', text: '#1 tests'}, NOW)!.icon).toBe('none')
   })
 
+  it('shows a state that is not known as the dashed ring, not as the X of a ticket with no agent (#894)', () => {
+    const html = indicatorHtml({state: 'unknown', icon: 'none', text: 'unknown'}, NOW)
+    expect(html).toContain('class="wicon w-unknown"')
+    expect(html).not.toContain('w-none')
+  })
+
   it('escapes the text', () => {
     expect(indicatorHtml({state: 'running', icon: 'working', text: '<b>x</b>'}, NOW)).not.toContain('<b>')
   })

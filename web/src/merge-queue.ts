@@ -69,7 +69,8 @@ export function indicatorHtml(mq: MergeQueue | null | undefined, now: number): s
   if (!s) return '';
   const icon = s.icon === 'ok'
     ? '<span class="mq-ok" aria-hidden="true">\u2713</span>'
-    : `<span class="wicon w-${esc(s.icon)}" aria-hidden="true"></span>`;
+    // 'none' is a state that is not known. The X of w-none says "never started" (#894).
+    : `<span class="wicon w-${esc(s.icon === 'none' ? 'unknown' : s.icon)}" aria-hidden="true"></span>`;
   const age = s.age ? ` <span class="mq-age${s.heat ? ` age-${esc(s.heat)}` : ''}">${esc(s.age)}</span>` : '';
   return `${icon} <span class="mq-text">${esc(s.text)}</span>${age}`;
 }

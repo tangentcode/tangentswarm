@@ -1,7 +1,10 @@
 // tangentswarm #639: the worker status icon of a Table row and a board card, and the target of
 // its worker popup. The index comes from a windows snapshot, as /status/api/windows gives it.
+import {readFileSync} from 'node:fs'
+import {dirname, join} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {describe, expect, it} from 'vitest'
-import {bestWorker, iconHtml, iconState, isNeedsInput, paintIcons, retarget, workerTarget, workersOf} from './worker-icon.ts'
+import {ICON_LEGEND, bestWorker, iconHtml, iconState, isNeedsInput, paintIcons, retarget, workerTarget, workersOf} from './worker-icon.ts'
 import {buildTable, rowRefs, tableHtml, type Row} from './table-view.ts'
 import {cleanState} from './page-state.ts'
 import type {Board} from './board-lanes.ts'
@@ -59,6 +62,50 @@ describe('icon state', () => {
     const idx = workersOf(snap([win('w1', 'working', '%1', {repo: 'tangentcode/minnow', number: 5})]))
     expect(iconState(idx, [ref(5)]).cls).toBe('none')
     expect(iconState(idx, ['tangentcode/minnow#5']).cls).toBe('working')
+  })
+})
+
+// #894: the shape is the life of the agent, the color is the status.
+describe('icon glyph', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'style.css'), 'utf8')
+  // The declarations of .wicon.w-<cls>, of all its rules in order.
+  const decls = (cls: string) => [...css.matchAll(/^([^{}\n]*\.wicon\.w-[^{}\n]*)\{([^}]*)\}/gm)]
+    .filter((m) => m[1].split(',').some((s) => s.trim() === `.wicon.w-${cls}`)).map((m) => m[2].trim()).join(' ')
+  const shape = (cls: string) => {
+    const d = decls(cls)
+    if (/background: linear-gradient\(45deg.*linear-gradient\(-45deg/.test(d) && d.includes('border: 0;')) return 'x'
+    if (d.includes('background: var(--wc);')) return 'disk'
+    return d.includes('border-color: var(--wc);') && !d.includes('background') ? 'ring' : ''
+  }
+  const color = (cls: string) => (decls(cls).match(/--wc: var\(--(\w+)\)/) || [])[1]
+  const glyph = (cls: string) => `${color(cls)} ${shape(cls)}`
+
+  it('is a gray X for a ticket that never had an agent', () => {
+    expect(glyph(iconState(workersOf(snap()), [ref(1)]).cls)).toBe('muted x')
+  })
+
+  it('is a disk in the status color for each live agent, also in Needs Input', () => {
+    const states = {working: 'working', idle: 'idle', limit: 'idle', blocked: 'error'}
+    for (const [state, c] of Object.entries(states)) {
+      const idx = workersOf(snap([win('w', state, '%1', tk(1))]))
+      for (const needs of [false, true]) expect(glyph(iconState(idx, [ref(1)], needs).cls)).toBe(`${c} disk`)
+    }
+  })
+
+  it('is a ring in the status color for an agent that does not run now', () => {
+    const idx = workersOf(snap([
+      win('w1', 'shell', '%1', tk(1)), win('w2', 'program', '%2', tk(2)),
+      win('w3', 'shell', '%3', tk(3), {found_session: '0123abcd-0123-4567-89ab-0123456789ab'}),
+    ], [parked('w4', 'k4', tk(4))]))
+    expect([1, 2, 3, 4].map((n) => glyph(iconState(idx, [ref(n)]).cls))).toEqual(['error ring', 'error ring', 'shell ring', 'shell ring'])
+    // 5 has no worker in the snapshot, but its agent asked the question
+    expect([1, 3, 4, 5].map((n) => glyph(iconState(idx, [ref(n)], true).cls))).toEqual(Array(4).fill('error ring'))
+  })
+
+  it('has a legend with each shape', () => {
+    const shapes = [...ICON_LEGEND.matchAll(/class="wicon w-(\w+)"/g)].map((m) => shape(m[1]))
+    expect(shapes).toEqual(['disk', 'disk', 'disk', 'ring', 'ring', 'x'])
+    expect(ICON_LEGEND).toContain('never started')
   })
 })
 
