@@ -45,7 +45,7 @@ import time
 import re
 from pathlib import Path
 
-from . import board, gqlmeter, localcfg, prbody, runners, stacked, updaterule, workeragent
+from . import board, fetchretry, gqlmeter, localcfg, prbody, runners, stacked, updaterule, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = localcfg.MAIN_REPO
@@ -165,7 +165,10 @@ class Launcher:
         return self._g
 
     def sh(self, *argv, check=True, input=None):
-        r = self.run([str(a) for a in argv], capture_output=True, text=True, timeout=300, input=input)
+        def run():
+            return self.run([str(a) for a in argv], capture_output=True, text=True, timeout=300, input=input)
+        # tangentswarm #916: a fetch that lost a ref-lock race to another worktree runs again
+        r = fetchretry.process(run) if argv[0] == 'git' and argv[3:4] == ('fetch',) else run()
         if check and r.returncode:
             raise RuntimeError(f"{' '.join(str(a) for a in argv[:4])}: {(r.stderr or r.stdout).strip()[:300]}")
         return (r.stdout or '').strip()

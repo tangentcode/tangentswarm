@@ -331,6 +331,7 @@ tangentswarm/
   swarm_state.py   swarm-status deltas         (scialect swarm.mts)
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
+  fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
