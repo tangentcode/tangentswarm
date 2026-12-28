@@ -7,12 +7,12 @@ import threading
 
 import pytest
 
-from tangentswarm import board, p6cap, tslaunch as L, parking, sanity
+from tangentswarm import board, launches, p6cap, tslaunch as L, parking, sanity
 from tangentswarm import webhook as W
 
 from test_tslaunch import METH, SLUG, TITLE as TITLE_, TS, World
 from test_parking import Ex, P6B
-from test_sanity import T0, node, rules
+from test_sanity import T0, node, pr, rules
 
 WHY = 'load 6.1 on 4 cores (holds at 6.0)'
 
@@ -243,14 +243,85 @@ def test_a_mark_whose_launch_is_in_the_spool_still_holds(tmp_path):
     assert L.held_prs() == {(TS, 108)}
 
 
-def test_a_deferred_retry_leaves_no_retry_and_holds_nothing(tmp_path):
-    """Neighbor case: the run again is deferred by admission (Deferred keeps no held record)."""
+def test_a_deferred_launch_not_from_the_held_queue_leaves_no_retry_and_holds_nothing(tmp_path):
+    """Neighbor case: a launch that retry_held did not queue (no held_at) is deferred by
+    admission. It keeps no held record, so an old mark holds nothing."""
     w = held_run(tmp_path)
     L.drop_held(TS, 98)
     w._admit = (False, 'MemAvailable low')
     with pytest.raises(L.Deferred):
         w.launcher(cap=lambda: None).run()
     assert L.held_prs() == set()
+
+
+# -- tangentswarm #920: a held launch whose queued retry is deferred by admission ----------------
+
+def requeue(w, now=None):
+    """retry_held queues the held launch; returns the kwargs of its run (what execute gives)."""
+    sent = []
+    done, _ = L.retry_held(live=lambda: 0, flying=set, out=lambda s: None, now=now, host=ROOMY,
+                           submit=lambda op, cwd, **k: sent.append(k) or {})
+    assert done == [f'{TS}#98'] and L.held() == {}  # its record is off the held queue
+    return {k: v for k, v in sent[0].items() if k in ('held_at', 'fails', 'by', 'allow', 'brief', 'after') and v}
+
+
+def ROOMY():
+    mb = p6cap.MB
+    return {'current': None, 'avail': launches.AVAIL_MIN + 4 * p6cap.WORKER_MB * mb, 'load': [0.0], 'cpus': 64}
+
+
+def sanity_rules(monkeypatch):
+    """The findings of the sanity check with PR tangentswarm#108 in In Progress on Project 6."""
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [
+        pr(108, board.IN_PROGRESS, closes=None, repo=TS, b=b.number)] if b.number == P6B.number else [])
+    return rules(sanity.gather({'gql': None}, {'prs': [], 'issues': [], 'at': T0}, T0, claudes=[], units=[], parked=[]))
+
+
+def test_a_held_first_start_whose_queued_retry_is_deferred_goes_back_and_starts_later(tmp_path, monkeypatch):
+    w = held_run(tmp_path)
+    w.tight = False
+    first = L.held()[f'{TS}#98']['at']
+    for _ in range(2):  # class 5: deferred twice is the same as once
+        kw = requeue(w)
+        assert sanity_rules(monkeypatch) == [('no-live-claude', 108)]  # a lost launch is still found
+        w._admit = (False, 'MemAvailable low')
+        with pytest.raises(L.Deferred, match='goes back to the held queue'):
+            w.launcher(cap=lambda: None, **kw).run()
+        rec = L.held()[f'{TS}#98']
+        assert rec['at'] == first and 'MemAvailable low' in rec['why']  # its first place
+        assert 'fails' not in rec and 'not_before' not in rec  # not a fail: the next pass may queue it
+        assert L.held_prs() == {(TS, 108)} and 'MemAvailable low' in L.held_pr(TS, 108)['why']
+        assert sanity_rules(monkeypatch) == []
+    assert w.starts == []
+    kw = requeue(w)
+    w._admit = (True, 'room')
+    w.launcher(cap=lambda: None, **kw).run()
+    assert len(w.starts) == 1 and L.held() == {} and L.held_prs() == set()
+    assert len([a for a in w.gh if a[:3] == ['gh', 'pr', 'create']]) == 1  # the same PR
+
+
+def test_a_deferred_retry_keeps_every_field_of_its_record_and_no_other_repos(tmp_path):
+    """Class 4: methodology #98 is another launch. The fail count and the asker stay."""
+    L.hold(TS, 98, TITLE_, now=1.0, why='at cap', fails=1, by='pull', allow=['x/y#3'])
+    w = World(tmp_path, admit=(False, 'slice full'))
+    kw = requeue(w)
+    L.hold(METH, 98, 'meth work', now=5.0, why='at cap')
+    with pytest.raises(L.Deferred):
+        w.launcher(**kw).run()
+    rec = L.held()[f'{TS}#98']
+    assert (rec['at'], rec['fails'], rec['by'], rec['allow']) == (1.0, 1, 'pull', ['x/y#3'])
+    assert L.held()[f'{METH}#98']['why'] == 'at cap' and w.writes() == []
+
+
+def test_a_retry_of_an_issue_closed_meanwhile_is_not_put_back(tmp_path):
+    """Class 1: the issue is read before admission, so a closed one leaves the queue."""
+    w = held_run(tmp_path)
+    kw = requeue(w)
+    w.issue_state, w._admit = 'CLOSED', (False, 'slice full')
+    w.launcher(**kw).run()
+    assert L.held() == {} and L.held_prs() == set()
 
 
 def test_after_a_failed_retry_sanity_flags_the_pr_and_the_unpark_queues_a_wake(tmp_path, monkeypatch):
