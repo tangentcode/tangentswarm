@@ -286,3 +286,17 @@ def test_a_failed_read_of_the_open_prs_moves_no_issue(monkeypatch):
     r = Rig([snap_node(1416, board.ACTIVE, kind='Issue')], closed=[])
     out = r.w.sweep_pass(_snap(r), T0)
     assert r.moves == [] and 'the open PRs were not read' in out[0]
+
+
+@pytest.mark.parametrize('prs, asked', [
+    ([open_pr(1441, '', [closes(1415), closes(1416)])], []),  # taken: no hold from an older closed PR
+    ([], [1416])])
+def test_the_sweep_asks_a_closed_pr_only_when_no_open_pr_closes_the_issue(monkeypatch, prs, asked):
+    """With tangentswarm #987: a "close without merging" answer holds an issue that no open PR closes."""
+    from tangentswarm import closeanswer
+    monkeypatch.setattr(C, '_gh', Gh({boardcache.REPO: prs}))
+    seen = []
+    monkeypatch.setattr(closeanswer, 'sweep_hold', lambda gql, sh, repo, n, *a: seen.append(n) or f'#{n} held')
+    r = Rig([snap_node(1416, board.ACTIVE, kind='Issue')], closed=[])
+    out = r.w.sweep_pass(_snap(r), T0)
+    assert seen == asked and r.moves == [] and ('#1416 held' in out) == bool(asked)
