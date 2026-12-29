@@ -375,6 +375,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(slots, 'worker_memory', lambda: None)  # never the real systemd slice in a test
     monkeypatch.setattr(slots, 'STATE', tmp_path / 'slots.json')
     monkeypatch.setattr(slots, 'SESSIONS', tmp_path / 'claude-sessions')
+    (tmp_path / 'no-proc').mkdir(exist_ok=True)  # tangentswarm #956: never count the real Claudes of the host
+    monkeypatch.setattr(slots, 'PROC', tmp_path / 'no-proc')
     monkeypatch.setattr(slots, 'PROJECTS', tmp_path / 'claude-projects')
     from tangentswarm import slowtrack
     monkeypatch.setattr(slowtrack, 'STATE', tmp_path / 'slow-track.json')  # never the real override

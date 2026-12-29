@@ -146,22 +146,21 @@ def test_running_lists_only_live_claudes_in_platform_worktrees(tmp_path, monkeyp
         (11, 's-a', '%30', 'a'), (15, 's-c', '', 'c')]
 
 
-def test_claude_counts_split_the_counted_claudes_into_working_and_idle(tmp_path, monkeypatch):
-    """tangentswarm #745: the status page shows how many of the counted Claudes work. Idle
-    platform workers count, but do not work; an idle non-worker Claude is not counted."""
-    monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path / 'ver')
+def test_claude_counts_split_the_counted_claudes_into_working_and_idle(tmp_path):
+    """tangentswarm #745: the status page shows how many of the counted Claudes work. #956: each
+    running Claude counts, an idle one that is not a worker too."""
     ver = tmp_path / 'ver'
     session(tmp_path, 21, ver / 'platform.a', 's-a', status='busy')
-    session(tmp_path, 22, ver / 'platform.b', 's-b')                    # idle worker: counted, not working
-    session(tmp_path, 23, ver / 'platform.c', 's-c', status='busy')     # dead
+    session(tmp_path, 22, ver / 'platform.b', 's-b')                    # idle worker
+    session(tmp_path, 23, ver / 'platform.c', 's-c', status='busy')     # dead: a stale session file
     session(tmp_path, 24, tmp_path / 'other', 's-o', status='busy')     # busy non-worker
-    session(tmp_path, 25, tmp_path / 'other2', 's-o2')                  # idle non-worker: not counted
+    session(tmp_path, 25, ver / 'tangentswarm.live', 's-live')          # idle non-worker: counted
     session(tmp_path, 26, ver / 'platform.d', 's-d', status='')         # no status: idle
     d = tmp_path / 'claude-sessions'
     (d / '27.json').write_text('not json')
-    alive = lambda pid: pid != 23
-    assert slots.claude_counts(sessions=d, alive=alive) == (4, 2)
-    assert slots.live_claudes(sessions=d, alive=alive) == 4
+    pids = [21, 22, 24, 25, 26, 27, 28]                                 # 27: bad file, 28: no file
+    assert slots.claude_counts(sessions=d, pids=pids) == (7, 2)
+    assert slots.live_claudes(sessions=d, pids=pids) == 7
 
 
 def test_kinds_split_rework_from_new_work():
@@ -494,16 +493,30 @@ def test_idle_workers_in_staging_and_human_review_are_parked_too():
     assert 'park: #7 parked; session s7 kept for swarm-revive 7' in out  # #8 is busy, #9 is still in work
 
 
-def test_the_cap_counts_workers_and_busy_claudes_but_not_idle_others(tmp_path, monkeypatch):
-    d = tmp_path / 'sessions'
-    d.mkdir()
-    rows = [(1, '/home/u/ver/platform.a', 'idle'), (2, '/home/u/ver/platform.b', 'busy'),
-            (3, '/home/u/ver/implish.rtl-eval', 'idle'), (4, '/home/u/ver/tangentswarm.x', 'busy'),
-            (5, '/home/u/ver/other', 'shell')]
-    for pid, cwd, st in rows:
-        (d / f'{pid}.json').write_text(json.dumps({'pid': pid, 'cwd': cwd, 'status': st}))
-    monkeypatch.setattr(slots, 'WORKTREE_PARENT', Path('/home/u/ver'))
-    assert slots.live_claudes(sessions=d, alive=lambda pid: True) == 4  # not the idle implish Claude
+def test_the_cap_counts_every_running_claude_from_proc(tmp_path, monkeypatch):
+    """tangentswarm #956: the idle live slot was not counted, so 6 of 7 running Claudes counted.
+    The session files do not decide it: one Claude here has no file, and one file is stale."""
+    from test_sanity import fake_proc
+    ver = tmp_path / 'ver'
+    session(tmp_path, 1, ver / 'platform.a', 's-1')
+    session(tmp_path, 2, ver / 'tangentswarm.x', 's-2', status='busy')
+    session(tmp_path, 3, ver / 'tangentswarm.live', 's-3')               # idle, not on a ticket
+    session(tmp_path, 9, ver / 'platform.gone', 's-9', status='busy')    # its process ended
+    monkeypatch.setattr(slots, 'PROC', fake_proc(tmp_path, {
+        1: ('claude', 'claude', ver / 'platform.a', 0),
+        2: ('claude', 'claude --resume x', ver / 'tangentswarm.x', 0),
+        3: ('claude', 'claude', ver / 'tangentswarm.live', 0),
+        4: ('claude', 'claude', tmp_path / 'claude-talk-control', 0),    # no session file
+        5: ('bash', 'bash -c claude', ver / 'tangentswarm.x', 2),
+        6: ('claude', 'claude -p hi', ver / 'tangentswarm.x', 5),        # part of pid 2
+        7: ('python3', 'python3 -m claude_tool', ver, 0)}))
+    assert slots.claude_counts() == (4, 1)
+    assert slots.live_claudes() == slots.claude_load() == 4
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', 4)
+    assert slots.capacity(mem=lambda: None) == (0, '4 Claudes run or start (cap 4)')
+    from tangentswarm import livestate
+    h = livestate.host(mem=lambda: None)  # the status page: the same count and the same cap
+    assert (h['claudes'], h['claudes_working'], h['max_claudes']) == (4, 1, 4)
 
 
 def test_a_refused_park_names_the_leftover_process_to_the_worker_once():

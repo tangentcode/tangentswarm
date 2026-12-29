@@ -250,11 +250,12 @@ def git_info(root):
     return repo, branch
 
 
-def live_claudes(proc=Path('/proc'), uid=None, info=git_info):
-    """[{pid, cwd, root, repo, branch}] of our live Claude processes. A Claude started by
-    another Claude (a descendant) is part of that one, not a second Claude."""
+def claude_pids(proc=Path('/proc'), uid=None):
+    """The sorted pids of our live Claude processes, in any directory, idle or not. A Claude
+    started by another Claude (a descendant) is part of that one, not a second Claude. The
+    Claude cap counts these too (slots.claude_counts, tangentswarm #956)."""
     from . import livestate, registry
-    table = livestate.procs(proc, uid)
+    table = livestate.procs(Path(proc), uid)
     ids = {pid for pid, p in table.items() if registry.classify_process(p['comm'], p['cmd']) == 'claude'}
 
     def nested(pid):
@@ -265,10 +266,13 @@ def live_claudes(proc=Path('/proc'), uid=None, info=git_info):
             seen.add(q)
             q = table[q]['ppid']
         return False
+    return [pid for pid in sorted(ids) if not nested(pid)]
+
+
+def live_claudes(proc=Path('/proc'), uid=None, info=git_info):
+    """[{pid, cwd, root, repo, branch}] of our live Claude processes (claude_pids)."""
     out = []
-    for pid in sorted(ids):
-        if nested(pid):
-            continue
+    for pid in claude_pids(proc, uid):
         try:
             cwd = os.readlink(Path(proc) / str(pid) / 'cwd')
         except OSError:

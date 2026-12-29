@@ -3151,8 +3151,9 @@ page; the header and the summary stay. No line is wider than the terminal. Each 
 - the memory and CPU of the pane's process tree;
 - the PR and card, from the board snapshot file (never fetched by the viewer).
 
-The header shows the load average, the worker slice memory, the Claudes that count against
-`SWARM_MAX_CLAUDES`, and the start capacity. Starts are held while the worker memory is short
+The header shows the load average, the worker slice memory, the running Claudes against their cap
+`SWARM_MAX_CLAUDES` (default 9; every running Claude counts, idle or not, on a ticket or not),
+and the start capacity. Starts are held while the worker memory is short
 or the 5-minute load average is over `SWARM_LOAD_PER_CPU` (default 1.5) per CPU
 (`launches.admits`). With `--once` or a pipe the screen prints once.
 `python -m tangentswarm.livestate --json` prints one sample as JSON (for the sanity check, #43).

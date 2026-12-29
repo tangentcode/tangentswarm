@@ -22,8 +22,9 @@ Of the usual 5 to 8 running Claudes:
                comes last (slowtrack, tangentswarm #218).
 
 A running Claude is found from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, tmux
-pane); only live Claudes in platform worktrees (~/ver/platform.*) count. A rework Claude is
-one swarm-revive started; every other one is new work.
+pane); only live Claudes in platform worktrees (~/ver/platform.*) take a slot. A rework Claude is
+one swarm-revive started; every other one is new work. The cap MAX_CLAUDES is wider: it counts
+every running Claude on the host (claude_counts).
 
 State: ~/.local/state/swarm-flow/slots.json
   parked  {PR: {session, window, pane, worktree, branch, head, parked_at}}
@@ -58,6 +59,7 @@ HOME = Path.home()
 REPO = localcfg.MAIN_REPO
 STATE = Path(os.environ.get('SWARM_SLOTS_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'slots.json')))
 SESSIONS = Path(os.environ.get('SWARM_CLAUDE_SESSIONS', str(HOME / '.claude' / 'sessions')))
+PROC = Path('/proc')  # where claude_counts finds the running Claudes; the tests set an empty one
 PROJECTS = Path(os.environ.get('SWARM_CLAUDE_PROJECTS', str(HOME / '.claude' / 'projects')))
 WORKTREE_PARENT = Path(os.environ.get('SWARM_WORKTREE_PARENT', str(localcfg.WORKTREES)))
 NEW_SLOTS = int(os.environ.get('SWARM_NEW_SLOTS', '3'))              # new-work Claudes to keep running
@@ -65,7 +67,9 @@ NEW_SLOTS_SHORT = int(os.environ.get('SWARM_NEW_SLOTS_SHORT', '4'))  # ... while
 REWORK_SLOTS = int(os.environ.get('SWARM_REWORK_SLOTS', '3'))
 LAUNCH_GRACE = int(os.environ.get('SWARM_LAUNCH_GRACE', '2700'))  # s: a named issue is not named again
 LAUNCHING_TTL = int(os.environ.get('SWARM_LAUNCHING_TTL', '1800'))  # s: a queued launch, until its PR exists
-MAX_CLAUDES = int(os.environ.get('SWARM_MAX_CLAUDES', '10'))  # every live Claude on the host
+# Every live Claude on the host counts. The default is the value that ~/bin/swarm-advance sets for
+# the cascade, so the cascade, the launcher and the status page use one cap (tangentswarm #956).
+MAX_CLAUDES = int(os.environ.get('SWARM_MAX_CLAUDES', '9'))
 # tangentswarm #65 (Michal 2026-11-16 3:17 PM ET): a conflict fix for fill never waits for
 # a rework slot; the only limits are the live Claudes and the host MemAvailable.
 CONFLICT_MAX_CLAUDES = int(os.environ.get('SWARM_CONFLICT_MAX_CLAUDES', '9'))
@@ -426,32 +430,22 @@ def launch_done(n, path=None):
         d['launching'].pop(str(n), None)
 
 
-def live_claudes(sessions=None, alive=None):
-    """How many Claudes count against the MAX_CLAUDES cap. MethBot 2026-11-15 4:13 AM ET asked
-    whether non-swarm Claudes count: every platform worker counts (busy or idle), and any
-    other Claude counts while it is not idle (busy, or running a shell command). An idle
-    non-worker Claude (such as implish's imp-22, idle since 11 PM) uses no CPU, and
-    swarm-start-scoped's memory admission guards the RAM."""
-    return claude_counts(sessions, alive)[0]
+def live_claudes(sessions=None, pids=None):
+    """How many Claudes count against the MAX_CLAUDES cap: every running Claude of ours, busy or
+    idle, a worker or not (Michal 2026-12-29 2:13 AM ET, tangentswarm #956: an idle Claude that
+    is not on a ticket, such as the live slot, counts too)."""
+    return claude_counts(sessions, pids)[0]
 
 
-def claude_counts(sessions=None, alive=None):
-    """(counted, working) from one read of the session files (tangentswarm #745): counted is
-    live_claudes, and working is how many of them are not idle at their prompt. One read, so
-    working is never more than counted. A session with no status is idle, as in live_claudes."""
-    alive = alive or _alive
-    n = k = 0
-    for f in (sessions or SESSIONS).glob('*.json'):
-        try:
-            d = json.loads(f.read_text())
-            pid = int(d.get('pid') or f.stem)
-        except (OSError, ValueError, TypeError):
-            continue
-        busy = (d.get('status') or 'idle') != 'idle'
-        if alive(pid) and (is_platform_worktree(d.get('cwd')) or busy):
-            n += 1
-            k += busy
-    return n, k
+def claude_counts(sessions=None, pids=None):
+    """(counted, working): counted is live_claudes, and working is how many of the counted
+    Claudes are not idle at their prompt (tangentswarm #745), so working is never more than
+    counted. /proc says which Claudes run (sanity.claude_pids; pids: that list, for a test). The
+    session files give only the status: a Claude with no session file or no status is idle."""
+    from . import livestate, sanity
+    pids = sanity.claude_pids(PROC) if pids is None else pids
+    recs = livestate.sessions(sessions)
+    return len(pids), sum((recs.get(p, {}).get('status') or 'idle') != 'idle' for p in pids)
 
 
 def claude_load(spool=None):
