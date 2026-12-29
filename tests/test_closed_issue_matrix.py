@@ -30,6 +30,7 @@ class World:
         self.issues = {}  # (repo, n) -> dict(col, state, prs, partial)
         self.closes = []  # (repo, n): the issues the closed PR closes
         self.moves, self.before_item_read, self.fail = [], None, None
+        self.comments, self.states = {}, {}  # tangentswarm #981: {PR: [comment]}, {PR: state}
 
     def issue(self, n, col, state='OPEN', prs=(), partial=False, repo=None):
         repo = repo or self.repo
@@ -53,6 +54,11 @@ class World:
                                           for p, s in prs]}}}
 
     def gql(self, q, **v):
+        if 'kept: issueOrPullRequest' in q:  # kept.pr_state
+            s = self.states.get(v['n'])
+            return {'repository': {'kept': {'__typename': 'PullRequest', 'state': s} if s else {'__typename': 'Issue'}}}
+        if 'comments(last:' in q:  # kept.kept_pr
+            return {'repository': {'pullRequest': {'comments': {'nodes': self.comments.get(v['n'], [])}}}}
         if 'ProjectV2Item' in q and 'id' in v:  # colsweep.ITEM_Q: the read right before the move
             if self.before_item_read:
                 self.before_item_read(self)

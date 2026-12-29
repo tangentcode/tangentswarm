@@ -739,7 +739,10 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
             return (f"moved {repo}#{n} {col} -> Active: open PR "
                     + ', '.join(ref(p) for p in prs) + " closes it")
         if col == board.BLOCKED:
-            (move or _move)(repo, n, kind, card, board.BACKLOG, col)
+            from . import kept  # tangentswarm #981: an open PR keeps its work: no new worker
+            if not kept.unless_held(repo, n, lambda: (move or _move)(repo, n, kind, card, board.BACKLOG, col))[0]:
+                (move or _move)(repo, n, kind, card, board.ACTIVE, col)
+                return f"moved {repo}#{n} Blocked -> Active: an open PR keeps its work"
             return f"moved {repo}#{n} Blocked -> Backlog for the pull"
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
     if col == board.BLOCKED:

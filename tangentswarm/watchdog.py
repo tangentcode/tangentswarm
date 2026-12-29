@@ -757,9 +757,13 @@ class Watchdog:
         return (self.runs or runalerts.sweep)()
 
     def sweep_pass(self, snap, now):
-        from . import boardcache, slots, umbrella
-        out = []
-        for n, item, col in issue_sweep(snap, launching_issues(slots.load(), now)):
+        from . import boardcache, kept, slots, umbrella
+        # tangentswarm #981: an issue that waits for the PR that keeps its work stays in Active. Read
+        # before end_holds: snap is older than its moves, so an issue that it moved is left out too
+        waits = {n for repo, n in kept.held() if repo == REPO}
+        out = self.end_holds()
+        hold = launching_issues(slots.load(), now) | waits
+        for n, item, col in issue_sweep(snap, hold):
             try:  # tangentswarm #982: read now, right before the move; Backlog is the launch queue
                 umbrella.check(REPO, n)
             except umbrella.Plan as e:
@@ -768,7 +772,10 @@ class Watchdog:
             except Exception as e:  # unknown: the next sweep reads it again
                 out.append(f"#{n} stays in {col}: not read ({type(e).__name__}: {str(e)[:160]})")
                 continue
-            out.append(self.sweep_move(n, item, col, board.BACKLOG, 'an issue card with no PR'))
+            # a hold that the webhook wrote since the read above (Codex on PR #984)
+            ran, line = kept.unless_held(REPO, n, lambda: self.sweep_move(n, item, col, board.BACKLOG,
+                                                                          'an issue card with no PR'))
+            out.append(line if ran else f"#{n} stays in {col}: an open PR keeps its work")
         for it, c in boardcache.open_prs(snap):
             if boardcache.col(it) == board.DONE:
                 out.append(self.sweep_move(c['number'], it['id'], board.DONE, board.IN_PROGRESS,
@@ -790,6 +797,19 @@ class Watchdog:
                        f"merge commit {(merge or '-')[:8]} is not on main")
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
+
+    def end_holds(self):
+        """tangentswarm #981: the holds of every repo whose kept PR merged or closed (kept.release),
+        for a webhook event that was lost. An error is a line: the sweep goes on."""
+        from . import colsweep, kept
+
+        def move(c, b):
+            board.move_card(self.g, c['item'], board.BACKLOG, n=c['n'], b=b, repo=c['repo'], kind='issue',
+                            frm=board.ACTIVE, expect=(board.ACTIVE,))
+        try:
+            return kept.release(self.g['gql'], move, lambda c: colsweep.hold_test()(c), dry=self.dry)
+        except Exception as e:
+            return getattr(e, 'kept_lines', None) or [f"kept: {type(e).__name__}: {str(e)[:160]}"]
 
     def colsweep_pass(self, now):
         """tangentswarm #265: the cards of every board that sit in a column they do not

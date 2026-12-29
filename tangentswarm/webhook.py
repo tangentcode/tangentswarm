@@ -58,7 +58,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
            Merging queues the cascade (tangentswarm #136: its slot refills at once)
   closed_issue  after 'closed' (tangentswarm #679): each open issue of this repo that the
-           closed PR closes goes Active -> Backlog when no open PR closes it now
+           closed PR closes goes Active -> Backlog when no open PR closes it now. It stays in
+           Active when an answer on the closed PR says that another open PR keeps the work,
+           until that PR ends (tangentswarm #981, kept.py)
   issue_closed  an issue closed while its card is in an open column (any column but Done and
            Canceled; tangentswarm #122, #264, #509): card Done (completed) or Canceled (not
            planned, duplicate); off the board if the board has no such column
@@ -1431,8 +1433,15 @@ class Executor:
             return self.note(f"{name} ({rule}): Project {self.board_.number} has no {to} column: left alone")
         if self.dry:
             return self.note(f"would move {name} {c['col']} -> {to} ({rule}): {why}")
-        board.move_card(self.g, c['item'], to, self._sh, n=n, b=self.board_, repo=c['repo'], kind='issue',
-                        frm=c['col'], expect=(c['col'],))
+
+        def move():
+            board.move_card(self.g, c['item'], to, self._sh, n=n, b=self.board_, repo=c['repo'], kind='issue',
+                            frm=c['col'], expect=(c['col'],))
+        from . import kept
+        if to != board.BACKLOG:
+            move()
+        elif not kept.unless_held(c['repo'], n, move)[0]:  # tangentswarm #981: a hold written since the read
+            return self.note(f"{name} ({rule}): an open PR keeps its work now: not moved; the sweep looks again")
         self.note(f"moved {name} {c['col']} -> {to} ({rule}): {why}")
 
     def do_pr_col(self, a):
@@ -2974,6 +2983,10 @@ class Executor:
                 self.delete_vn(a.pr, a.args['branch'])
             except Exception as e:  # the rest of the merge handling is done; report this part
                 self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
+        try:  # tangentswarm #981: the issues that waited for this PR and that it did not close
+            self.end_holds(a.pr)
+        except Exception as e:  # the merge is handled; the record stays, and the watchdog sweep tries again
+            self.note(f"#{a.pr}: the held issues were not released: {type(e).__name__}: {str(e)[:160]}")
         self.note(f"#{a.pr} merged: cascade, Done, linked issues closed")
 
     def do_p6cleanup(self, a):
@@ -3100,8 +3113,13 @@ class Executor:
         class 1), and the move expects Active. A late close after a reopen does nothing (class
         5), and a repeated event finds the card in Backlog already. A failed move raises: a
         rate limit holds the delivery for replay, and the hourly sweep still looks. An issue of
-        another repo (a cross-repo "Fixes o/r#N") is left alone (class 4)."""
-        from . import colsweep
+        another repo (a cross-repo "Fixes o/r#N") is left alone (class 4).
+
+        tangentswarm #981: a PR closed as a duplicate, whose work another open PR keeps, holds its
+        issue in Active (kept.py) until that PR ends: in Backlog the launcher would open a new PR
+        before the kept PR has its closing link. a.pr can be a kept PR itself: its holds end here.
+        kept.settle makes the whole decision under one lock."""
+        from . import kept
         if self.board_.manager:
             return self.note(f"#{a.pr} closed: Project {self.board_.number} has a manager bot: left to it")
         if self.stale(a.pr, False, 'closed without a merge (its issues)'):
@@ -3115,36 +3133,32 @@ class Executor:
                 self.note(f"#{a.pr} closed: {name} is in another repo: left alone")
                 continue
             item, _ = self.card_direct(n)
-            c = colsweep.read_card(self.g['gql'], item, self.board_) if item else None
-            if not c or c['kind'] != 'issue':
+            if not item:
                 self.note(f"#{a.pr} closed: {name} has no card on Project {self.board_.number}: left alone")
                 continue
-            if c['state'] != 'OPEN' or c['col'] != board.ACTIVE:
-                self.note(f"#{a.pr} closed: {name} is {str(c['state']).lower()} in {c['col'] or 'no column'}: "
-                          "left alone")
-                continue
-            if c.get('prs_partial'):
-                self.note(f"#{a.pr} closed: {name}: {colsweep.PARTIAL}")
-                continue
-            # Codex on PR #686 (class 1): this read is newer than the stale() check, so the
-            # closed PR counts too: when it was reopened in between, it is open here
-            still = [p for p, s, _, _ in c['prs'] if s == 'OPEN']
-            if still:
-                self.note(f"#{a.pr} closed: {name} stays in Active: open PR #{still[0]} closes it")
-                continue
-            if (self.held_launch or colsweep.hold_test())(c):
-                self.note(f"#{a.pr} closed: {name}: a launch is in flight: left alone")
-                continue
-            if not self.board_.option.get(board.BACKLOG):
-                self.note(f"#{a.pr} closed: {name}: Project {self.board_.number} has no Backlog column: left alone")
-                continue
-            why = f"#{a.pr} closed without a merge and no open PR closes it"
-            if self.dry:
-                self.note(f"would move {name} Active -> Backlog: {why}")
-                continue
-            board.move_card(self.g, c['item'], board.BACKLOG, self._sh, n=n, b=self.board_, repo=repo,
-                            kind='issue', frm=board.ACTIVE, expect=(board.ACTIVE,))
-            self.note(f"moved {name} Active -> Backlog: {why}")
+            line = kept.settle(self.g['gql'], repo, n, item, self.board_, self.to_backlog, self.launching,
+                               closed=a.pr, dry=self.dry)
+            self.note(f"#{a.pr} closed without a merge: {line}")
+        self.end_holds(a.pr)
+
+    def to_backlog(self, c, b):
+        """The move of kept.settle: issue card c of board b, Active -> Backlog."""
+        board.move_card(self.g, c['item'], board.BACKLOG, self._sh, n=c['n'], b=b, repo=c['repo'],
+                        kind='issue', frm=board.ACTIVE, expect=(board.ACTIVE,))
+
+    def launching(self, c):
+        """True for an issue card with a launch in flight."""
+        from . import colsweep
+        return (self.held_launch or colsweep.hold_test())(c)
+
+    def end_holds(self, n):
+        """tangentswarm #981: PR n of this repo merged or closed: the issues that waited for it
+        (kept.py) and that no PR closes go Active -> Backlog. A failed step keeps its record and
+        raises: a replay or the watchdog sweep tries again."""
+        from . import kept
+        for line in kept.release(self.g['gql'], self.to_backlog, self.launching, only=(self.repo, int(n)),
+                                 dry=self.dry):
+            self.note(line)
 
     def waited_on(self, n):
         """True when the failed MinBot check of an Auto Review PR waits on PR n (it carries
@@ -3313,7 +3327,11 @@ class Executor:
         item, col = self.card_direct(n)
         if not item or col != board.ACTIVE:
             return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved")
-        if self.move(n, item, board.BACKLOG, frm=board.ACTIVE) and not self.dry:
+        from . import kept
+        ran, moved = kept.unless_held(self.repo, n, lambda: self.move(n, item, board.BACKLOG, frm=board.ACTIVE))
+        if not ran:  # tangentswarm #981
+            return self.note(f"{self.repo}#{n}: an open PR keeps its work: left in {board.ACTIVE}")
+        if moved and not self.dry:
             self.note(f"{self.repo}#{n}: approved into {board.ACTIVE} with no PR: moved to {board.BACKLOG} for the launcher")
 
     triage_tell = None  # tangentswarm #616: alerts.tell_methbot; tests set a fake
