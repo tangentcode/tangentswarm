@@ -36,7 +36,8 @@ another repo (pr_repo) or when an open PR of another repo already closes the iss
 An issue with an open blocker (GitHub's native "Blocked by" relationship, blockers.py,
 tangentswarm #189) is not launched: run() reads its blockers again right before anything is
 made, raises blockers.Blocked, and drops a held record of it. The issue stays in Backlog,
-and the pull picks it once its blockers are closed.
+and the pull picks it once its blockers are closed. A plan issue that only groups child issues is
+refused the same way (umbrella.py, tangentswarm #982).
 
 Each step is safe to run again: an existing branch, open PR, card, brief, worktree or window
 is reused. A window that already runs an agent, or a worktree with a live Claude, starts
@@ -95,7 +96,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, localcfg, nocode, p6cap, runnerfield, runners, stacked, startgate, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, nocode, p6cap, runnerfield, runners, stacked, startgate, umbrella, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -160,7 +161,7 @@ def adopt_state(old, new):
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
-   ...on Issue{state title body labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
+   ...on Issue{state title body subIssuesSummary{total} labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
@@ -1162,9 +1163,10 @@ class TSLauncher:
             return
         self.same_repo(node)
         try:  # tangentswarm #189: a fresh read right before anything is made
+            umbrella.check(self.repo, self.n, node)  # tangentswarm #982: a plan never gets a worker
             blockers.check(self.repo, self.n, **({'allow': self.allow} if self.allow else {}))
         except blockers.Blocked:
-            drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+            drop_held(self.repo, self.n)  # the pull picks it again once its blockers close (a plan: never)
             raise
         try:  # tangentswarm #517: a fresh read of the open PRs right before anything is made
             covered.check(self.repo, self.n)

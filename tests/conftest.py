@@ -162,6 +162,10 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import covered
     monkeypatch.setattr(covered, '_gh', lambda argv: (
         '{"data": {"repository": {"issue": null, "pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}'))
+    # tangentswarm #982: the plan-issue read never runs gh in a test; by default every issue is real
+    # work. A test that needs a plan issue sets umbrella._gh itself.
+    from tangentswarm import umbrella
+    monkeypatch.setattr(umbrella, '_gh', lambda argv: '{"body": "Fix it."}')
     # PR #677: localtests reads its paths at import, from the real HOME. Never read the live
     # Staging tests switch (staging-tests.json, test-mode) or write a live run record.
     from tangentswarm import localtests

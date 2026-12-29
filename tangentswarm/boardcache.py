@@ -62,7 +62,8 @@ PR_FIELDS = """number state title isDraft author{__typename login} headRefName h
   labels(first:10){pageInfo{hasNextPage} nodes{name}}}}
  timelineItems(last:30,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{__typename
    ...on ProjectV2ItemStatusChangedEvent{createdAt status}}}"""
-ISSUE_FIELDS = 'number title state updatedAt repository{nameWithOwner} milestone{title dueOn} labels(first:100){nodes{name}}'
+# body and subIssuesSummary: the launch picker leaves out a plan issue (umbrella, tangentswarm #982)
+ISSUE_FIELDS = 'number title state updatedAt body subIssuesSummary{total} repository{nameWithOwner} milestone{title dueOn} labels(first:100){nodes{name}}'
 
 
 def _items(alias, filt, fields, kind, first, cursor_var):
@@ -327,7 +328,9 @@ def _apply(d, op):
         for c in nodes:
             _put(c, _fresh(c, put, at), at)
             hit = True
-        return hit  # not in the cache: a missed issue only the launch picker reads (stale)
+        # not in the cache: a missed issue only the launch picker reads (stale). A text edit of an
+        # issue that is not on the board changes nothing (tangentswarm #982)
+        return hit or 'body' in put
     return False  # 'dirty', 'stale'
 
 
@@ -461,6 +464,8 @@ def ops_for(event, p):
         if action in ('milestoned', 'demilestoned'):
             return [{'op': 'issue', 'number': i.get('number'),
                      'set': {'milestone': _milestone(i.get('milestone')), **at}}]
+        if action == 'edited' and 'body' in (p.get('changes') or {}):  # tangentswarm #982: is it a plan now?
+            return [{'op': 'issue', 'number': i.get('number'), 'set': {'body': i.get('body') or '', **at}}]
         if action in ('opened', 'reopened', 'transferred'):
             return [{'op': 'stale'}]
         return []
