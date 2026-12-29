@@ -49,6 +49,9 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      message ends with a question, or says partial scope or that it waits for a decision:
      the card moves to Needs Input, the question goes on the issue, and nothing else runs
      (platform #541, 2026-11-15). It is never marked ready.
+  0b. No done report, only the Start commit, and the newest answer says "close without merging"
+     (tangentswarm #987, platform #1413): the hook closes the PR (closeanswer.honor). This goes
+     before the question check: the last text of such a worker often asks for that close.
   6. Codex already clean on the head: `swarm-advance --minbot N` (the MinBot check: CI
      green, mergeable, not a draft; on the platform board a pass keeps the card in Auto
      Review, where it waits for its Merging turn; on a board without staging it moves the
@@ -579,7 +582,8 @@ def run(cwd, g=None, dry=False, out=None, sh=None, sleep=time.sleep, merges=merg
     the once-per-head key and the open Codex findings on the head do not stop it: the PR is
     marked ready, the card goes to Auto Review and Codex is asked again. outcome: a dict that
     gets 'state': 'handed' (ready, Auto Review, Codex asked or clean) or 'question' (the
-    transcript asks; Needs Input) or 'held' (the card is in a hold column, tangentswarm #404)."""
+    transcript asks; Needs Input) or 'held' (the card is in a hold column, tangentswarm #404) or
+    'closed' (an answer said to close the PR without merging, tangentswarm #987)."""
     from . import slots, tick, workerprocs
     sh = sh or (lambda argv: tick.sh(argv, check=True))
     procs = procs or workerprocs.leftovers
@@ -625,6 +629,10 @@ def branch_lock(cwd):
 def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, force, outcome):
     from . import tick, workerprocs
     branch, head = pushed_head(cwd)
+    if branch and len(head) == 40 and not (force and not transcript):  # force with no transcript: a done report
+        closed = honor_close(cwd, branch, head, g, dry, out, sh, sleep, outcome)
+        if closed:
+            return closed
     if branch and transcript:  # a question for Michal goes first, whatever the head
         asked = needs_input(cwd, branch, transcript, g=g, dry=dry, out=out, sh=sh, merges=merges,
                             tell=tell, force=force, outcome=outcome)
@@ -685,6 +693,25 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
                    "the pane watcher tries again", out)
     return _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen,
                  lambda: merges(cwd, head), branch=branch, tell=tell, sleep=sleep)
+
+
+def honor_close(cwd, branch, head, g, dry, out, sh, sleep, outcome):
+    """tangentswarm #987: the line when the PR of worktree cwd was closed as its newest answer says
+    (closeanswer.honor), else None. GitHub is read only when the head is the Start commit. An answer
+    can come after a head was handled, so the once-per-head key does not stop this."""
+    from . import closeanswer
+    if not closeanswer.start_head(git(cwd, 'log', '-1', '--format=%s', head)[1]):
+        return None
+    g = g if g is not None else hr_gate()
+    found = find_pr(g, branch, cwd=cwd)
+    if not found:
+        return None
+    line = closeanswer.honor(g, REPO, found[0], found[1], head, sh, lambda t: say(t, out), dry, sleep, Path(cwd).name)
+    if line:
+        outcome['state'] = 'closed'
+        if not dry:
+            _mark_seen(f'{branch}@{head}')
+    return line
 
 
 def release_answered(g, n, item, sh, dry, out):
@@ -756,6 +783,11 @@ def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_
     head = full.get('headRefOid') or ''
     if len(head) != 40:
         return say(f"#{n}: the cloud worker finished, but GitHub shows no head: no handoff", out)
+    from . import closeanswer  # tangentswarm #987: a cloud agent that ended made no done report
+    closed = closeanswer.honor(g, REPO, n, item, head, sh, lambda t: say(t, out), dry)
+    if closed:
+        outcome['state'] = 'closed'
+        return closed
     mark_seen = (lambda k: None) if dry else _mark_seen
     return _hand(n, item, col, head, full, f"{branch}@{head}", g, sh, dry, out, minbot, True, outcome, mark_seen,
                  lambda: full.get('mergeable') != 'CONFLICTING', branch=branch)

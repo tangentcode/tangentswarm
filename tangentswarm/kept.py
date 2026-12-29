@@ -179,17 +179,29 @@ def kept_pr(gql, repo, pr, ended=()):
     return None
 
 
-def settle(gql, repo, n, item, b, move, launching, closed=None, dry=False):
+def settle(gql, repo, n, item, b, move, launching, closed=None, dry=False, sh=None):
+    """_settle, then the step that must run outside its lock: an issue that an answer holds in
+    Discuss gets its blocker, if the answer names one (closeanswer.block, tangentswarm #987).
+    move(card, b, column) moves the card out of the column it is in. Returns the line to log."""
+    from . import closeanswer
+    line, answer_ = _settle(gql, repo, n, item, b, move, launching, closed, dry)
+    more = closeanswer.block(gql, sh, repo, n, item, b, answer_, move) if answer_ else None
+    return f'{line}; {more}' if more else line
+
+
+def _settle(gql, repo, n, item, b, move, launching, closed, dry):
     """The one decision about issue repo#n (its card item on board b) after a PR of it ended: it
-    stays in Active while an open PR keeps its work, else move(card, b) puts it in Backlog.
+    stays in Active while an open PR keeps its work, else it goes to Backlog. When the answer that
+    closed its last PR keeps it open, it goes to a hold column instead (closeanswer.kept).
     closed: the PR that was closed now, if any. launching(card): a launch is in flight.
 
     Codex on PR #984: all of it runs under the lock of the records, so no other handler writes a
     hold between the last read and the move. A valid hold stays, whichever PR was closed. When there
     is none, the answers on every closed PR of the issue count, not only on this one, so the order
     of the close events does not matter. A record is written before the state of its kept PR is read
-    (again), and it goes only after the move. Returns the line to log; a failed step raises."""
-    from . import colsweep
+    (again), and it goes only after the move. Returns (the line to log, the answer that put the issue
+    in Discuss or None); a failed step raises."""
+    from . import closeanswer, colsweep
     name, k = f'{repo}#{n}', key(repo, n)
     with _locked():
         d = load()
@@ -224,10 +236,10 @@ def settle(gql, repo, n, item, b, move, launching, closed=None, dry=False):
         if why:
             if not live or not c or c['state'] != 'OPEN':
                 end()
-            return why
+            return why, None
         while True:
             if live:
-                return f"{name} stays in Active: open PR #{rec['kept']} keeps its work"
+                return f"{name} stays in Active: open PR #{rec['kept']} keeps its work", None
             closes = {p for p, s, _, _ in c['prs'] if s == 'CLOSED'} | {p for p, s in ended.items() if s == 'CLOSED'}
             closes |= {int(p) for p in (closed, (rec or {}).get('closed')) if p}
             for pr in sorted(closes, reverse=True):
@@ -241,20 +253,26 @@ def settle(gql, repo, n, item, b, move, launching, closed=None, dry=False):
                 _save(d)
             live = not over()
         if launching(c):
-            return f'{name}: a launch is in flight: left alone'
-        if not b.option.get(board.BACKLOG):
-            end()
-            return f'{name}: Project {b.number} has no Backlog column: left alone'
+            return f'{name}: a launch is in flight: left alone', None
+        # tangentswarm #987: the answer on the PR that closed last, whichever event this is
+        said, before = closeanswer.kept(gql, repo, n, closes), closeanswer.basis(c)
         c = colsweep.read_card(gql, item, b)  # AGENTS.md class 1: the reads above took time
         why = stop(c)
         if why:
             end()
-            return why
+            return why, None
+        if closeanswer.basis(c) != before:  # another PR closed since: its own event or the sweep decides
+            return f'{name}: its PRs changed during the reads: left alone', None
+        to = closeanswer.hold_col(c) if said else board.BACKLOG
+        because = closeanswer.why(said) if said else 'no open PR closes it or keeps its work'
+        if not b.option.get(to):
+            end()
+            return f'{name}: Project {b.number} has no {to} column: left alone', None
         if dry:
-            return f'would move {name} Active -> Backlog: no open PR closes it or keeps its work'
-        move(c, b)
+            return f'would move {name} Active -> {to}: {because}', None
+        move(c, b, to)
         end()
-        return f'moved {name} Active -> Backlog: no open PR closes it or keeps its work'
+        return f'moved {name} Active -> {to}: {because}', said if to == board.DISCUSS else None
 
 
 def unless_held(repo, n, fn):
@@ -264,7 +282,7 @@ def unless_held(repo, n, fn):
         return (False, None) if key(repo, n) in load() else (True, fn())
 
 
-def release(gql, move, launching, only=None, dry=False):
+def release(gql, move, launching, only=None, dry=False, sh=None):
     """End the holds whose kept PR is not open any more (settle). only: (repo, PR), that kept PR
     alone. Returns the lines to log; raises the first error after every record had its turn. A
     failed one keeps its record, so it is tried again."""
@@ -276,7 +294,7 @@ def release(gql, move, launching, only=None, dry=False):
             continue
         try:
             if pr_state(gql, repo, kept) in ('CLOSED', 'MERGED'):  # else open, or not known: it waits
-                lines.append(settle(gql, repo, n, rec['item'], b, move, launching, dry=dry))
+                lines.append(settle(gql, repo, n, rec['item'], b, move, launching, dry=dry, sh=sh))
         except Exception as e:
             failed = failed or e
             lines.append(f'{repo}#{n}: the hold was not checked: {type(e).__name__}: {str(e)[:160]}')

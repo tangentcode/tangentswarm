@@ -11,7 +11,7 @@ delivery that comes twice, a launch in flight, a manager board, a dry run, a fai
 one number in two repos. No network: the board is a dict and the move is a fake."""
 import pytest
 
-from tangentswarm import board, colsweep
+from tangentswarm import board, closeanswer, colsweep
 from tangentswarm import webhook as W
 
 P4, P6 = board.DEFAULT, board.BOARDS[1]
@@ -43,6 +43,7 @@ class World:
     def __init__(self, b, *items):
         self.b, self.items = b, {it['id']: it for it in items}
         self.moves, self.before_read, self.fail = [], None, None
+        self.comments = []  # tangentswarm #987: the comments of each closed PR
 
     def gql(self, q, **v):
         if 'ProjectV2Item' in q:  # colsweep.ITEM_Q: the card read right before the move
@@ -54,6 +55,8 @@ class World:
             c = it.get('content') or {}
             return {'node': {'__typename': c.get('__typename'), 'number': c.get('number'),
                              'repository': c.get('repository')}}
+        if q == closeanswer.CLOSE_Q:  # tangentswarm #987: the answers on the closed PR
+            return {'repository': {'pullRequest': {'comments': {'nodes': self.comments}}}}
         raise AssertionError(f'unexpected query {q[:60]}')
 
     def set_col(self, item, col):
@@ -242,3 +245,14 @@ def test_a_move_with_no_issue_content_type_is_left_to_the_hourly_sweep(kind):
     if kind is None:
         del p['projects_v2_item']['content_type']
     assert 'issue_col' not in [a.kind for a in W.classify('projects_v2_item', p, poke=False)]
+
+
+@pytest.mark.parametrize('b, repo', [(P4, PLAT), (P6, TS)])
+def test_an_issue_that_the_close_answer_keeps_open_goes_to_discuss(b, repo, monkeypatch):
+    """tangentswarm #987: its last PR was closed "without merging, keep #5 open": never Backlog."""
+    it = _issue(b, repo, 5, board.IN_PROGRESS, prs=[(7, 'CLOSED')])
+    w = World(b, it)
+    w.comments = [{'author': {'__typename': 'User', 'login': W.MICHAL}, 'createdAt': '2026-12-29T05:54:58Z',
+                   'body': 'Answer: close #7 without merging. Keep #5 open.'}]
+    _run(w, _ex(w, monkeypatch), it['id'], ACTIVE, board.IN_PROGRESS)
+    assert w.moves == [(repo, 5, board.IN_PROGRESS, board.DISCUSS, 'issue')]

@@ -757,7 +757,7 @@ class Watchdog:
         return (self.runs or runalerts.sweep)()
 
     def sweep_pass(self, snap, now):
-        from . import boardcache, kept, slots, umbrella
+        from . import boardcache, closeanswer, kept, slots, umbrella
         # tangentswarm #981: an issue that waits for the PR that keeps its work stays in Active. Read
         # before end_holds: snap is older than its moves, so an issue that it moved is left out too
         waits = {n for repo, n in kept.held() if repo == REPO}
@@ -766,6 +766,11 @@ class Watchdog:
         for n, item, col in issue_sweep(snap, hold):
             try:  # tangentswarm #982: read now, right before the move; Backlog is the launch queue
                 umbrella.check(REPO, n)
+                # tangentswarm #987: its close event may be lost, or later than this sweep
+                line = closeanswer.sweep_hold(self.g['gql'], None, REPO, n, item, board.DEFAULT, self.issue_to, self.dry)
+                if line:
+                    out.append(line)
+                    continue
             except umbrella.Plan as e:
                 out.append(f"#{n} stays in {col}: {e}")
                 continue
@@ -798,16 +803,17 @@ class Watchdog:
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
 
+    def issue_to(self, c, b, to):
+        """The move of kept.settle and closeanswer: issue card c of board b, from the column of its last read."""
+        board.move_card(self.g, c['item'], to, n=c['n'], b=b, repo=c['repo'], kind='issue', frm=c['col'],
+                        expect=(c['col'],))
+
     def end_holds(self):
         """tangentswarm #981: the holds of every repo whose kept PR merged or closed (kept.release),
         for a webhook event that was lost. An error is a line: the sweep goes on."""
         from . import colsweep, kept
-
-        def move(c, b):
-            board.move_card(self.g, c['item'], board.BACKLOG, n=c['n'], b=b, repo=c['repo'], kind='issue',
-                            frm=board.ACTIVE, expect=(board.ACTIVE,))
         try:
-            return kept.release(self.g['gql'], move, lambda c: colsweep.hold_test()(c), dry=self.dry)
+            return kept.release(self.g['gql'], self.issue_to, lambda c: colsweep.hold_test()(c), dry=self.dry)
         except Exception as e:
             return getattr(e, 'kept_lines', None) or [f"kept: {type(e).__name__}: {str(e)[:160]}"]
 
