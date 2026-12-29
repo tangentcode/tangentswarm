@@ -6,6 +6,7 @@ running, pass, fail, main red, conflict, hung); main that moves before the merge
 and a human-review PR with its approval; the plain sweep and a bot's call. No feature flag.
 """
 import subprocess
+import sys
 
 import pytest
 
@@ -22,12 +23,16 @@ def gate(monkeypatch):
     """The gate is on, with a fake main and a fake unit start: box.main, box.units, box.ends."""
     class Box:
         main, units, queued = MAIN, [], []
-    Box.units, Box.queued = [], []
+        pytest_in = None  # the Pythons that have pytest; None: each one
+    Box.units, Box.queued, Box.pythons = [], [], []
     monkeypatch.setattr(M, 'applies', M.REAL_APPLIES)
     monkeypatch.setattr(M, 'main_sha', lambda run=None: Box.main)
 
     def cmd(argv, **kw):
+        if argv[1:] == ['-c', 'import pytest']:
+            return (0, '') if Box.pytest_in is None or argv[0] in Box.pytest_in else (1, 'No module named pytest')
         assert argv[0] == 'systemd-run', argv
+        Box.pythons.append(argv[argv.index('-m') - 1])
         Box.units.append((argv[argv.index('--pr') + 1], argv[argv.index('--head') + 1]))
         return 0, ''
     monkeypatch.setattr(D, 'run_cmd', cmd)
@@ -249,6 +254,64 @@ def test_a_run_that_died_does_not_hold_the_gate(gate):
 def test_a_unit_that_does_not_start_is_an_error_and_not_a_run(gate):
     M.start(TS, 7, H1, MAIN, run=lambda argv, timeout=None: (1, 'no bus'))
     assert M.running() is None and M.load()[f'{TS}#7']['status'] == 'error'
+
+
+# -- the Python of the suite, and a suite that cannot start (#985) ----------------------------------
+
+def test_the_suite_starts_with_a_python_that_has_pytest_whoever_asks(gate, monkeypatch, cfg):
+    """2026-12-29, PR #984: the Ready sweep ran as /usr/bin/python3, which has no pytest."""
+    cfg('[swarm]\npython = "/venv/bin/python"\n')
+    monkeypatch.setattr(sys, 'executable', '/usr/bin/python3')
+    gate.pytest_in = {'/venv/bin/python', '/other/python'}
+    World([ready()], repo=TS).m(7).run()
+    assert gate.pythons == ['/venv/bin/python']
+    monkeypatch.setenv('TANGENTSWARM_PYTHON', '/other/python')  # the setting of the bin/ wrappers
+    assert D.suite_python() == '/other/python'
+    gate.pytest_in = {'/usr/bin/python3'}  # another installation: only the caller's Python has it
+    assert D.suite_python() == '/usr/bin/python3'
+
+
+def test_a_host_with_no_pytest_is_an_error_and_never_sends_the_pr_back(gate, monkeypatch):
+    monkeypatch.setattr(M, 'TRIES', 2)
+    gate.pytest_in = set()
+    w = World([ready()], repo=TS)
+    for _ in range(M.TRIES):
+        m = w.m(7)
+        assert m.run()['state'] == 'refused' and m.wait
+        rec = M.load()[f'{TS}#7']
+        assert rec['status'] == 'error' and 'pytest' in rec['detail'] and M.running() is None
+    m = w.m(7)
+    assert m.run()['state'] == 'refused' and not m.wait and not m.red  # a judgment, no rework
+    assert gate.units == [] and w.ex.moves == [] and not w.merges()
+
+
+def test_a_run_by_hand_takes_the_python_with_pytest_or_is_an_error(gate, monkeypatch, cfg):
+    cfg('[swarm]\npython = "/venv/bin/python"\n')
+    monkeypatch.setattr(sys, 'executable', '/usr/bin/python3')
+    monkeypatch.setattr(M, 'merged_commit', lambda d, n, head: ('c' * 40, MAIN, ''))
+    used = []
+    monkeypatch.setattr(D.Deploy, 'tests', lambda self, commit: used.append(self.python) or (True, '', None, False))
+    gate.pytest_in = {'/venv/bin/python'}
+    assert M.run(TS, 7, H1)['status'] == 'pass' and used == ['/venv/bin/python']
+    gate.pytest_in = set()
+    assert M.run(TS, 7, H1)['status'] == 'error' and len(used) == 1
+
+
+NO_PYTEST = '/usr/bin/python3: No module named pytest'
+
+
+@pytest.mark.parametrize('res, state', [
+    ((1, NO_PYTEST), 'error'),
+    ((127, "FileNotFoundError: [Errno 2] No such file or directory: '/gone/python'"), 'error'),
+    ((1, f'{NO_PYTEST}\nFAILED tests/test_x.py::test_y\n1 failed'), 'fail'),  # a test printed the line
+    ((2, 'ERROR tests/test_x.py - ImportError'), 'fail')])  # the PR breaks the collection
+def test_only_a_suite_that_did_not_start_is_a_fault_of_the_host(gate, monkeypatch, tmp_path, res, state):
+    """pytest can also go away between the look and the run."""
+    monkeypatch.setattr(M, 'merged_commit', lambda d, n, head: ('c' * 40, MAIN, ''))
+    d = D.Deploy(H1, 7, live='/live', python='/usr/bin/python3', scratch=tmp_path / 's',
+                 run=lambda argv, **kw: res if '-m' in argv else (0, ''))
+    M.start(TS, 7, H1, MAIN)
+    assert M.run(TS, 7, H1, d=d)['status'] == state
 
 
 def test_a_second_runner_leaves_the_first_ones_record_alone(gate):
