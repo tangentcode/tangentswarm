@@ -26,8 +26,11 @@ does one thing:
              worker is started: a person or an agent that is not a Claude can work on the PR.
              The idle sweep starts one when the PR is idle for its longer time.
 
-A stop that is older than the last time the card was in Needs Input or Blocked was handled there
-already: it is a retry, so an answered question is never asked again.
+A stop was handled when the card went to Needs Input or Blocked after the turn of that stop began:
+it is a retry, so an answered question is never asked again. The time is the one of GitHub's own
+status change event (Ops.history), never the time when a pass saw the column: a snapshot can show a
+hold that is over, and a new stop would look handled (Codex on PR #934). It is compared with the
+start of the turn: a worker that got its answer can stop again before its card leaves the hold.
 
 SwarmBot gets one ping for each action (stall.wake_now). A ping that fails is kept and sent again.
 An action that fails is tried again after ERROR_WAIT s, and after MAX_FAILS failures SwarmBot is
@@ -96,8 +99,9 @@ def _call(name, args):
 
 
 def read_stop(path):
-    """The last turn of the Claude transcript at path: {at, text, denied, asked}, or None when it
-    cannot be read.
+    """The last turn of the Claude transcript at path: {began, at, text, denied, asked}, or None
+    when it cannot be read.
+      began   epoch s of its first message (the prompt or relay that started it)
       at      epoch s of its last message
       text    its last assistant text ('' for none)
       denied  {call, reason} when a call was denied and no later call of the turn worked
@@ -124,11 +128,12 @@ def read_stop(path):
         if d['type'] == 'user' and not results:
             if d.get('isMeta') or not _text_of(content).strip():
                 continue
-            out, uses = dict(at=None, text='', denied=None, asked=False), {}  # a new prompt: a new turn
+            out, uses = dict(began=None, at=None, text='', denied=None, asked=False), {}  # a new prompt: a new turn
         if out is None:
-            out = dict(at=None, text='', denied=None, asked=False)
+            out = dict(began=None, at=None, text='', denied=None, asked=False)
         seq += 1
         out['at'] = _ts(d.get('timestamp')) or out['at']
+        out['began'] = out['began'] or out['at']
         if d['type'] == 'assistant':
             out['text'] = _text_of(content).strip() or out['text']
             for x in parts:
@@ -254,6 +259,24 @@ def read_cards(gql, snap, out=print):
     return cards, repos
 
 
+HISTORY_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
+ timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
+  ...on ProjectV2ItemStatusChangedEvent{createdAt previousStatus status project{id}}}}}}}"""
+
+
+def history_of(nodes, project):
+    """{held, left, stay} (epoch s, or None) from the status change events of a PR on project:
+    its last move into Needs Input or Blocked, its last move out of one of them, and its last move
+    of any kind."""
+    from .sweep import _ts
+    hold = (board.NEEDS_INPUT, board.BLOCKED)
+    ev = [(_ts(e.get('createdAt')) or 0, e.get('previousStatus'), e.get('status')) for e in nodes or ()
+          if e and (e.get('project') or {}).get('id') == project]
+    last = lambda ts: max(ts, default=None)  # noqa: E731
+    return dict(held=last([t for t, _, to in ev if to in hold]), left=last([t for t, frm, _ in ev if frm in hold]),
+                stay=last([t for t, _, _ in ev]))
+
+
 class Ops:
     """What the pass reads and does outside this module. Tests replace the methods."""
 
@@ -303,9 +326,18 @@ class Ops:
         from . import sweep
         return sweep.busy_now(c)
 
-    def answered(self, c):
+    def history(self, c):
+        owner, name = c['repo'].split('/')
+        d = self.g['gql'](HISTORY_Q, owner=owner, name=name, n=int(c['n']))
+        pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
+        return history_of((pr.get('timelineItems') or {}).get('nodes'), board.for_repo(c['repo']).id)
+
+    def answered(self, c, since):
+        """True when the question of the turn that began at since has an answer. An older question
+        with an answer says nothing: the comment of the new one can have failed."""
         from . import needsinput
-        return bool((needsinput.read_question(self.g['gql'], c['repo'], c['n']) or {}).get('answered'))
+        q = needsinput.read_question(self.g['gql'], c['repo'], c['n']) or {}
+        return bool(q.get('answered') and (q.get('at') or 0) >= since)
 
     def open_refs(self, refs):
         from . import blocked
@@ -373,14 +405,12 @@ def run(g, snap, now=None, dry=False, ops=None, path=None, cards=None, active=No
         for c in got:
             k = f"{c['repo']}#{c['n']}"
             rec = d.setdefault(k, {})
-            if c['col'] in (board.NEEDS_INPUT, board.BLOCKED):
-                rec['held_at'] = now
             try:
                 stuck = _stuck(c, live, waiting)
                 if not stuck:
                     rec.pop('since', None)
                     if c['col'] != board.IN_PROGRESS:
-                        for x in ('head', 'tries', 'tried_at', 'fails', 'error_at', 'looked_at'):
+                        for x in ('fails', 'error_at'):
                             rec.pop(x, None)
                     line = None
                 else:
@@ -444,9 +474,9 @@ def _failed(c, k, rec, e, now):
     return f"failed: {why}; tried again later"
 
 
-def decide(stop, c, handled, answered=lambda: False, open_refs=lambda refs: refs):
-    """(kind, detail) for a card whose worker stopped. handled: the card was in Needs Input or
-    Blocked after this stop. detail of a retry: True when the worker must read an answer first."""
+def decide(stop, c, handled, answered=lambda: False, open_refs=lambda refs: refs, came_back=False):
+    """(kind, detail) for a card whose worker stopped. handled: the card went to Needs Input or
+    Blocked for this stop. came_back: it left one of them after this stop. detail of a retry: True when the worker must read an answer first."""
     if stop and not handled:
         if stop['asked'] and not answered():
             if c['repo'] != board.PLATFORM_REPO:  # there needs_input moves the card: it came back
@@ -461,7 +491,7 @@ def decide(stop, c, handled, answered=lambda: False, open_refs=lambda refs: refs
             refs = open_refs(refs) if refs else []
             if refs:
                 return WAITS, refs
-    return RETRY, bool(handled or (stop and stop['asked']))
+    return RETRY, bool(handled or came_back or (stop and stop['asked']))
 
 
 def _one(c, k, rec, parked, ops, now, dry):
@@ -480,14 +510,17 @@ def _one(c, k, rec, parked, ops, now, dry):
     if not fresh or fresh.get('state') != 'OPEN' or fresh.get('col') != board.IN_PROGRESS or ops.busy(c):
         return None
     c = dict(c, head=fresh.get('head') or c['head'])
-    if rec.get('head') != c['head']:
+    past = ops.history(c)
+    if (rec.get('head'), rec.get('stay')) != (c['head'], past['stay']):  # new work, or the card came in again
         for x in ('tries', 'tried_at', 'looked_at'):
             rec.pop(x, None)
-        rec['head'] = c['head']
+        rec.update(head=c['head'], stay=past['stay'])
     stop = ops.stop(row) if row else None
-    at = (stop or {}).get('at') or 0
-    handled = bool(rec.get('held_at')) and rec['held_at'] >= at
-    kind, detail = decide(stop, c, handled, lambda: ops.answered(c), ops.open_refs) if parked else (GONE, None)
+    at, began = (stop or {}).get('at') or 0, (stop or {}).get('began') or 0
+    # held_at: this pass's own move. GitHub can show its event late, or not at all (another owner's board)
+    handled = max(past['held'] or 0, rec.get('held_at') or 0) >= max(began, 1)
+    kind, detail = decide(stop, c, handled, lambda: ops.answered(c, began), ops.open_refs,
+                          (past['left'] or 0) > at) if parked else (GONE, None)
     if dry:
         return f"would act: {kind}{f' {detail}' if kind == WAITS else ''}"
     stop_key = f"{k}:{(row or {}).get('session') or '-'}@{int(at)}"
@@ -498,6 +531,11 @@ def _one(c, k, rec, parked, ops, now, dry):
     elif kind == WAITS:
         refs = ', '.join(f'{r}#{n}' for r, n in detail)
         said = ops.hold(c, detail, f"The worker stopped and waits for {refs}.")
+        after = (ops.card(c) or {}).get('col')
+        # a skip of the hold is no error there, but then the card is not held (a board with no
+        # Blocked column holds the PR where it is, by its label)
+        if after != board.BLOCKED and board.BLOCKED in board.for_repo(c['repo']).option:
+            raise RuntimeError(f"the hold did not move the card: it is in {after or 'no column'} ({said})")
         rec['held_at'] = now
         _tell(rec, f"self-parked:{stop_key}", f"{k}: its worker stopped and waits for {refs}. The swarm holds the PR: {said}")
         line = f"its worker waits for {refs}: {said}"

@@ -47,8 +47,8 @@ def write(path, *rows, t=T0):
     return path
 
 
-def stop(text='The work goes on.', denied=False, asked=False, at=T0):
-    return dict(at=at, text=text, asked=asked,
+def stop(text='The work goes on.', denied=False, asked=False, at=T0, began=None):
+    return dict(began=at - 5 if began is None else began, at=at, text=text, asked=asked,
                 denied={'call': 'Bash: Install the new config', 'reason': '[Unwanted]'} if denied else None)
 
 
@@ -71,6 +71,7 @@ class Ops:
         self.live, self.coming, self.parked, self.the_stop = set(), set(), parked, stop
         self.did, self.pings, self.fail, self.flying, self.is_answered = [], [], {}, False, False
         self.closed_refs, self.on_post, self.ping_ok = set(), lambda: None, True
+        self.events, self.t = [], T0   # GitHub's status changes: (time, from, to)
 
     def workers(self, now):
         return self.live, lambda c: (c['repo'], c['n']) in self.coming, lambda c: self.parked
@@ -91,7 +92,18 @@ class Ops:
     def busy(self, c):
         return 'live now' if (sweep._name(c['repo']), c['branch']) in self.live else None
 
-    def answered(self, c):
+    def history(self, c):
+        project = board.for_repo(c['repo']).id
+        return S.history_of([dict(createdAt=iso(t), previousStatus=a, status=b, project={'id': project})
+                             for t, a, b in self.events], project)
+
+    def to(self, col, t, repo=TS):
+        """The card goes to col at t (a person, a bot or the swarm)."""
+        c = self.cards[repo, 876]
+        self.events.append((t, c['col'], col))
+        c['col'] = col
+
+    def answered(self, c, since):
         return self.is_answered
 
     def open_refs(self, refs):
@@ -108,10 +120,12 @@ class Ops:
 
     def move(self, c, item, col):
         self._do('move', c, col)
+        self.events.append((self.t, IP, col))
         self.cards[c['repo'], c['n']]['col'] = col
 
     def hold(self, c, refs, reason):
         self._do('hold', c, tuple(refs))
+        self.events.append((self.t, IP, BL))
         self.cards[c['repo'], c['n']]['col'] = BL
         return 'held'
 
@@ -134,6 +148,7 @@ def path(tmp_path):
 
 
 def go(ops, path, t, **kw):
+    ops.t = t
     got = [dict(c) for c in ops.cards.values()]
     return S.run(ops.g, None, now=t, ops=ops, path=path, cards=(got, {c['repo'] for c in got}),
                  active=lambda *a: [], **kw)
@@ -264,16 +279,16 @@ def test_a_stop_that_was_handled_is_never_asked_or_held_again(path, kind, col):
     ops = Ops(card(), stop=STOPS[kind])
     t = settle(ops, path)
     assert ops.cards[TS, 876]['col'] == col
-    ops.cards[TS, 876]['col'] = IP                   # the answer came: the same old stop is seen again
+    ops.to(IP, t + 30)                               # the answer came: the same old stop is seen again
     ops.did.clear()
     settle(ops, path, t + 60)
     assert ops.kinds() == ['resume'] and 'read the newest comments' in ops.did[0][4]
 
 
 def test_a_question_that_the_stop_hook_handled_before_is_not_asked_again(path):
-    ops = Ops(card(repo=PLAT, col=NI), stop=STOPS['question'])
-    go(ops, path, T0 + 10)
-    ops.cards[PLAT, 876]['col'] = IP
+    ops = Ops(card(repo=PLAT), stop=STOPS['question'])
+    ops.to(NI, T0 + 5, PLAT)                         # no pass saw it there
+    ops.to(IP, T0 + 15, PLAT)
     settle(ops, path, T0 + 20)
     assert ops.kinds() == ['resume']
 
@@ -281,11 +296,119 @@ def test_a_question_that_the_stop_hook_handled_before_is_not_asked_again(path):
 def test_a_new_stop_after_the_answer_asks_again(path):
     ops = Ops(card(), stop=STOPS['denied'])
     t = settle(ops, path)
-    ops.cards[TS, 876]['col'] = IP
+    ops.to(IP, t + 20)
     ops.the_stop = stop(denied=True, at=t + 30)
     ops.did.clear()
     settle(ops, path, t + 60)
     assert ops.kinds() == ['post', 'move']
+
+
+@pytest.mark.parametrize('kind, col', [('denied', NI), ('question', NI), ('asked', NI), ('waits', NI), ('denied', BL)])
+def test_a_stale_snapshot_of_a_hold_never_hides_a_new_stop(path, kind, col):
+    """Codex on PR #934: the hold is over and the worker stopped again, but the snapshot still
+    shows the old column. That look is no hold of the new stop."""
+    ops = Ops(card(), stop=dict(STOPS[kind], began=T0 + 100, at=T0 + 110))
+    ops.to(col, T0 + 10)
+    ops.to(IP, T0 + 90)
+    old = [dict(card(col=col))]
+    S.run(ops.g, None, now=T0 + 120, ops=ops, path=path, cards=(old, {TS}), active=lambda *a: [])
+    settle(ops, path, T0 + 130)
+    assert ops.kinds() == WANT[kind]
+
+
+def test_a_new_stop_before_the_card_left_the_hold_is_asked(path):
+    """The answer resumed the worker, and it was blocked again while the card was in Needs Input."""
+    ops = Ops(card(), stop=stop(denied=True, began=T0 + 50, at=T0 + 60))
+    ops.to(NI, T0 + 10)
+    ops.to(IP, T0 + 90)
+    settle(ops, path, T0 + 100)
+    assert ops.kinds() == ['post', 'move']
+
+
+def test_a_hold_in_the_middle_of_the_turn_is_for_that_turn(path):
+    """report_status moves the card during the turn, before the last words of the worker."""
+    ops = Ops(card(), stop=stop('Port 80 or 8080?', began=T0, at=T0 + 60))
+    ops.to(NI, T0 + 40)
+    ops.to(IP, T0 + 90)
+    settle(ops, path, T0 + 100)
+    assert ops.kinds() == ['resume']
+
+
+def test_a_stop_during_a_hold_is_told_to_read_the_answer(path):
+    """The second stop of #876: a status text in Needs Input, then the answer and the move back."""
+    ops = Ops(card(), stop=stop(began=T0 + 50, at=T0 + 60))
+    ops.to(NI, T0 + 10)
+    ops.to(IP, T0 + 900)
+    settle(ops, path, T0 + 910)
+    assert ops.kinds() == ['resume'] and 'read the newest comments' in ops.did[0][4]
+
+
+def test_an_event_of_another_project_is_no_hold():
+    ev = [dict(createdAt=iso(T0), previousStatus=IP, status=NI, project={'id': 'other'}), None, {}]
+    assert S.history_of(ev, 'mine') == dict(held=None, left=None, stay=None)
+
+
+def test_the_own_move_counts_before_github_shows_its_event(path):
+    ops = Ops(card(), stop=STOPS['denied'])
+    t = settle(ops, path)
+    ops.events.clear()
+    ops.cards[TS, 876]['col'] = IP
+    settle(ops, path, t + 60)
+    assert ops.kinds() == ['post', 'move', 'resume']
+
+
+def test_a_hold_that_did_not_move_the_card_is_not_recorded(path):
+    ops = Ops(card(), stop=STOPS['waits'])
+    ops.hold = lambda c, refs, reason: 'its issue lost the label during the hold; no move'
+    settle(ops, path)
+    rec = json.loads(path.read_text())[f'{TS}#876']
+    assert 'held_at' not in rec and rec['fails'] == 1 and ops.pings == []
+
+
+def test_a_board_with_no_blocked_column_holds_by_the_label(path, monkeypatch):
+    b = board.for_repo(TS)
+    monkeypatch.setattr(b, 'option', {k: v for k, v in b.option.items() if k != BL})
+    ops = Ops(card(), stop=STOPS['waits'])
+    ops.hold = lambda c, refs, reason: 'its board has no Blocked column; it stays in In Progress'
+    settle(ops, path)
+    assert 'fails' not in json.loads(path.read_text())[f'{TS}#876'] and len(ops.pings) == 1
+
+
+def test_a_failed_history_read_takes_no_action(path):
+    ops = Ops(card(), stop=STOPS['denied'])
+
+    def broken(c):
+        raise RuntimeError('GitHub is down')
+    ops.history = broken
+    settle(ops, path)
+    assert ops.did == []
+
+
+def test_a_stale_column_does_not_give_new_tries_but_a_real_return_does(path):
+    ops = Ops(card(), stop=STOPS['plain'])
+    t = settle(ops, path)
+    old = [dict(card(col=board.AUTO_REVIEW))]
+    S.run(ops.g, None, now=t + 1, ops=ops, path=path, cards=(old, {TS}), active=lambda *a: [])
+    assert json.loads(path.read_text())[f'{TS}#876']['tries'] == 1
+    ops.to(board.AUTO_REVIEW, t + 2)
+    ops.to(IP, t + 3)
+    settle(ops, path, t + 4)
+    assert ops.kinds() == ['resume'] * 2 and json.loads(path.read_text())[f'{TS}#876']['tries'] == 1
+
+
+def test_the_real_history_and_answer_reads(monkeypatch):
+    b, asked = board.for_repo(TS), []
+    ev = [dict(createdAt=iso(T0), previousStatus=IP, status=NI, project={'id': b.id}),
+          dict(createdAt=iso(T0 + 9), previousStatus=NI, status=IP, project={'id': b.id})]
+
+    def gql(q, **kw):
+        asked.append(kw)
+        return {'repository': {'pullRequest': {'timelineItems': {'nodes': ev}}}}
+    ops = S.Ops({'gql': gql})
+    assert ops.history(card()) == dict(held=T0, left=T0 + 9, stay=T0 + 9)
+    assert asked == [dict(owner='tangentcode', name='tangentswarm', n=876)]
+    monkeypatch.setattr(needsinput, 'read_question', lambda *a: {'at': T0, 'answered': True})
+    assert ops.answered(card(), T0 - 1) and not ops.answered(card(), T0 + 1)   # an older question's answer
 
 
 def test_an_answered_question_resumes_the_worker(path):
@@ -389,7 +512,7 @@ def test_the_876_stop_is_a_denied_action(tmp_path):
               result('b', DENIAL, True, toolDenialKind='automode-blocked'),
               say("What's left is to install the version with the new keys."))
     got = S.read_stop(f)
-    assert got == dict(at=T0 + 5, text="What's left is to install the version with the new keys.", asked=False,
+    assert got == dict(began=T0, at=T0 + 5, text="What's left is to install the version with the new keys.", asked=False,
                        denied=dict(call='Bash: Install the new config', reason='[Destructive or Unwanted Actions]'))
     q = S.decide(got, card(), False)[1]
     assert 'Install the new config' in q and 'SECRET' not in q
