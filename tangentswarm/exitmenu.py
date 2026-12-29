@@ -148,10 +148,13 @@ def on_menu_panes(ops=None):
     from . import parking, sanity
     ops = ops or parking.Ops()
     out = []
+    from .agents import Listing
+    look = Listing()  # tangentswarm #967: one ps for all panes
     for p in parking.list_panes(ops):
         if p['dead'] or p['session'] != parking.SESSION:
             continue
-        agent, pid = ops.agent(p['pane'])
+        with look:
+            agent, pid = ops.agent(p['pane'])
         if agent != 'claude' or not pid:
             continue
         if not on_menu(ops.plain(ops.raw(p['pane']))):

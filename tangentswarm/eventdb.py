@@ -241,6 +241,13 @@ class EventStore:
         with self._lock:
             return self._db.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
 
+    def newer(self, after, skip=()):
+        """True when a row after id `after` has an event that is not in skip (#967)."""
+        marks = ','.join('?' * len(skip))
+        with self._lock:
+            return self._db.execute(f"SELECT 1 FROM events WHERE id>? AND coalesce(event, '') NOT IN ({marks}) LIMIT 1",
+                                    (after, *skip)).fetchone() is not None
+
     def rows(self, where='1', args=(), limit=None):
         lim = f" LIMIT {int(limit)}" if limit else ''
         with self._lock:

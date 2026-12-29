@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import subprocess
+import threading
 import time
 
 from . import registry, tmux
@@ -1043,11 +1044,41 @@ class AgentBlocked(AgentNotReady):
                          f"({blocked['hint']})")
 
 
+class Listing:
+    """tangentswarm #967: one `ps` for a pass over many panes. Inside `with listing:` every
+    foreground_processes() of this thread uses its one process listing, read at the first use.
+    The same object can be entered again. Use it only to LOOK at the panes: the code that types,
+    parks or records must run outside the block, where each look reads the processes again."""
+    _active = threading.local()
+
+    def __init__(self):
+        self.rows, self._prev = None, []
+
+    def __enter__(self):
+        self._prev.append(getattr(self._active, 'now', None))
+        self._active.now = self
+        return self
+
+    def __exit__(self, *exc):
+        self._active.now = self._prev.pop()
+
+    def lines(self, tty):
+        """The `pid stat args` lines of tty."""
+        if self.rows is None:
+            self.rows = {}
+            for line in _run(['ps', '-e', '-o', 'tty=,pid=,stat=,args=']).splitlines():
+                name, _, rest = line.strip().partition(' ')
+                self.rows.setdefault(name, []).append(rest)
+        return self.rows.get(tty.removeprefix('/dev/'), [])
+
+
 def foreground_processes(tty):
     """Return [(pid, stat, comm, args)] for every process on a tty. comm comes from /proc,
-    so spaces in args cannot cut it short."""
+    so spaces in args cannot cut it short. In a Listing block the rows come from its one ps."""
     rows = []
-    for line in _run(['ps', '-t', tty, '-o', 'pid=,stat=,args=']).splitlines():
+    listing = getattr(Listing._active, 'now', None)
+    for line in (listing.lines(tty) if listing else
+                 _run(['ps', '-t', tty, '-o', 'pid=,stat=,args=']).splitlines()):
         parts = line.split(None, 2)
         if len(parts) < 2:
             continue

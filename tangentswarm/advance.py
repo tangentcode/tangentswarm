@@ -935,6 +935,17 @@ class Advance:
         self.minbot = minbot or self._minbot
         self.why = []  # why each step had nothing to do, for the summary line
 
+    @property
+    def missed(self):
+        """tangentswarm #967: the steps that failed and did not stop the run (miss). A cascade
+        with one is not complete (cascadegate.run_recorded)."""
+        return self.__dict__.setdefault('missed_steps', [])
+
+    def miss(self, line):
+        """Say a step that failed but does not stop the run, and keep it."""
+        self.missed.append(line)
+        self.out(line)
+
     def _minbot(self, *args):
         argv = [MINBOT, *(['--apply'] if not self.dry else []), *map(str, args)]
         r = proc.sh(*argv, check=False, who='swarm-advance')
@@ -1114,7 +1125,7 @@ class Advance:
                 return [n]
             return carried(n, prs)
         except Exception as e:
-            self.out(f"#{n}: the open PR read failed: {type(e).__name__}: {str(e)[:120]}; retry next cascade")
+            self.miss(f"#{n}: the open PR read failed: {type(e).__name__}: {str(e)[:120]}; retry next cascade")
             return [n]
 
     def ar_details(self, ar):
@@ -1507,8 +1518,8 @@ class Cascade(Advance):
             labels.Sync(apply=not self.dry, out=lambda line: self.out('fast-track: ' + line),
                         repo=REPO, only=board.is_fast_track).main(drift)  # the board snapshot's repo
         except (RuntimeError, OSError, ValueError, KeyError) as e:
-            self.out(f"fast-track: label copy to {', '.join('#' + str(n) for n in drift)} failed: "
-                     f"{str(e)[:200]}; the next pass tries again")
+            self.miss(f"fast-track: label copy to {', '.join('#' + str(n) for n in drift)} failed: "
+                      f"{str(e)[:200]}; the next pass tries again")
         return drift
 
     def columns(self):
@@ -1532,7 +1543,7 @@ class Cascade(Advance):
                     from . import minbotnet
                     minbotnet.prune(REPO, [])
                 except Exception as e:
-                    self.out(f"auto review: MinBot net prune skipped: {type(e).__name__}: {str(e)[:200]}")
+                    self.miss(f"auto review: MinBot net prune skipped: {type(e).__name__}: {str(e)[:200]}")
             return
         try:
             details, cached = self.ar_details(ar)
@@ -1556,7 +1567,7 @@ class Cascade(Advance):
                 from . import minbotnet
                 minbotnet.prune(REPO, net)
         except Exception as e:
-            self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 
     def revive_queue(self):
         """tangentswarm #102: the revives held for a rework slot run once a slot is free.
@@ -1565,11 +1576,11 @@ class Cascade(Advance):
         try:
             slots.stuck_followup(out=self.out, prs=getattr(self, 'prs', None), dry=self.dry)
         except Exception as e:
-            self.out(f"stuck: follow-up skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"stuck: follow-up skipped: {type(e).__name__}: {str(e)[:200]}")
         try:
             slots.run_queued(out=self.out, prs=getattr(self, 'prs', None), dry=self.dry)
         except Exception as e:
-            self.out(f"revive queue: skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"revive queue: skipped: {type(e).__name__}: {str(e)[:200]}")
 
     def sweep(self):
         """tangentswarm #250: the idle sweep of every board (tangentswarm.sweep): a draft with
@@ -1580,7 +1591,7 @@ class Cascade(Advance):
         try:
             sweep.run(self.g['gql'], dry=self.dry, out=self.out)
         except Exception as e:
-            self.out(f"sweep: skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"sweep: skipped: {type(e).__name__}: {str(e)[:200]}")
 
     # -- park --------------------------------------------------------------------
     def park(self, cols):
@@ -1590,11 +1601,11 @@ class Cascade(Advance):
         try:
             slots.park_ready(getattr(self, 'prs', None) or {}, cols, dry=self.dry, out=self.out)
         except Exception as e:  # parking must not stop the signal step
-            self.out(f"park: skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"park: skipped: {type(e).__name__}: {str(e)[:200]}")
         try:  # Michal 2026-11-15 4:40 AM ET: idle non-PR workers too (/exit, the window stays)
             slots.park_idle_others(dry=self.dry, out=self.out)
         except Exception as e:
-            self.out(f"park: idle workers skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"park: idle workers skipped: {type(e).__name__}: {str(e)[:200]}")
 
     # -- 3. signal ----------------------------------------------------------------
     def signal(self, cols):
@@ -1732,7 +1743,7 @@ class Cascade(Advance):
                 spool.submit('launch', '', issue=i['number'], title=i['title'], **({'cloud': True} if cloud else {}))
                 queued.append(i['number'])
             except (OSError, ValueError) as e:
-                self.out(f"launch: #{i['number']} NOT queued: {e}")
+                self.miss(f"launch: #{i['number']} NOT queued: {e}")
         if queued:
             slots.launch_mark(queued)
             self.out(f"launch: queued {', '.join('#' + str(x) for x in queued)} for swarm-promoted "
@@ -1790,7 +1801,7 @@ class Cascade(Advance):
             if isinstance(e, gatelock.Busy) or rate_limited(e):
                 self.out(f"place: stopped: {type(e).__name__}: {str(e)[:200]}; the cascade runs again")
                 raise
-            self.out(f"place: skipped: {type(e).__name__}: {str(e)[:200]}")
+            self.miss(f"place: skipped: {type(e).__name__}: {str(e)[:200]}")
         return cols
 
     def _run(self, t0):
@@ -1825,8 +1836,23 @@ def human_review_heads(g):
         return g['list_hr_prs']()
 
 
+_SHARED = {'on': False, 'g': None}  # tangentswarm #967: one hr-gate namespace for a --batch run
+
+
 def hr_gate():
-    """The live hr-gate namespace (its GraphQL, fetch, served_all, contains helpers)."""
+    """The live hr-gate namespace (its GraphQL, fetch, served_all, contains helpers). In a --batch
+    run every request shares one, but each gets its own `git fetch` (_fetched)."""
+    if not _SHARED['on']:
+        return _load_gate()
+    if _SHARED['g'] is None:
+        _SHARED['g'] = _load_gate()
+    g = _SHARED['g']
+    if isinstance(g.get('_fetched'), list):
+        g['_fetched'].clear()
+    return g
+
+
+def _load_gate():
     import runpy
     from .promoted import BIN
     # tangentswarm #205: hr-gate's own sh() kills and reaps the whole group on a timeout
@@ -1876,33 +1902,53 @@ def lagging(g, d, now=time.time, priority=_PRIORITY):
 
 
 def queue_cascade(qdir=None):
-    """Queue `swarm-advance --cascade --if-flagged` for the swarm-promoted daemon. A busy
+    """Queue `swarm-advance --cascade --if-flagged` for the swarm-promoted daemon, due at the end
+    of the debounce window (tangentswarm #967; a request that waits already keeps its time). A busy
     caller does this too: the lock holder may be hr-gate or pending-promote, which never
     read the rerun flag."""
+    from . import cascadegate
     from .promoted import BIN
     try:
         gatelock.enqueue([str(BIN / 'swarm-advance'), '--cascade', '--if-flagged'],
-                         by=f"pid {os.getpid()}", qdir=qdir)
+                         by=f"pid {os.getpid()}", qdir=qdir, after=time.time() + cascadegate.debounce())
         return 'queued for swarm-promoted'
     except (OSError, ValueError) as e:
         return f'NOT queued ({e})'
 
 
-def flag_rerun(flag=None, by=''):
+QUIET = 'quiet: '
+
+
+def flag_rerun(flag=None, by='', quiet=False):
+    """Write the rerun flag. quiet (tangentswarm #967): the caller knows no change that
+    cascadegate.changed cannot see, so the cascade may be skipped. A quiet flag never replaces
+    a flag that is there (O_EXCL, and an append); a normal one replaces a quiet one."""
     flag = flag or RERUN
     flag.parent.mkdir(parents=True, exist_ok=True)
-    flag.write_text(f"{by or 'pid ' + str(os.getpid())} {time.time():.0f}\n")
+    text = f"{by or 'pid ' + str(os.getpid())} {time.time():.0f}\n"
+    if not quiet:
+        flag.write_text(text)
+        return
+    try:
+        fd = os.open(flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o664)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, 'w') as f:
+        f.write(QUIET + text)
 
 
 def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_passes=None,
-               env=os.environ, enqueue=queue_cascade):
+               env=os.environ, enqueue=queue_cascade, later=None):
     """Run body() under the serial lock until no rerun flag is left.
 
     A caller first writes the flag, then tries the lock. Busy: it exits 0 and the holder
     runs the cascade again. The holder removes the flag before each pass, so a flag
     written during a pass gives one more pass. After it releases the lock it looks again:
     a flag written between its last look and the release makes it take the lock again
-    (busy then means a newer caller holds it and will see the flag)."""
+    (busy then means a newer caller holds it and will see the flag).
+    later (tangentswarm #967, the CLI): a flag written during a pass is not run at once: later()
+    queues one cascade for the end of its debounce window. The loop stays as the way out when
+    that request cannot be queued."""
     flag = flag or RERUN
     max_passes = MAX_PASSES if max_passes is None else max_passes
     if if_flagged:
@@ -1925,6 +1971,11 @@ def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_pass
                         out(f"rerun flag found: cascade pass {passes}")
                     try:
                         body()
+                        if later and flag.exists():
+                            note = later()
+                            if note.startswith('queued'):
+                                out(f"rerun flag found: one more cascade {note}")
+                                return 0
                     except BaseException as e:  # timeout, SIGTERM, error: keep the rerun; the with releases the lock
                         flag_rerun(flag, by='kept after ' + type(e).__name__)
                         if rate_limited(e):  # no busy retry: one rerun after the reset
@@ -2097,6 +2148,29 @@ def main(argv=None):
 POST_DRAIN = 300.0  # s main waits for its background wake POSTs (webhook.drain_posts' default)
 
 
+def run_batch(folder, one=None):
+    """swarm-advance --batch FOLDER (tangentswarm #967, gatelock.run_batch): run each request of
+    the folder in this process, with one hr-gate namespace, and write its exit code when it ends.
+    An error of one request never stops the next one. Returns 0."""
+    folder = Path(folder)
+    todo = json.loads((folder / gatelock.BATCH_IN).read_text())
+    _SHARED.update(on=True, g=None)
+    try:
+        for i, args in enumerate(todo):
+            try:
+                rc = (one or _main)(args)
+            except SystemExit as e:  # argparse
+                rc = e.code if isinstance(e.code, int) else 2
+            except Exception as e:
+                print(f"swarm-advance {' '.join(args)}: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
+                rc = 1
+            with open(folder / gatelock.BATCH_OUT, 'a') as f:
+                f.write(f"{i} {int(rc or 0)}\n")
+    finally:
+        _SHARED.update(on=False, g=None)
+    return 0
+
+
 def _main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-advance', description=__doc__.split('\n', 1)[0])
     ap.add_argument('--dry-run', action='store_true', help='print what it would do; change nothing')
@@ -2118,7 +2192,11 @@ def _main(argv=None):
     ap.add_argument('--ready-backfill', type=int, metavar='N',
                     help='once: record the staged head of each legacy Ready PR of board N that is already '
                          'in the staging branch; send the rest back through Merging (tangentswarm #439)')
+    ap.add_argument('--batch', metavar='DIR',
+                    help='run the per-board requests of DIR in this one process (gatelock.run_batch, #967)')
     a = ap.parse_args(argv)
+    if a.batch:
+        return run_batch(a.batch)
     from . import eventdb
     eventdb.set_source('cascade')
     try:
@@ -2164,7 +2242,9 @@ def _main(argv=None):
             watchdog()
             if a.dry_run:  # no lock, no flag: a dry run changes nothing
                 return Cascade(dry_run=True, out=_say).run()
-            return run_locked(lambda: Cascade(out=_say).run(), if_flagged=a.if_flagged, out=_say)
+            from . import cascadegate
+            return run_locked(lambda: cascadegate.run_recorded(Cascade(out=_say)), if_flagged=a.if_flagged,
+                              out=_say, later=queue_cascade)
         if a.dry_run:
             return Advance(dry_run=True).step()
         with gatelock.gate_lock('swarm-advance'):

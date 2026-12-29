@@ -352,7 +352,7 @@ def test_limit_work_ends_the_pause_only_on_points_that_are_newer_than_it(name, p
     said = []
     monkeypatch.setattr(P, 'say', said.append)
     monkeypatch.setattr(P.gatelock, 'enqueue', lambda *a, **k: None)
-    monkeypatch.setattr(P.Promoter, 'cascade_now', lambda self, why: None)
+    monkeypatch.setattr(P.Promoter, 'cascade_now', lambda self, why, now=None: None)
     limitq.note('tangentcode/platform', 913, 'a' * 40, M.RateLimited('GraphQL rate limit', reset=RESET), now=T0)
     if not late:
         GP.note(RESET, INST, out=lambda s: None)

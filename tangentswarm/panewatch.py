@@ -392,9 +392,12 @@ class PaneWatch:
         board PRs. Returns the actions taken, as lines."""
         now = time.time() if now is None else now
         seen, done = {}, []
+        from .agents import Listing
+        look = Listing()  # tangentswarm #967: one ps for all panes; the actions read again
         for row in self.panes_fn():
             p = dict(row)
-            p['claude'] = bool(self.is_claude(p))
+            with look:
+                p['claude'] = bool(self.is_claude(p))
             screen, blank = self.cap(p['id']) if p['claude'] else ('', True)
             p.update(screen=screen, blank=blank, hash=screen_hash(screen), captured_at=now)
             prev = self.latest.get(p['id'])

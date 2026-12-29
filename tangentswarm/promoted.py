@@ -48,6 +48,11 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   drains the gate queue (drain_due). At its start it queues every kept pass again
   (requeue_skipped), so a restart loses none.
 
+  tangentswarm #967: a cascade request waits for the end of a fixed debounce window, and the loop
+  wakes when it is due. A quiet request (the place backstop, a .deploy-sha look) is skipped when
+  nothing changed since the last complete cascade (tangentswarm.cascadegate). The board passes
+  and Ready sweeps of one round run in one process (gatelock.run_batch).
+
     swarm-promoted                  run the daemon
     swarm-promoted --once [--dry-run]   one check (and promotion) and exit
 """
@@ -60,7 +65,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, boards, gatelock, localcfg
+from . import board, boards, cascadegate, gatelock, localcfg
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
@@ -373,6 +378,10 @@ class Promoter:
         from . import stagingplace  # tangentswarm #211, #381: the place holds a PR or a PR waits for it
         place = stagingplace.backstop()
         if place and now - self.cascade_at >= stagingplace.EVERY:
+            # not quiet with an open worker job (no event says that it ended), nor with waiters:
+            # this request moves cascade_at, so a skip would hold the waiters backstop back too
+            if not stagingplace.job_holders() and not waiters_due(now):
+                self.quiet(place)
             return place
         net = self.net_due(now)  # tangentswarm #754 (Codex on PR #759): a PR waits for its MinBot check
         if net:
@@ -383,6 +392,11 @@ class Promoter:
         if now - self.cascade_at >= WAITERS_EVERY:
             return waiters_due(now)
         return None
+
+    def quiet(self, why):
+        """tangentswarm #967: the cascade for why may be skipped when nothing changed."""
+        self.__dict__.setdefault('quiet_whys', set()).add(why)
+        return why
 
     def net_due(self, now):
         """tangentswarm #754: the MinBot safety-net records (minbotnet.due) that this daemon did
@@ -471,9 +485,9 @@ class Promoter:
             return None
         names = ', '.join([f"#{d['pr']}" for d in pulls] + ([f"#{cur.get('pr')} in the Merging place"] if cur else []))
         if prev is None:
-            return f"pulls in flight ({names}): first .deploy-sha check"
+            return self.quiet(f"pulls in flight ({names}): first .deploy-sha check")
         new = ', '.join(f"{k} {sha[:8] if sha else '-'}" for k, sha in key if (k, sha) not in prev)
-        return f"a staging .deploy-sha changed ({new}) with pulls in flight ({names})"
+        return self.quiet(f"a staging .deploy-sha changed ({new}) with pulls in flight ({names})")
 
     def deploy_shas(self):
         """[(site key, host, static .deploy-sha, err)] like hr-gate's served_all, but file reads
@@ -605,14 +619,15 @@ class Promoter:
             say(f"merge cleanup: {type(e).__name__}: {e}")
             return None
 
-    def cascade_now(self, why):
-        """Queue the whole cascade, due now, and set its rerun flag. `swarm-advance --cascade`
-        without --if-flagged is its own request in the gate queue: a `--cascade --if-flagged`
+    def cascade_now(self, why, now=None):
+        """Queue the whole cascade, due after its debounce window (#967), and set its rerun flag.
+        `swarm-advance --cascade` without --if-flagged is its own request in the gate queue: a `--cascade --if-flagged`
         that waits there for a later time (advance.requeue_after: the reset + 60 s) does not
         hold it back, and no queue file is rewritten."""
         from . import advance
         advance.flag_rerun(by=f"swarm-promoted: {why}")
-        gatelock.enqueue([str(BIN / 'swarm-advance'), '--cascade'], by=f"swarm-promoted: {why}"[:160])
+        gatelock.enqueue([str(BIN / 'swarm-advance'), '--cascade'], by=f"swarm-promoted: {why}"[:160],
+                         after=(time.time() if now is None else now) + cascadegate.debounce())
 
     def limit_work(self, now=None, probe=None):
         """tangentswarm #520: every limitq.CHECK_EVERY s, the promotes that a rate limit skipped
@@ -652,7 +667,7 @@ class Promoter:
             if asked and (left or (due and left is None)):
                 names = ', '.join(limitq.name(e) for e in pend)
                 early = '' if due else ' (before the reset time)'
-                self.cascade_now(f"the rate limit is over{early}: {len(pend)} skipped promote(s)")
+                self.cascade_now(f"the rate limit is over{early}: {len(pend)} skipped promote(s)", now=now)
                 # after the queue write: a failed write leaves the entries due for the next look
                 limitq.defer(now + gqlmeter.SECONDARY_WAIT, now=now)
                 say(f"rate limit over{early} (GraphQL points left: {'unknown' if left is None else left}): "
@@ -722,7 +737,7 @@ class Promoter:
                     and not gatelock.stale_claims():  # #754: the drain puts a stale claim back first
                 return []
             with gatelock.gate_lock('swarm-promoted'):
-                return gatelock.drain(gatelock.run_held, say, only=ours)
+                return gatelock.drain(self.run_request, say, only=ours, batch=gatelock.run_batch)
         except gatelock.Busy as e:
             say(f"busy: {e}; the queued gate requests wait")
         except Exception as e:
@@ -1033,8 +1048,10 @@ class Promoter:
         if self.dry:
             say(f"{why}: would queue swarm-advance --cascade")
             return
+        quiet = why in self.__dict__.setdefault('quiet_whys', set())
+        self.quiet_whys.discard(why)
         try:
-            advance.flag_rerun(by=f"swarm-promoted: {why}")
+            advance.flag_rerun(by=f"swarm-promoted: {why}", **({'quiet': True} if quiet else {}))
             note = advance.queue_cascade()
         except OSError as e:
             note = f"NOT queued ({e})"
@@ -1051,13 +1068,36 @@ class Promoter:
             self.ready_pending = []
         say(f"{why}: cascade {note}")
 
+    def run_request(self, argv):
+        """Run one queued request in its own process, or none for a cascade that has nothing to
+        do (cascadegate.skip, #967). A cascade that was killed or timed out gets its rerun flag
+        back (it took the flag when it started), so its retry runs. Returns the exit code."""
+        if not cascadegate.is_cascade(argv):
+            return gatelock.run_held(argv)
+        from . import advance
+        try:
+            why = cascadegate.skip(self.g.get('SITES') if hasattr(self.g, 'get') else None)
+        except Exception as e:
+            say(f"cascade skip check: {type(e).__name__}: {str(e)[:160]}")
+            why = None
+        if why:
+            say(f"cascade skipped: {why}")
+            return 0
+        rc = None
+        try:
+            rc = gatelock.run_held(argv)
+        finally:
+            if rc is None or rc < 0:
+                advance.flag_rerun(by='swarm-promoted: the cascade did not end')
+        return rc
+
     def drain(self):
         """Run the queued gate requests (tangentswarm.gatelock queue) under our lock."""
         if self.dry:
             for _, req in gatelock.queued():
                 say(f"would run queued {' '.join(req.get('argv') or [])}")
             return []
-        return gatelock.drain(gatelock.run_held, say)
+        return gatelock.drain(self.run_request, say, batch=gatelock.run_batch)
 
     def main_pass(self, cols, moved, main):
         """Main moved: recheck only "merges cleanly with main" for the Merging PRs left, for
@@ -1307,7 +1347,7 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
         watchdog.start_thread(p)  # tangentswarm #40: the pane watcher and the watchdog checks
     what = 'idle'
     while True:
-        limited = None
+        limited, looked = None, time.time()
         try:
             what = p.once(retry=what == 'busy')
         except Exception as e:  # keep the daemon alive; report and retry
@@ -1326,6 +1366,11 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
             if wake['now'] and not limited:
                 wake['now'] = False  # an event: the webhook has patched the cache (tangentswarm #116)
                 break
+            if what != 'busy' and not limited:  # #967: a request whose debounce window ended
+                now = time.time()
+                if gatelock.ripe(looked, now):
+                    break
+                looked = now
             if limited and wake.get('over'):  # tangentswarm #520: the limit is over; run the skipped promote
                 say('the rate-limit pause ends now: the limit is over')
                 break

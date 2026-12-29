@@ -573,9 +573,13 @@ def read_panes(state):
             others[widx] = others.get(widx, 0) + 1
             continue
         rows.append((pid, widx, window, cmd, path, wt))
+    from .agents import Listing
+    look = Listing()  # tangentswarm #967: one ps for all panes
     for pid, widx, window, cmd, path, wt in rows:
+        with look:
+            claude = is_claude(pid, cmd)
         p = dict(id=pid, widx=widx, window=window, command=cmd, path=path, wt=wt, parked=window in parked,
-                 claude=is_claude(pid, cmd), cls=None, screen='', window_others=others.get(widx, 0))
+                 claude=claude, cls=None, screen='', window_others=others.get(widx, 0))
         if p['claude']:
             screen, blank = capture(pid)
             cls = classify_screen(screen, blank)
