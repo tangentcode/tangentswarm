@@ -96,6 +96,9 @@ DEFAULT_PARALLEL_MEM_FLOOR = '3G'  # parallel_mem_floor: MemAvailable to start a
 # Groups that must never run at the same time: mna and mna-diagram share CARGO_TARGET_DIR and
 # the mna test homes under it.
 EXCLUSIVE = (frozenset({'mna', 'mna-diagram'}),)
+# tangentswarm #918: the groups that only a full CI run of main runs, never the run of a PR
+# (full_only): the drives of the real app, 10 to 17 minutes each.
+DEFAULT_FULL_ONLY = ('mna-app', 'mna-diagram')
 
 
 def vitest_workers() -> int:
@@ -231,6 +234,13 @@ def suites(repo: str):
     """The groups to run (a tuple), or None for every group scripts/affected-tests picks."""
     v = _per_repo('suites', repo)
     return tuple(v) if v is not None else None
+
+
+def full_only(repo: str) -> tuple:
+    """tangentswarm #918: the groups that the run of a PR never runs, also when suites() names them
+    ([staging_tests] full_only). The nightly run of main (scheduledci) runs them."""
+    v = _per_repo('full_only', repo, DEFAULT_FULL_ONLY)
+    return (v,) if isinstance(v, str) else tuple(v)
 
 
 def py_requirements(repo: str) -> tuple:
@@ -1173,6 +1183,61 @@ def pick_groups(repo: str, groups: list) -> tuple[list, list]:
     return [g for g in groups if g.name in want], [g.name for g in groups if g.name not in want]
 
 
+def full_vitest(argv) -> bool:
+    """tangentswarm #918: True for a command that runs the whole Vitest suite of the repo: `npm run
+    test:run` or `vitest run` with no test file or folder. A run with a --config of its own is the
+    small suite of one package."""
+    argv = [str(a) for a in argv]
+    for head in (['npm', 'run', 'test:run'], ['npx', 'vitest', 'run'], ['npx', 'vitest']):
+        if argv[:len(head)] == head:
+            rest = argv[len(head):]
+            # a number is the value of a flag (--maxWorkers 1), not a file
+            return not any(a.startswith('--config') or not (a.startswith('-') or a.isdigit()) for a in rest)
+    return False
+
+
+def unit_vitest(mod, wt: Path, paths) -> list:
+    """The bounded Vitest selection that replaces the whole suite: the unit-core suite of the
+    repo's scripts/test-suites (the `named` module of scripts/affected-tests) and the changed test
+    files. [] when the scripts do not have it."""
+    named = getattr(mod, 'named', None)
+    try:
+        core = list(named.vitest_files(named.CORE, wt))
+        changed = [p for p in paths if mod.vitest_test(p) and (wt / p).is_file()]
+    except Exception:  # an older or changed script: the caller skips the group with a note
+        return []
+    return sorted({*core, *changed})
+
+
+def unit_groups(repo: str, groups: list, mod, wt: Path, paths) -> tuple[list, list, dict]:
+    """tangentswarm #918: the run of a PR has unit tests only; the full CI of main runs the rest.
+    Returns (groups to run, notes, {name of a dropped group: why}). The groups of full_only() are
+    dropped, and the whole Vitest suite becomes unit_vitest(), or is dropped when that is empty.
+    platform's own plan is bounded already (platform #1365). This holds also for a script that is
+    not."""
+    only = full_only(repo)
+    out, notes, dropped = [], [], {}
+    for g in groups:
+        if g.name in only:
+            dropped[g.name] = suiteprogress.FULL_ONLY
+            notes.append(f'{g.name}: runs in the full CI of main only, not for a PR')
+        elif full_vitest(g.argv):
+            files = unit_vitest(mod, wt, paths)
+            if files:
+                g = copy.copy(g)
+                g.argv = ['npx', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism', *files]
+                out.append(g)
+                notes.append(f'{g.name}: {len(files)} unit test files instead of the whole Vitest suite, '
+                             'which runs in the full CI of main')
+            else:
+                dropped[g.name] = suiteprogress.FULL_ONLY
+                notes.append(f'{g.name}: skipped. The plan is the whole Vitest suite, which runs in the full CI '
+                             'of main only, and the repo has no bounded unit selection')
+        else:
+            out.append(g)
+    return out, notes, dropped
+
+
 def add_postgres_groups(repo: str, groups: list) -> list:
     """tangentswarm #838: groups with a Postgres copy after each group of postgres_groups(). The
     copy runs the same command under testpg.py. The first group gets an empty variable, so it
@@ -1849,6 +1914,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 env_base['MN_TEST_PY'] = str(venv_py)
 
             mod = _load_affected_tests(wt)
+            dropped = {}
             if job:
                 from . import scheduledci
                 paths, notes, skipped = [], [], []
@@ -1859,6 +1925,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 paths = mod.changed('origin/main', wt)
                 groups, notes = mod.plan(paths, wt)
                 groups, skipped = pick_groups(repo, add_postgres_groups(repo, groups))
+                groups, more, dropped = unit_groups(repo, groups, mod, wt, paths)
+                notes = [*notes, *more]
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
             # #799: every suite of the repo, with the selected ones queued, saved with the plan
@@ -1867,7 +1935,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 order = [g.name for g in groups]
             else:
                 order = [*configured, *skipped] if configured is not None else all_suites(mod)
-            st['suites'] = suiteprogress.plan(order, [g.name for g in groups], configured)
+            st['suites'] = suiteprogress.plan(order, [g.name for g in groups], configured, dropped)
             save()
             print(f"changed_paths={len(paths)} selected={[g.name for g in groups]}", file=log_fp, flush=True)
             if skipped:

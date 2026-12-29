@@ -341,6 +341,7 @@ tangentswarm/
   dictationci.py   the steps of the dictation run: mna, Piper, an STT service, the drive (#839)
   testpg.py        run one command against a throwaway Postgres server (the auth-postgres group, #838)
   mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
+  fullci.py        the last hourly full CI run of main, for the top of the status page (#918)
   launchstatus.py  the launcher status at the top of the status page: start headroom, held launches (#904)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
@@ -1497,7 +1498,7 @@ to pass on the PR head. Each repo has one of two modes:
   (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`). Its `suites` list
   (tangentswarm #799, `tangentswarm/suiteprogress.py`) has one entry per suite of the repo
   (the `suites` setting, or every group of `scripts/affected-tests`), saved when the plan is
-  made: `skipped` (with why: not affected, or not in `suites`), `queued`, `running`, `passed`,
+  made: `skipped` (with why: not affected, not in `suites`, or only in the full CI of `main`), `queued`, `running`, `passed`,
   `failed`, `error` or `canceled`, its own start, end and elapsed time, and the test counts
   (`completed`, `total` when the output gives it, `failed`, and the `compiling` phase). The
   runner reads a running group's new output every 2 seconds for its counts (vitest files and
@@ -1538,7 +1539,7 @@ The mode of a repo is the first of: the switch above (the file
 `[staging_tests] mode` table in config.toml, the prototype file
 `~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
 checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
-(checkout, venv, python_requirements, python, suites, postgres_bin, timeout_minutes, wait_timeout_minutes,
+(checkout, venv, python_requirements, python, suites, full_only, postgres_bin, timeout_minutes, wait_timeout_minutes,
 setup_retry_minutes, runner_retry_minutes, runner_retry_max) are in `config.example.toml`.
 
 `timeout_minutes` (default 30) counts only test execution (#737). The time a run waits for
@@ -1572,6 +1573,17 @@ failure. `auth` has no tracked lockfile, so its packages come from `npm install`
 `package.json` and Node version in `local-test-deps`; remove `auth-unlocked-*` there to get newer
 packages. The runner tests PR heads merged onto main; it does not run on a push to main. The nightly run of
 main (swarm-scheduled-ci) has both groups too.
+
+**Unit tests only (tangentswarm #918).** The Merging run of a PR runs unit tests. The full suite runs
+on `main`, in the hourly full CI of the host and in the nightly run (swarm-scheduled-ci).
+
+- The groups in `[staging_tests] full_only` (default `mna-app` and `mna-diagram`) never run for a PR,
+  also when `suites` names them. The nightly run has them, also when `suites` does not.
+- A plan that is the whole Vitest suite (`npm run test:run` with no file) becomes the `unit-core`
+  files of the repo's `scripts/test-suites` and the changed test files. A repo without them skips
+  the group. Both cases write a note to the run log and the run record.
+- A dropped suite is `skipped` in the run record, with the reason `only in the full CI of main`.
+- The status page shows the last hourly full CI run (web/README.md, "The full CI").
 
 **Speed (tangentswarm #803).** The Merging groups run in test-slot's Merging slice, not in the
 workers' slice (test-slot, item "Merging jobs" below), and up to 2 groups of a run run at once.
@@ -2887,7 +2899,7 @@ Both run the head of `origin/main` with the local Merging runner (see swarm-stag
 same worktree, packages, test-slot jobs and `runner.lock`. A Merging run that starts during a
 scheduled run waits for it, and a scheduled run waits for a Merging run.
 
-- **Nightly.** It runs every suite in the `suites` setting, not only the affected ones, and a red
+- **Nightly.** It runs every suite in the `suites` and `full_only` settings, not only the affected ones, and a red
   suite does not stop the others. It adds what the workflows do beyond the Merging suites: the
   API docs build, `dist/gs` for the render tests of `rs`, the release build of `mna`, and the
   start of the front door from a production install (`front-door`). A skipped test in `rs` or

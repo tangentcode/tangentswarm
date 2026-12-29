@@ -7,7 +7,8 @@ web/src/merge-queue-modal.ts), and the header indicator counts them (mergequeue.
 An entry:
   name      the scripts/affected-tests group
   status    skipped | queued | running | passed | failed | error | canceled
-  why       for skipped: 'not affected' or 'not in [staging_tests] suites'
+  why       for skipped: 'not affected', 'not in [staging_tests] suites' or
+            'only in the full CI of main'
   started, finished   unix seconds (None until known)
   elapsed_s seconds the suite ran (set when it ends; the page counts a running one itself)
   completed tests that ended so far (passed, failed or skipped)
@@ -28,6 +29,7 @@ SKIPPED, QUEUED, RUNNING, PASSED, FAILED, ERROR, CANCELED = (
 ENDED = (PASSED, FAILED, ERROR, CANCELED)
 NOT_AFFECTED = 'not affected'
 NOT_CONFIGURED = 'not in [staging_tests] suites'
+FULL_ONLY = 'only in the full CI of main'  # tangentswarm #918
 
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # vitest: one line per test file: "✓ web/x.test.ts (12 tests) 30ms", "× f (3 tests | 1 failed)",
@@ -52,17 +54,21 @@ def entry(name: str, status: str = QUEUED, why: str | None = None) -> dict:
     return e
 
 
-def plan(order: list, selected: list, configured: tuple | None) -> list:
+def plan(order: list, selected: list, configured: tuple | None, dropped: dict | None = None) -> list:
     """The suite entries of a new run, in order: the selected suites 'queued', every other suite
     'skipped' with the reason. order: every suite the repo defines (configured suites, or every
     group scripts/affected-tests knows, or only the selected ones); selected: the names to run;
-    configured: the [staging_tests] suites of the repo, or None."""
+    configured: the [staging_tests] suites of the repo, or None; dropped: {name: why} of the suites
+    that the change affects and this run leaves out (#918)."""
     sel = list(dict.fromkeys(selected))
-    names = list(dict.fromkeys([*order, *sel]))
+    dropped = dropped or {}
+    names = list(dict.fromkeys([*order, *sel, *dropped]))
     out = []
     for n in names:
         if n in sel:
             out.append(entry(n))
+        elif n in dropped:
+            out.append(entry(n, SKIPPED, dropped[n]))
         elif configured is not None and n not in configured:
             out.append(entry(n, SKIPPED, NOT_CONFIGURED))
         else:

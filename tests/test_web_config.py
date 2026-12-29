@@ -120,6 +120,7 @@ def dump_status(monkeypatch, tmp_path):
         ds = importlib.reload(ds)
         # tangentswarm #904: never the real tmux and host (tests/test_launchstatus.py tests it)
         monkeypatch.setattr(ds.launchstatus, 'status', lambda: {'headroom': None, 'held': [], 'error': ''})
+        monkeypatch.setattr(ds.fullci, 'status', lambda: None)  # #918 (tests/test_unit_merging.py)
         return ds
     return load
 
@@ -277,6 +278,18 @@ def test_the_windows_snapshot_carries_the_launcher_status(dump_status, monkeypat
     want = {'headroom': {'free': 2, 'why': ''}, 'held': [], 'error': ''}
     monkeypatch.setattr(ds.launchstatus, 'status', lambda: want)
     assert ds.snapshot('swarm-test')['launcher'] == want
+
+
+def test_the_windows_snapshot_carries_the_last_full_ci_run(dump_status, monkeypatch):
+    from tangentswarm import livestate, tmux_status
+    ds = dump_status('[project]\nnumber = 4\n')
+    monkeypatch.setattr(tmux_status, 'read_windows', lambda session: [])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(livestate, 'host', lambda: _host(ds, 1))
+    assert ds.snapshot('swarm-test')['full_ci'] is None
+    want = {'status': 'pass', 'sha': 'a' * 40, 'suites': []}
+    monkeypatch.setattr(ds.fullci, 'status', lambda: want)
+    assert ds.snapshot('swarm-test')['full_ci'] == want
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):

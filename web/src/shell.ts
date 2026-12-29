@@ -13,6 +13,8 @@ import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
 // Queue / Merging runner; #mq-status next to it says what the runner does (merge-queue.ts).
 // tangentswarm #904: #launch-status says if the launcher can start a worker now, and #launch-held,
 // the line below the header, shows the held launches (hidden when none is held; launch-status.ts).
+// tangentswarm #918: #full-ci says how the last hourly full CI run of main ended. A click shows its
+// suites and their times in #full-ci-detail, the line below the header (full-ci.ts).
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
@@ -29,6 +31,7 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Merging runner (its tmux window)">Merge Queue</button>
         <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
         <span id="launch-status" class="launch-status" hidden></span>
+        <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
@@ -43,6 +46,7 @@ export const SHELL_HTML = `
     </div>
   </header>
   <div id="launch-held" class="launch-held" hidden></div>
+  <div id="full-ci-detail" class="full-ci-detail" hidden></div>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">
