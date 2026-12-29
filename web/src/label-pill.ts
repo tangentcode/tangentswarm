@@ -12,6 +12,12 @@ export function labelClass(name: string): string {
   return COLORED.has(k) ? `lbl lbl-${k}` : 'lbl';
 }
 
+// A slow-track card in Backlog is frozen (#993): the swarm holds it in reserve. The label match is
+// the one of the swarm (LABEL_RE in tangentswarm/slowtrack.py), so each card that it holds shows it.
+const SLOW_TRACK = /^\s*slow[- _]?track\s*$/i;
+export const isFrozen = (c: { status?: string | null; labels?: string[] | null }): boolean =>
+  String(c.status || '').trim().toLowerCase() === 'backlog' && (c.labels || []).some((l) => SLOW_TRACK.test(String(l ?? '')));
+
 // The title shows the full name of a label that is cut to the width of its card.
 export const labelHtml = (name: string): string =>
   `<span class="${labelClass(name)}" title="${esc(name)}">${esc(name)}</span>`;

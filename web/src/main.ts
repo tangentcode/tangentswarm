@@ -11,7 +11,7 @@ import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
-import { labelHtml } from './label-pill.ts';
+import { isFrozen, labelHtml } from './label-pill.ts';
 import { WINDOW_PREFIX } from '../server/worker-index.mts';
 import { effectiveStatus } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
@@ -1075,7 +1075,7 @@ function cardHtml(c, tag = null) {
   const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
   const labels = (c.labels || []).map(labelHtml).join('');
   const cue = cues.get(cueKey(c));
-  return `<div class="kcard kind-${esc(c.kind)}${cue ? ' moved' : ''}"${cue ? ` title="${esc(cueTip(cue))}"` : ''}>
+  return `<div class="kcard kind-${esc(c.kind)}${isFrozen(c) ? ' frozen' : ''}${cue ? ' moved' : ''}"${cue ? ` title="${esc(cueTip(cue))}"` : ''}>
     <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}${icon ? ` ${icon}` : ''}</div>
     <div class="ktitle">${title}</div>
     ${labels ? `<div class="klabels">${labels}</div>` : ''}

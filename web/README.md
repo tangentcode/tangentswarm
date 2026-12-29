@@ -272,6 +272,9 @@ move an issue card.
     the row. The cards of the Boards view show every label too, and a Petri net chip lists them
     in its tooltip. There is no allowlist. `fast-track`, `human-review`, `slow-track` and
     `blocked` have their own color; any other label is a plain pill (`web/src/label-pill.ts`).
+    `fast-track` is green, `human-review` gold, `slow-track` a very light cyan and `blocked` red
+    (tangentswarm #993). On the grid of the Boards view, a `slow-track` card in Backlog has a
+    light cyan tint, so it reads as frozen.
   - Label filter (tangentswarm #719): the head above Ticket has one pill for each label of the
     rows of the picked boards, under the board tabs. A click on a pill hides the rows with that
     label (also when they have other labels), and a second click shows them. A hidden label is
