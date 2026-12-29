@@ -1510,14 +1510,23 @@ def admit(sp, host):
 def p6_slot(rec, lock_wait=WAKE_LOCK_WAIT, cap_fn=None):
     """tangentswarm #285: a resume of a Project 6 worker starts a live worker, so it takes the
     worker cap lock (p6cap.slot) across the check and the resume, like a launch. Yields why it
-    is held, or None. A worktree of another repo yields None with no lock."""
-    from . import p6cap
+    is held, or None. A worktree of another repo yields None with no lock. tangentswarm #955: the
+    resume is claimed (startgate, by its worktree) until the end of the block; the caller calls
+    startgate.started when Claude runs."""
+    from . import p6cap, startgate
     if not p6cap.is_p6(rec.get('repo') or _repo_of(rec.get('cwd'))):
         yield None
         return
     with p6cap.slot(timeout=lock_wait) as got:
         # tangentswarm #317: cap_fn only adds a hold; the gate (cap, memory, load) always runs
-        yield ((cap_fn and cap_fn()) or p6cap.full()) if got else "another worker start holds the Project 6 cap lock"
+        if not got:
+            yield "another worker start holds the Project 6 cap lock"
+            return
+        k = str(rec.get('cwd'))
+        try:
+            yield (cap_fn and cap_fn()) or p6cap.full(claim=k)
+        finally:
+            startgate.release(k)
 
 
 def pane_gone(ops, pane):
@@ -1592,6 +1601,8 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
             ok, why = sp.wait_ready(host, at, unit)
             if not ok:
                 return False, f"{at}: resume failed: {why}"
+            from . import startgate
+            startgate.started(str(rec['cwd']))
         append('live', path=path, **_carry(rec, pane=at, window=window, note='resumed'))
     _event('resume', pr=event_pr(rec.get('pr'), rec.get('repo'), rec.get('branch'), rec.get('window') or window),
            repo=rec.get('repo') or None,

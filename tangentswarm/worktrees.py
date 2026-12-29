@@ -853,7 +853,7 @@ def _mark_worker(path, agent):
 def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refuse, p6, got, cap):
     """spawn_agent's part under the repo lock: (result, worktree). A reused agent's result has
     reused=True."""
-    from . import p6cap
+    from . import p6cap, startgate
     with repo_lock(repo_path):
         wt = _ensure_locked(repo_path, branch, top)
         live = _live_agents(wt['path'])
@@ -872,15 +872,22 @@ def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refus
             why = (refuse or workerprocs.refuse_second_claude)(wt['path'])
             if why:
                 raise WorktreeError(why)
+        k = str(wt['path'])
         if p6:
             # tangentswarm #317: cap only adds a hold; the gate (cap, memory, load) always runs
-            full = ((cap and cap()) or p6cap.full()) if got else "another worker start holds the Project 6 cap lock"
+            full = ((cap and cap()) or p6cap.full(claim=k)) if got else "another worker start holds the Project 6 cap lock"
             if full:
                 raise WorktreeError(f"REFUSING: the Project 6 worker cap holds the start ({full}). Ask again "
                                     "when a worker ends, or put the issue in Backlog for the pull")
-        # launch_agent finds an existing window by session and name, wherever its shell is and
-        # whatever it runs, and refuses it unless it is an idle shell here: never a duplicate
-        out = registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run)
+        try:
+            # launch_agent finds an existing window by session and name, wherever its shell is and
+            # whatever it runs, and refuses it unless it is an idle shell here: never a duplicate
+            out = registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run)
+            if p6:
+                startgate.started(k)  # tangentswarm #955: it counts until the load shows it
+        finally:
+            if p6:
+                startgate.release(k)
         _mark_worker(wt['path'], agent)  # after the start: a start that failed marks nothing
         return out, wt
 

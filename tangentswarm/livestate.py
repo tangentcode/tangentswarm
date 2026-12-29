@@ -17,7 +17,7 @@ One row per pane of the agents tmux session:
 
 host() is the live host load: load average, CPUs, MemAvailable, the worker slice memory, and
 the Claudes that count against MAX_CLAUDES (slots.live_claudes). capacity() is the decision
-from that state, the same rule launches.admits uses for every start.
+from that state, the same rule slots.capacity uses (launches.start_room).
 
   python -m tangentswarm.livestate [--json]   one sample (JSON for the sanity check, #43)
 """
@@ -286,28 +286,30 @@ def host(mem=launches.memory, counted=None, loadavg=os.getloadavg, cpus=os.cpu_c
         n, k = (counted(), None) if counted is not None else counts()
     except Exception:
         n, k = None, None
+    try:  # tangentswarm #955: the starts that the load does not show yet
+        from . import startgate
+        starting = startgate.starting()
+    except OSError:
+        starting = 0
     return dict(load=list(loadavg()), cpus=cpus() or 1, mem=m, mem_error=err, claudes=n,
-                claudes_working=k, max_claudes=slots.MAX_CLAUDES)
+                claudes_working=k, max_claudes=slots.MAX_CLAUDES, starting=starting)
 
 
 def capacity(h):
     """(free Claude starts, why none) from the host state: 0 while the memory or the CPU load
-    holds starts (launches.admits), or the counted Claudes reach MAX_CLAUDES."""
-    m = h.get('mem')
-    if m is not None:
-        m = dict(m, load=h['load'], cpus=h['cpus'])
-        if not launches.admits(m):
-            if not launches.cpu_admits(m):
-                return 0, f"CPU load {m['load'][1]:.2f} over {launches.load_max(m['cpus']):.1f} ({m['cpus']} CPUs)"
-            return 0, f"worker memory holds starts ({launches.describe(m)})"
-    elif not launches.cpu_admits(dict(load=h['load'], cpus=h['cpus'])):
-        return 0, f"CPU load {h['load'][1]:.2f} over {launches.load_max(h['cpus']):.1f} ({h['cpus']} CPUs)"
+    holds starts, or the counted Claudes reach MAX_CLAUDES; else no more than the load admits
+    (launches.start_room, the rule of slots.capacity, tangentswarm #955)."""
+    m = dict(h.get('mem') or {}, load=h['load'], cpus=h['cpus'])
+    room, why = launches.start_room(m, h.get('starting') or 0)
+    if room == 0:
+        return 0, why
     n = h.get('claudes')
     if n is None:
         return 0, 'cannot count the running Claudes'
     if n >= h['max_claudes']:
         return 0, f"{n} Claudes run (cap {h['max_claudes']})"
-    return h['max_claudes'] - n, ''
+    free = h['max_claudes'] - n
+    return (free if room is None else min(free, room)), ''
 
 
 def collect(watch=None, now=None, panes=None, table=None, sess=None, cards=None, hst=None):

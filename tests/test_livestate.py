@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from tangentswarm import agents_view as AV, events_view as V, launches, livestate as LS
+from tangentswarm import agents_view as AV, events_view as V, launches, livestate as LS, p6cap
 
 MB = 1024 ** 2
 NOW = 1_800_000_000.0
@@ -109,7 +109,9 @@ def h(**kw):
 
 def test_capacity_from_live_claudes_memory_and_cpu(monkeypatch):
     monkeypatch.setattr(launches, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: 6.0 on 4 CPUs, set here
+    monkeypatch.setattr(p6cap, 'LOAD_PER_START', 0.5)  # tangentswarm #955: room for more than 7 starts
     assert LS.capacity(h()) == (7, '')
+    assert LS.capacity(h(starting=5)) == (6, '')  # (6.0 - 0.5) / 0.5 is 11, less the 5 starts not in the load
     assert LS.capacity(h(claudes=10)) == (0, '10 Claudes run (cap 10)')
     free, why = LS.capacity(h(load=[1, 7.0, 1]))
     assert free == 0 and why.startswith('CPU load 7.00 over 6.0')
@@ -227,6 +229,7 @@ def sample():
 
 def test_collect_is_json_for_the_sanity_check(monkeypatch):
     monkeypatch.setattr(LS, 'branch_of', BRANCH.get)
+    monkeypatch.setattr(p6cap, 'LOAD_PER_START', 0.5)  # tangentswarm #955: room for more than 7 starts
     st = sample()
     back = json.loads(json.dumps(st))
     assert back['capacity'] == {'free': 7, 'why': ''}
@@ -235,6 +238,7 @@ def test_collect_is_json_for_the_sanity_check(monkeypatch):
 
 def test_agents_screen_lines(monkeypatch):
     monkeypatch.setattr(LS, 'branch_of', BRANCH.get)
+    monkeypatch.setattr(p6cap, 'LOAD_PER_START', 0.5)  # tangentswarm #955: room for more than 7 starts
     monkeypatch.setattr(launches, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: 6.0 on 4 CPUs, set here
     lines = AV.render(sample(), color=False)
     assert lines[0].startswith('load 0.50 0.50 0.50 on 4 CPUs (holds at 6.0)') and 'Claudes 3/10' in lines[0]
