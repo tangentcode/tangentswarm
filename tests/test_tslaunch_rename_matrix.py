@@ -163,6 +163,8 @@ def test_the_old_module_name_is_the_same_module():
 
 def test_the_old_name_is_only_in_the_compatibility_code():
     allowed = {'README.md', 'tangentswarm/p6launch.py', 'tangentswarm/tslaunch.py', 'tangentswarm/spool.py',
+               # it reads the held file of before the rename (#904, HELD_FILES)
+               'tangentswarm/launchstatus.py', 'tests/test_launchstatus.py',
                'web/server/issue_events.py', 'tests/test_issue_events.py', 'tests/' + Path(__file__).name}
     found = set()
     for top in ('tangentswarm', 'tests', 'web/server', 'web/src', 'deploy', 'docs', 'bin', 'README.md'):
