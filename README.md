@@ -1674,7 +1674,8 @@ the MinBot step and hr-gate condition 4.
   `tangentswarm/nocode.py`): the work was done outside the repo, for example a board setting. It
   is finished when its worker says so in the PR body ("There is no code change in this PR."), when
   a Project 6 worker reported done on that head, or when Michal or the owner bot posted a
-  comment that starts with "No-code waiver" ("No-code waiver revoked" ends it). Then the other
+  comment with only "No-code waiver" on its first line (the reason goes below it; a condition makes
+  it no waiver, and "No-code waiver revoked" ends one). Then the other
   facts of the check decide, and the PR advances and closes its issue like any other.
 - **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
   also has (`advance.carried`, a GraphQL read of ALL the open PRs, page by page, and their

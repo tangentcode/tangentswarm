@@ -57,6 +57,10 @@ def report(repo, n, head, trigger='done', action='ready'):
     ('~~There is no code change in this PR.~~', False),
     ('"There is no code change in this PR.', False),              # a quotation with no end
     ('This PR has no code changes, the reviewer says.', False),
+    ('There is no code change in this PR, provided that option C is picked.', False),
+    ('There is no code change in this PR\nif option C is picked.', False),     # a wrapped line
+    ('There is no code change in this PR. That holds only if option C is picked.', False),
+    ('There is no code change in this PR.\n\n## Checks\n\n- Ask again if an id is new.', True),
 ])
 def test_only_a_plain_statement_in_the_body_counts(body, want):
     assert nocode.says_no_code(body) is want
@@ -65,7 +69,7 @@ def test_only_a_plain_statement_in_the_body_counts(body, want):
 # -- the waiver --------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('comments, want', [
-    ([said('No-code waiver: the work is a board setting, there is no code to write.')], True),
+    ([said('No-code waiver\n\nThe work is a board setting, there is no code to write.')], True),
     ([said('**No-code waiver** granted', METHBOT)], True),
     ([said('Answer: No-code waiver.', METHBOT)], True),
     ([said('No-code waiver', OTHER)], False),
@@ -82,11 +86,17 @@ def test_a_waiver_is_the_newest_decision_of_michal_or_the_owner_bot(comments, wa
 
 # Codex on PR #951: words that the author quotes, strikes out, reports or takes back
 @pytest.mark.parametrize('text, want', [
+    # a waiver: the first line is only the decision
     ('No-code waiver', True),
-    ('**No-code waiver**: the option moved on the board.', True),
+    ('**No-code waiver**', True),
+    ('No-code waiver: granted.', True),
     ('The no-code waiver is granted.', True),
-    ('> May this PR have no code?\n\nNo-code waiver for this PR.', True),
+    ('No-code waiver granted for this PR', True),
     ('No-code waiver for #951', True),
+    ('No-code waiver for tangentcode/tangentswarm#951: granted', True),
+    ('No-code waiver\n\nThe option moved on the board, and the ids are the same.', True),
+    ('> May this PR have no code?\n\nNo-code waiver for this PR.', True),
+    # no decision on this PR: an older waiver stays as it is
     ('No-code waiver for #930', None),
     ('No-code waiver for tangentcode/platform#951', None),
     ('~~No-code waiver~~', None),
@@ -96,17 +106,29 @@ def test_a_waiver_is_the_newest_decision_of_michal_or_the_owner_bot(comments, wa
     ("'No-code waiver' is what you write.", None),
     ('`No-code waiver` is what you write.', None),
     ('```\nNo-code waiver\n```', None),
-    ('No-code waiver, the worker wrote.', None),
-    ('No-code waiver: I did not approve this.', None),
-    ('No-code waiver.\n\nThat is wrong.', None),
-    ('No-code waiver would be wrong here.', None),
-    ('No-code waiver for this PR if the board is right.', None),
-    ('No-code waiver granted only if the board is right.', None),
     ('No-code waiver?', None),
+    ('~~I withdraw the no-code waiver.~~', None),
+    ('Looks good.', None),
+    # not a clear waiver: it is held, and an older waiver ends
+    ('No-code waiver: granted only if the board is right.', False),       # Codex on PR #951
+    ('No-code waiver for #951 if the board is right.', False),            # Codex on PR #951
+    ('No-code waiver for #951: granted, provided the board is right.', False),
+    ('No-code waiver (granted once the ids are checked)', False),
+    ('No-code waiver granted for this PR, as long as the ids stay.', False),
+    ('No-code waiver, assuming the ids stay.', False),
+    ('No-code waiver for this PR subject to a check of the ids.', False),
+    ('No-code waiver\n\nOnly if the board is right.', False),
+    ('No-code waiver granted.\nThis is valid after Michal checks the board.', False),
+    ('No-code waiver will be granted tomorrow', False),
+    ('No-code waiver would be wrong here.', False),
+    ('No-code waiver, the worker wrote.', False),
+    ('No-code waiver: I did not approve this.', False),
+    ('No-code waiver.\n\nThat is wrong.', False),
     ('No-code waiver: revoked', False),
+    ('No-code waiver: granted yesterday, revoked today', False),
     ('The no-code waiver is no longer good.', False),
     ('I withdraw the no-code waiver.', False),
-    ('~~I withdraw the no-code waiver.~~', None),
+    ('The board is wrong.\n\nI withdraw the no-code waiver.', False),
 ])
 def test_only_the_authors_own_decision_on_this_pr_is_a_waiver(text, want):
     assert nocode.waiver_decision(text, TS, 951) is want
@@ -158,6 +180,12 @@ def test_a_pr_with_files_reads_no_older_comments():
     gh.pr['changedFiles'] = 3
     A.codex_details(gh, 819, TS)
     assert gh.pages == 0
+
+
+def test_a_later_condition_ends_an_older_waiver():
+    d = {'number': 951, 'comments': {'nodes': [
+        said('No-code waiver'), said('No-code waiver for #951 if the board is right.', at='2026-12-29T02:00:00Z')]}}
+    assert nocode.waived(d, TS) is None
 
 
 # -- the done report ---------------------------------------------------------------------------

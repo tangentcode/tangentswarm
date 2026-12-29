@@ -11,10 +11,13 @@ A PR with only its Start commit and no changed file is finished when one of thes
            "No-code PR: <what was done>". The body that a launch writes says no such thing.
   report   a Project 6 worker reported done (handoff, or its MERGE-READY comment) on this exact
            head. p6merge writes one append-only events row for each such report.
-  waiver   Michal or the owner bot of the board posted a comment whose first line starts with
-           "No-code waiver". The newest one counts: "No-code waiver revoked" ends it.
+  waiver   Michal or the owner bot of the board posted a comment whose first line is only the
+           decision: "No-code waiver", also with "granted", "for this PR" or "for #N". The reason
+           goes on the lines below. The newest decision counts. Any other first line that starts
+           with "No-code waiver" ("... revoked", "... if the board is right") ends an older waiver.
 
-Quoted text, code, a condition, a question and "yet" never count. Only the "unbuilt" fact changes:
+Quoted text, code, a condition, a question and "yet" never count. The rule is strict on purpose
+(Codex on PR #951): free text is not searched for exceptions, and what is not clear holds the PR. Only the "unbuilt" fact changes:
 a finished no-code PR still has to pass every other fact of the check (draft, open question,
 conflict, Codex, CI). With none of the three, the PR is held as before.
 """
@@ -22,7 +25,7 @@ import json
 import re
 
 HOW = ('if the work was done outside the repo, its worker writes "There is no code change in this PR." '
-       'in the PR body, or the owner bot comments "No-code waiver"')
+       'in the PR body, or the owner bot posts a comment with only "No-code waiver" on its first line')
 # the line of a Project 6 worker brief
 BRIEF_RULE = ("If the work is done outside the repo (for example a board setting) and the PR needs no commit, "
               'write the sentence "There is no code change in this PR." in the PR body, with the evidence. '
@@ -33,51 +36,51 @@ _PR = r"(?:pr|pull\s+request)"
 _SAYS_RE = re.compile(rf"^[\s*_#+-]*(?:there\s+(?:is|are)\s+{_CODE}\s+in\s+this\s+{_PR}\b"
                       rf"|this\s+{_PR}\s+(?:has|makes|contains|needs)\s+{_CODE}\b"
                       rf"|no-code\s+{_PR}\s*:\s*\w)", re.I)
-_UNSURE_RE = re.compile(r"\b(?:yet|if|unless|until|when|once|so\s+far|still|for\s+now|at\s+the\s+moment|currently)\b|\?", re.I)
+# A condition or a doubt. It counts wherever it stands, never only at one place of the sentence.
+_UNSURE_RE = re.compile(r"\b(?:yet|if|unless|until|when|whenever|once|whether|before|after|provided|providing|assuming|"
+                        r"as\s+long\s+as|so\s+long\s+as|in\s+case|on\s+condition|conditional(?:ly)?|subject\s+to|pending|"
+                        r"depend(?:s|ing)?|except|should|would|might|so\s+far|still|for\s+now|at\s+the\s+moment|currently)\b|\?", re.I)
 # Only markup may stand in front: an open quotation mark is not the author's own decision.
-_WAIVER_RE = re.compile(r"^[\s*_#+-]*(?:answer[^:\n]{0,40}:[\s*_]*)?(?:the\s+)?no-code\s+waiver\b(.*)$", re.I)
-# What may follow the words. Anything else decides nothing, so the PR stays held.
-_GIVEN_RE = re.compile(r"^\s*(?:$|[.:,;!(]|-+\s|(?:(?:is|was|has\s+been)\s+)?(?:now\s+)?(?:granted|given|approved|confirmed)\b"
-                       r"|(?:for|on)\s)", re.I)
-_ENDED_RE = re.compile(r"^\W*(?:(?:is|was|has\s+been|now)\s+)*"
-                       r"(?:not\b|no\s+longer|revoked|withdrawn|cancell?ed|denied|rejected|refused|ended)", re.I)
-_REVOKE_RE = re.compile(r"\b(?:revoke|withdraw|cancel|deny|reject|refuse)\s+(?:[\w'-]+\s+){0,3}no-code\s+waiver\b", re.I)
+_WAIVER_RE = re.compile(r"^[\s#+-]*(?:answer[^:\n]{0,40}:\s*)?(?:the\s+)?no-code\s+waiver\b(.*)$", re.I)
+# The whole rest of the first line of a waiver (a PR reference is taken out first).
+_GIVEN_RE = re.compile(r"^\s*:?\s*(?:(?:is|was|has\s+been)\s+)?(?:now\s+)?(?:granted|given|approved|confirmed)?"
+                       rf"\s*(?:(?:for|on)\s+this\s+{_PR})?\s*[.!]?\s*$", re.I)
+_REVOKE_RE = re.compile(r"\b(?:revoke|withdraw|cancel|deny|reject|refuse)\s+(?:[\w'-]+\s+){0,3}no-code\s+waiver\b"
+                        r"|\bno-code\s+waiver\s+(?:(?:is|was|has\s+been|now)\s+)*(?:no\s+longer|not|revoked|withdrawn|cancell?ed|"
+                        r"denied|rejected|refused|ended)\b", re.I)
 DONE_TRIGGERS = ('done', 'comment')  # p6merge.RESOLVE_TRIGGERS: the worker's own done reports
 
 
 def says_no_code(body):
-    """True when the author's own words in PR body say that the PR has no code change."""
+    """True when the author's own words in PR body say that the PR has no code change. A condition
+    or a doubt in that sentence, or after it in the same paragraph, makes it no statement."""
     from .shotswaiver import _reported, own_words
-    for line in own_words(body).splitlines():
-        for s in re.split(r"(?<=[.!?;])\s+", re.sub(r"[*_`]+", '', line)):
+    for par in re.split(r"\n\s*\n|\n(?=\s*(?:[-*+#|]|\d+[.)]))", own_words(body)):
+        said = re.split(r"(?<=[.!?;])\s+", ' '.join(re.sub(r"[*_`]+", '', par).split()))
+        for i, s in enumerate(said):
             m = _SAYS_RE.match(s)
-            if m and not _UNSURE_RE.search(s) and not _reported(s, m.end()):
+            if m and not _UNSURE_RE.search(' '.join(said[i:])) and not _reported(s, m.end()):
                 return True
     return False
 
 
 def waiver_decision(text, repo, n):
-    """True (a waiver), False (it ends one) or None: what the first line of the author's own
-    words in comment text says about PR n of repo. Words that the author quotes, strikes out,
-    reports or takes back are no decision (shotswaiver.own_words, as for a screenshot waiver)."""
+    """True (a waiver), False (it ends an older one) or None (no decision): what the author's own
+    words in comment text say about PR n of repo. Words that the author quotes or strikes out are
+    not there (shotswaiver.own_words). A waiver has only the decision on its first line, and no
+    condition, doubt, revocation or disclaimer anywhere."""
     from . import shotswaiver as S
-    words = S.own_words(text)
-    first = re.sub(r"[*_]+", '', next((x for x in words.splitlines() if x.strip()), ''))
-    if any(not S._is_pr(m, repo, n) for m in S._FOR_RE.finditer(first)):
-        return None  # it is about another PR
+    words = re.sub(r"[*_]+", '', S.own_words(text))
+    first = next((x for x in words.splitlines() if x.strip()), '')
+    refs = list(S._FOR_RE.finditer(first))
+    if any(not S._is_pr(m, repo, n) for m in refs) or first.rstrip().endswith('?'):
+        return None  # about another PR, or a question
+    revoked = bool(_REVOKE_RE.search(words))
     m = _WAIVER_RE.match(first)
-    if (_REVOKE_RE.search(first) and not first.rstrip().endswith('?')) or (m and _ENDED_RE.match(m.group(1))):
-        return False
-    given = m and _GIVEN_RE.match(m.group(1))
-    if not given or first.rstrip().endswith('?') or S._DISCLAIM_RE.search(words):
-        return None
-    rest = m.group(1)
-    # after a colon, a full stop or a bracket comes the author's own reason ("no code to write")
-    if not re.match(r"\s*[.:;(]", rest) and S._reported(first, m.start(1)):
-        return None
-    if S._ONLY_IF_RE.match(rest) or S._ONLY_IF_RE.match(rest[given.end():]):
-        return None
-    return True
+    if not m:
+        return False if revoked else None
+    rest = S._FOR_RE.sub(' ', m.group(1))
+    return bool(_GIVEN_RE.match(rest)) and not (revoked or _UNSURE_RE.search(words) or S._DISCLAIM_RE.search(words))
 
 
 def waived(d, repo):
