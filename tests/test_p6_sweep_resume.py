@@ -189,7 +189,7 @@ def test_a_kept_line_holds_only_its_own_repo_and_pr():
     """Class 4: the same PR number in another repo is not held by it."""
     parking.hold_wake(TS, 43, 'x', text='go', why='resumed, the line was not sent')
     parking.hold_wake(BEX, 44, 'y', why='held: cap')            # a held wake with no line: not a kept line
-    waiting = sweep.waiting_test(st={}, p6flying=set())
+    waiting = sweep.waiting_test(st={}, p6flying=set(), no_worker=lambda repo, branch: False)
     assert waiting(card(TS, 43, 'x'))
     assert not waiting(card(BEX, 43, 'x')) and not waiting(card(BEX, 44, 'y'))
 

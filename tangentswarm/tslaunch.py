@@ -43,7 +43,8 @@ is reused. A window that already runs an agent, or a worktree with a live Claude
 nothing. Memory admission (launches.admits) is checked first: when it holds, nothing is
 made and the issue stays in Backlog (Deferred). When retry_held queued the launch, it goes back
 to the held queue with its first place (tangentswarm #920): the issue of a held first start is
-Active, so no pull would launch it again. A failed or deferred launch that came from
+Active, so no pull would launch it again. A launch keyed by a PR (kind PR, a rework start) is
+kept there from its first deferral (tangentswarm #942): it has no Backlog issue. A failed or deferred launch that came from
 a pull is one MethBot exception (once per merge and issue), so a person can follow it.
 
 The worker cap (tangentswarm #285, p6cap): run() is the one launch function of every path
@@ -177,7 +178,8 @@ class Parked(Exception):
 
 class Deferred(Exception):
     """Memory or CPU admission holds the start: nothing was made. The issue stays in Backlog, or
-    a launch from the held queue goes back there (tangentswarm #920)."""
+    a launch from the held queue goes back there (tangentswarm #920). A launch keyed by a PR is
+    always kept there (tangentswarm #942)."""
 
 
 class AtCap(Exception):
@@ -1120,7 +1122,8 @@ class TSLauncher:
     # -- the run ----------------------------------------------------------------------------
     def run(self):
         """Launch the issue. Returns the notes; raises Deferred (nothing made; a launch that
-        retry_held queued goes back to the held queue, tangentswarm #920) or the failed
+        retry_held queued goes back to the held queue, tangentswarm #920, and a launch keyed by
+        a PR is kept there from its first deferral, tangentswarm #942) or the failed
         step's error (the steps before it stay, and a run again goes on from there)."""
         from . import alerts
         if self.pr_repo != self.repo:  # no read needed: refused before anything is made
@@ -1129,10 +1132,12 @@ class TSLauncher:
             try:
                 self.launch()
             except Deferred as e:
-                if self.held_at:  # tangentswarm #920: retry_held took its record off the held queue
+                # tangentswarm #920: retry_held took its record off the held queue. #942: a launch
+                # keyed by a PR has no Backlog issue, so no pull would launch it again
+                if self.held_at or self.kind == PR:
                     self.keep(e)
                     self.mark_held(e)
-                    self.note(f"{self.repo}#{self.n} is back in the held queue ({e})")
+                    self.note(f"{self.repo}#{self.n} is {'back' if self.held_at else 'kept'} in the held queue ({e})")
                 raise
             except (AtCap, Parked, blockers.Blocked, covered.Covered):
                 raise
@@ -1464,7 +1469,7 @@ class TSPRLauncher(TSLauncher):
         ok, why = (self._admit or admit)()
         if not ok:
             raise Deferred(f"memory or CPU admission holds the start ({why}); PR {self.repo}#{self.n} "
-                           "stays in In Progress")
+                           "stays in In Progress, and its start waits in the held queue")
         with (self._slot or p6cap.slot)() as got:
             full = self.gate() if got else "another worker start holds the cap lock"
             if full:

@@ -13,7 +13,8 @@ and for each one only when ALL of these are true:
   - no live Claude runs in a worktree on its branch (sanity.live_claudes)
   - no parked session (slots.json 'parked', or the swarm-park registry window of the PR)
   - no worker is on its way (a platform unstarted record, queued revive or cloud worker,
-    slots.waiting; a queued or running Project 6 launch, tslaunch.in_flight)
+    slots.waiting; a queued or running Project 6 launch, tslaunch.in_flight; a line kept for
+    a live or parked Project 6 worker, waiting_test)
   - nothing happened on the PR for IDLE_HOURS (its updatedAt)
   - the card is not in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs
     Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked label
@@ -420,9 +421,12 @@ def parked_test(st=None, windows=None, find=None):
     return parked
 
 
-def waiting_test(st=None, p6flying=None, p6kept=None):
+def waiting_test(st=None, p6flying=None, p6kept=None, no_worker=None):
     """waiting(card): a worker on its way (slots.waiting for platform, a tslaunch in flight, or
-    tangentswarm #710: a Project 6 line kept as a held wake, that parking.retry_held sends)."""
+    tangentswarm #710: a Project 6 line kept as a held wake, that parking.retry_held sends).
+    tangentswarm #942: a kept line counts only while a worker can take it. With no live Claude and
+    no parked session (no_worker(repo, branch): parking.no_worker, read at each call), nobody is on
+    the way: the sweep starts a worker, and retry_held then sends it the kept line."""
     from . import tslaunch, parking, slots
     st = slots.load() if st is None else st
     plat = slots.waiting(st=st)
@@ -434,7 +438,7 @@ def waiting_test(st=None, p6flying=None, p6kept=None):
     def waiting(c):
         if c['repo'] == PLATFORM:
             return int(c['n']) in plat
-        if (c['repo'], int(c['n'])) in p6kept:
+        if (c['repo'], int(c['n'])) in p6kept and not (no_worker or parking.no_worker)(c['repo'], c.get('branch')):
             return True
         # tangentswarm #474: a launch keyed by the PR (it closes no issue) waits as (repo, PR)
         return (c['repo'], int(c['n'])) in p6flying or any((c['repo'], int(i)) in p6flying for i, _ in c['issues'])

@@ -664,6 +664,22 @@ def has_worker(repo, branch):
     return c is not None
 
 
+def no_worker(repo, branch):
+    """tangentswarm #942: True only when PR branch surely has no parked session and no Claude, so no
+    pass of retry_held can deliver its kept relay. A Claude that a relay cannot use now (stuck, two
+    on the branch, no agents pane) is a worker, and so is a read that fails."""
+    if not branch:
+        return False
+    from . import slots
+    try:
+        if find_of_pr(repo=repo, branch=branch):
+            return False
+        c, why = slots.p6_worker(repo, branch, recover=True)
+    except Exception:
+        return False
+    return c is None and str(why or '').startswith('no live Claude')
+
+
 def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None, now=None,
                coord=None, gate=None, live_fn=None, relay_gate=None):
     """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is

@@ -2461,7 +2461,8 @@ Under one lock, held across the check and the start:
   time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
   before the order is used. A held launch counts as in flight for the pull. A held launch that
   is queued again and then deferred by memory or CPU admission goes back to the held queue in
-  its first place (tangentswarm #920).
+  its first place (tangentswarm #920). A launch keyed by a PR (a rework start) goes to the held
+  queue from its first deferral, because no Backlog pull would launch it again (tangentswarm #942).
   `tslaunch` was named `p6launch` before tangentswarm #905. The first read takes over the old
   `p6launch-*` state files (`tslaunch.state_file`), and a spool request with the old op still runs.
   The top of the status page shows the headroom and the held launches (`launchstatus`,
@@ -2541,7 +2542,9 @@ board, at most once every 30 minutes (`SWARM_SWEEP_EVERY`). It picks a draft PR 
 than 2 hours (`SWARM_SWEEP_IDLE_HOURS`) with no review and not marked ready, and an In
 Progress card (a conflict bounce-back included). It picks a PR only when it has no live
 Claude on its branch, no parked session, no worker on its way, no activity for 2 hours, and
-no hold (Needs Input, Blocked, or a `blocked` label). Each pick gets a worker with
+no hold (Needs Input, Blocked, or a `blocked` label). A relay kept for a Project 6 PR counts as
+a worker on its way only while the PR has a Claude or a parked session that can take it
+(tangentswarm #942). Each pick gets a worker with
 the brief `~/var/briefs/sweep-<repo>-<PR>.md`: finish the work, or pre-check the PR and mark
 it ready. Platform starts go through the cascade's start retry; Project 6 starts go through
 `tslaunch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
