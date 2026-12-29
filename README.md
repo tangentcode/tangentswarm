@@ -2509,7 +2509,11 @@ Under one lock, held across the check and the start:
   `tslaunch` request) at the cap makes nothing. It goes to the held queue
   (`tslaunch-held.json`), and swarm-promoted queues it again when a slot is free. The held
   queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
-  time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
+  time only as the tiebreak (tangentswarm #311). A main-red fix (a title that starts with
+  "Main red:", `board.is_main_red`) counts as fast-track here and in the Backlog pull, also with no
+  label. The held launches and the pull share the free starts in this one order, so the pull
+  does not take the start of a held fast-track launch (tangentswarm #958). Both read the labels
+  and titles of the held launches again first, also of a launch keyed by a PR. The labels and milestone are read again just
   before the order is used. A held launch counts as in flight for the pull. A held launch that
   is queued again and then deferred by memory or CPU admission goes back to the held queue in
   its first place (tangentswarm #920). A launch keyed by a PR (a rework start) goes to the held

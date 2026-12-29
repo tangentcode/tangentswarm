@@ -713,6 +713,22 @@ def is_fast_track(labels):
     return any(FAST_TRACK_RE.match(l or '') for l in labels)
 
 
+# tangentswarm #958: a fix for a red main blocks every deploy, so its launch goes with the
+# fast-track ones, also with no label yet. Its ticket is titled "Main red: ..." (the draft PR of a
+# launch has the same title). Only the start of the title counts: a ticket about red mains is no fix.
+MAIN_RED_RE = re.compile(r'^\s*(main([- ]|\s+is\s+)red|red[- ]main)(\s*:|\s+-\s|\s*$)', re.I)
+
+
+def is_main_red(title):
+    return bool(MAIN_RED_RE.match(title or ''))
+
+
+def starts_first(labels, title):
+    """True when a launch goes ahead of the normal ones (tangentswarm #958): a fast-track label,
+    or a fix for a red main."""
+    return is_fast_track(labels) or is_main_red(title)
+
+
 def priority_rank(fast_track, priority_milestone):
     """-1 fast-track, 0 priority milestone, 1 the rest. Lower goes first."""
     return FAST_TRACK if fast_track else (MILESTONE if priority_milestone else NORMAL)

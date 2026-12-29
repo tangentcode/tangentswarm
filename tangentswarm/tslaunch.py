@@ -160,11 +160,11 @@ def adopt_state(old, new):
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
-   ...on Issue{state body labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
+   ...on Issue{state title body labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
-   ...on PullRequest{state headRefName labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
+   ...on PullRequest{state title headRefName labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
 
 
@@ -1639,52 +1639,80 @@ PICK_FIELDS = ('labels', 'ft', 'due', 'milestone')
 
 
 def pick_fields(node):
-    """{labels, ft, due, milestone} of an issue node (labels{nodes{name}}, milestone{title
+    """{labels, ft, due, milestone} of an issue node (title, labels{nodes{name}}, milestone{title
     dueOn}): the fields board.pick_key reads, so the held queue drains in the pick order
-    (tangentswarm #311)."""
+    (tangentswarm #311). ft is also true for a main-red fix (board.starts_first, #958)."""
     names = [x.get('name') for x in ((node.get('labels') or {}).get('nodes') or []) if x.get('name')]
     due, ms = board.soonest_due([node.get('milestone') or {}])
-    return dict(labels=names, ft=board.is_fast_track(names), due=due, milestone=ms)
+    return dict(labels=names, ft=board.starts_first(names, node.get('title')), due=due, milestone=ms)
+
+
+def held_pick_key(rec, fields=None):
+    """The pick order key of one held record (board.cross_board_key). fields: its pick fields read
+    now; None: the ones kept at hold time. A record held before tangentswarm #958 has ft false for
+    a main-red fix, so its kept title counts too."""
+    f = fields or dict({x: rec.get(x) for x in PICK_FIELDS},
+                       ft=rec.get('ft') or board.is_main_red(rec.get('title')))
+    return board.cross_board_key(dict(f, number=int(rec.get('issue') or 0), repo=rec.get('repo')), None)
+
+
+def held_waiting(path=None, now=None, spool_now=None):
+    """The held records that start as soon as a slot is free: not in the spool already, and past
+    their not_before."""
+    import time
+    now = time.time() if now is None else now
+    spool_now = spooled() if spool_now is None else spool_now
+    return [r for r in held(path).values() if (r.get('repo'), int(r.get('issue') or 0)) not in spool_now
+            and float(r.get('not_before') or 0) <= now]
 
 
 def held_order(recs, fresh=None):
     """The held records [(key, rec)] in the order they start (tangentswarm #311): the cross-board
     order (board.cross_board_key, tangentswarm #355: the methodology board first, then a
-    fast-track issue of another board, then a regular one; inside each, board.pick_key:
-    fast-track by the lowest number, then the milestone due date, then the number), and the
-    hold time (at) only as the tiebreak. fresh: {key: pick fields}
+    fast-track issue of another board, then a regular one; a main-red fix counts as
+    fast-track, #958; inside each, board.pick_key: fast-track by the lowest number, then the
+    milestone due date, then the number), and the hold time (at) only as the tiebreak. fresh: {key: pick fields}
     read just before (read_pick); a key not in it uses the fields kept at hold time. A record
     without fields sorts as a plain issue."""
     fresh = fresh or {}
 
     def key(kv):
         k, rec = kv
-        f = fresh.get(k) or {x: rec.get(x) for x in PICK_FIELDS}
-        item = dict(f, number=int(rec.get('issue') or 0), repo=rec.get('repo'))
-        return board.cross_board_key(item, None), float(rec.get('at') or 0), k
+        return held_pick_key(rec, fresh.get(k)), float(rec.get('at') or 0), k
     return sorted(recs, key=key)
 
 
-PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue(number:{n}){{
- labels(first:30){{nodes{{name}}}} milestone{{title dueOn}}}}}}"""
+PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue:{field}(number:{n}){{
+ title labels(first:30){{nodes{{name}}}} milestone{{title dueOn}}}}}}"""
 
 
 def read_pick(recs, gql=None):
-    """{key: pick fields} of the held records [(key, rec)], read now in one GraphQL query, so
-    a label set or taken off after the hold counts (a fast-track label added later). Raises on
-    a failed read: retry_held then uses the fields kept at hold time."""
-    # tangentswarm #474: a PR launch is not an issue (issue(number:) of a PR fails the whole
-    # query); it keeps the fields read at its hold
-    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '') and r.get('kind') != PR]
+    """{key: pick fields} of the held records [(key, rec)], read now, so a label or a title changed
+    after the hold counts (a fast-track label added later). One GraphQL query for the issues, and
+    one for the PR launches (kind PR). Raises on a failed read of the issues: the caller then uses
+    the fields kept at hold time."""
+    # tangentswarm #474: a PR launch is not an issue: issue(number:) of a PR fails the whole query
+    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '')]
     if not recs:
         return {}
     if gql is None:
         from .advance import hr_gate
         gql = hr_gate()['gql']
+    out = _read_pick([x for x in recs if x[1].get('kind') != PR], 'issue', gql)
+    try:  # Codex on PR #963: the labels of a PR launch go stale too
+        out.update(_read_pick([x for x in recs if x[1].get('kind') == PR], 'pullRequest', gql))
+    except Exception:
+        pass  # the PR launches use their kept fields; the read of the issues still counts
+    return out
+
+
+def _read_pick(recs, field, gql):
+    if not recs:
+        return {}
     parts = []
     for i, (_, r) in enumerate(recs):
         owner, name = r['repo'].split('/', 1)
-        parts.append(PICK_Q.format(i=i, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
+        parts.append(PICK_Q.format(i=i, field=field, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
     d = gql('query{' + '\n'.join(parts) + '}')
     out = {}
     for i, (k, _) in enumerate(recs):
