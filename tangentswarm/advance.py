@@ -79,7 +79,7 @@ class HeadMoved(Exception):
     read. The whole snapshot is of an old head: it is thrown away, never joined or kept."""
 
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
- closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
+ closingIssuesReferences(first:3){nodes{number repository{nameWithOwner} comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{__typename login} body createdAt updatedAt} pageInfo{hasPreviousPage startCursor}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
@@ -365,7 +365,7 @@ def open_question(pr, repo=None):
     for i in ((pr.get('closingIssuesReferences') or {}).get('nodes') or []):
         last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
         if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt'), repo) \
-                and not settledq.why(pr, last.get('createdAt'), repo):
+                and not settledq.why(pr, i, repo):
             return f"issue #{i.get('number')} has an unanswered question for {localcfg.HUMAN}"
     return None
 

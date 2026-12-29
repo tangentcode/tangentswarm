@@ -36,7 +36,7 @@ class GH:
 
     def __init__(self, moves=(), comments=(), tickets=None, xrefs=(), issue_body='', repo=PLAT, asked=ASKED, **pr):
         self.repo, self.moves, self.tickets, self.xrefs = repo, list(moves), tickets or {}, xrefs
-        self.issue_body, self.fail, self.queries = issue_body, {}, []
+        self.issue_body, self.fail, self.queries, self.more = issue_body, {}, [], None
         self.pr = dict({'number': 1380, 'state': 'OPEN', 'isDraft': False, 'headRefOid': H, 'body': 'Fixes #83',
                         'repository': {'nameWithOwner': repo}, 'comments': {'nodes': list(comments)},
                         'closingIssuesReferences': {'nodes': [{'number': 83, 'comments': {'nodes': [ask(asked)]}}]}}, **pr)
@@ -52,7 +52,8 @@ class GH:
                 'cardMoves': {'nodes': self.moves},
                 'xrefs': {'nodes': [{'source': {'number': k, 'repository': {'nameWithOwner': r}}} for r, k in self.xrefs]},
                 'closingIssuesReferences': {'nodes': [{'number': 83, 'body': self.issue_body, 'comments': {'nodes': []},
-                                                       'repository': {'nameWithOwner': self.repo}}]}}}}
+                                                       'repository': {'nameWithOwner': self.repo}},
+                                                      self.more]}}}}
         if kind == 'tickets':
             asked = [int(k) for k in re.findall(r'issueOrPullRequest\(number:(\d+)', q)]
             if any(k not in self.tickets for k in asked):
@@ -148,6 +149,76 @@ def test_an_answer_on_a_ticket_with_no_link_leaves_it_open():
 ])
 def test_which_comment_on_the_ticket_is_the_answer(t, held):
     assert GH(tickets=t, xrefs=[(TS, 944)]).held() == held
+
+
+OTHER = 'issue #84 has an unanswered question for Michal'
+
+
+def two_issues(gh, repo=PLAT, n=84):
+    """The PR closes a second issue with its own question."""
+    gh.pr['closingIssuesReferences']['nodes'].append(
+        {'number': n, 'repository': {'nameWithOwner': repo}, 'comments': {'nodes': [ask()]}})
+    gh.more = {'number': n, 'body': '', 'comments': {'nodes': []}, 'repository': {'nameWithOwner': repo}}
+    return gh
+
+
+@pytest.mark.parametrize('t, held', [
+    (ticket(944, say('Answer: platform #83 use option A.')), OTHER),
+    (ticket(944, say('Answer: platform #84 use option A.')), HELD),
+    (ticket(944, say('Answer: platform #1380, issue platform #83: option A.')), OTHER),
+    (ticket(944, say('Answer: platform #83 and #84: option A.')), None),
+    (ticket(944, say(ANSWER)), None),                                     # the PR: every question
+    (ticket(944, ask(text='For platform #1380: which?'), say('Answer: platform #83: A.')), OTHER),
+    (ticket(944, ask(text='For platform #83: which?'), say('Answer: A.')), OTHER),
+    (ticket(944, say('Answer: platform #83: A.'), say('Answer: platform #84: B.', LAST)), None),
+])
+def test_an_answer_for_one_issue_leaves_the_other_issue_open(t, held):
+    """Codex on PR #979: an answer that named #83 also released the question of #84."""
+    assert two_issues(GH(tickets=t, xrefs=[(TS, 944)])).held() == held
+
+
+def test_two_closing_issues_with_one_number_in_two_repos():
+    gh = two_issues(GH(tickets=ticket(944, say('Answer: platform #83: A.')), xrefs=[(TS, 944)]), TS, 83)
+    assert gh.held() == HELD  # tangentswarm #83 is still open
+    gh.tickets = ticket(944, say('Answer: platform #83 and tangentswarm #83: A.'))
+    assert gh.held() is None
+    assert 'nodes{number repository{nameWithOwner} comments(last:1)' in A.CODEX_FIELDS
+
+
+@pytest.mark.parametrize('text, want', [
+    ('#83', {(TS, 83)}), ('Answer: #83', {(TS, 83)}), ('see #83, #84 and #85', {(TS, 83), (TS, 84), (TS, 85)}),
+    ('(#83)', {(TS, 83)}), ('the PR #83', {(TS, 83)}), ('Done.\n#83 is next', {(TS, 83)}),
+    ('platform#83', {(PLAT, 83)}), ('Platform #83', {(PLAT, 83)}), ('platform PR #83', {(PLAT, 83)}),
+    ('**platform** #83', {(PLAT, 83)}), ('platform #82, #83', {(PLAT, 82), (PLAT, 83)}),
+    (f'{PLAT} #83', {(PLAT, 83)}), (f'https://github.com/{PLAT}/issues/83#issuecomment-5', {(PLAT, 83)}),
+    # a repo that no board has is never this repo
+    ('un-owner/un-repo #83 is fixed', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo#83', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo issue #83', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo pull request #83', {('un-owner/un-repo', 83)}),
+    ('`un-owner/un-repo` #83', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo: #83', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo\n#83', {('un-owner/un-repo', 83)}),
+    ('un-owner/un-repo #82, #83 and #84', {('un-owner/un-repo', k) for k in (82, 83, 84)}),
+    ('https://github.com/un-owner/un-repo/pull/82, #83', {('un-owner/un-repo', 82), ('un-owner/un-repo', 83)}),
+    ('un-repo #83', set()), ('un-repo#83', set()), ('un-repo issue #83', set()), ('un-repo #82, #83', set()),
+    ('it&#83;s', set()), ('https://example.com/a#83', {('//example.com/a', 83)}),
+])
+def test_a_number_is_never_moved_to_another_repo(text, want):
+    """Codex on PR #979: "un-owner/un-repo #83" was read as tangentswarm #83."""
+    assert S.refs(text, TS) == want
+
+
+def test_a_short_name_of_two_board_repos_names_none(monkeypatch):
+    monkeypatch.setattr(board, 'all_repos', lambda: (PLAT, TS, 'elsewhere/platform'))
+    assert S.refs('platform #83', TS) == set()
+    assert S.refs(f'{PLAT} #83, elsewhere/platform #84', TS) == {(PLAT, 83), ('elsewhere/platform', 84)}
+
+
+@pytest.mark.parametrize('answer, held', [
+    ('Answer: un-owner/un-repo #83 is fixed.', HELD), ('Answer: un-repo #83 is fixed.', HELD), ('Answer: #83: A.', None)])
+def test_the_same_number_in_an_unknown_repo_leaves_a_project_6_question_open(answer, held):
+    assert GH(tickets=ticket(944, say(answer)), xrefs=[(TS, 944)], repo=TS).held() == held
 
 
 def test_one_missing_ticket_does_not_hide_the_others():

@@ -12,9 +12,10 @@ on another ticket and the owner bot had moved the card on. Two more facts answer
   ticket    an answer on a tangentswarm ticket that is linked with the PR or its issue: their text
             names the ticket, or the ticket names them (GitHub's cross reference). The comment is
             later than the question and starts with "Answer". It counts only when it is about this
-            PR: the answer, or the question it answers there, names the PR or its issue. With no
-            question on the ticket, its title or body may name them. So an answer to the other
-            work of a ticket that the PR only mentions releases nothing.
+            question: the answer, or else the question it answers there, names the PR or the
+            issue that is held (not only another issue of the PR). With no question on the
+            ticket, its title or body may name them. So an answer to the other work of a ticket
+            that the PR only mentions releases nothing.
 
 add() makes the reads, only for an open, ready PR that a question holds (advance.fill_pages calls
 it), and keeps the facts in the PR read under KEY. why() is pure. A failed read adds no fact, so the
@@ -36,7 +37,15 @@ FACTS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner
  """ + XREFS + """
  closingIssuesReferences(first:3){nodes{number body repository{nameWithOwner}
   comments(last:20){nodes{body}} """ + XREFS + """}}}}}"""
-REF_RE = re.compile(r'github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)|(?:([\w./-]*[\w-])( ?))?#(\d+)\b')
+REF_RE = re.compile(r'(?<![\w-])github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)\b|(?<!&)#(\d+)\b', re.I)
+LIST_RE = re.compile(r'\s*(?:,\s*(?:and|or)|,|;|&|/|\+|and|or)\s*', re.I)  # between the refs of one list
+QUALIFIER_RE = re.compile(r'([\w./-]*[\w-])([\s`*_"\'()\[\]{}:]*)$')  # the word before a "#N"
+NOUN_RE = re.compile(r'(?:issues?|prs?|pull|pull requests?|requests?|tickets?|cards?|number|no)$', re.I)
+# The words that can stand before a "#N" of the same repo. Any other word can be the name of a repo
+# that no board has ("bex #43"), so that "#N" names nothing.
+PLAIN = frozenset('a an the this that its our your my and or but not of on in to for from by with as at is are was see '
+                  'also refs ref references closes close closed fixes fix fixed resolves resolve resolved answer '
+                  'question about re via after before both unblock unblocks resume resuming release'.split())
 TICKET_FIELDS = ('{__typename ...on Issue{number title body comments(last:50){nodes{author{__typename login} body createdAt}}}'
                  ' ...on PullRequest{number title body comments(last:50){nodes{author{__typename login} body createdAt}}}}')
 
@@ -92,22 +101,48 @@ def linked(repo, pr, got, issues, names):
 
 def refs(text, where):
     """{(repo, number)} of the issues and PRs that text, written in repo where, names: a URL,
-    "owner/name#N", "name#N" or "name #N" of a board repo, and a bare "#N", which is of where."""
-    known = {}
-    for r in {*board.all_repos(), localcfg.SWARM_REPO, where} - {''}:
-        known[r.lower()] = known[r.split('/')[-1].lower()] = r
-    out = set()
-    for m in REF_RE.finditer(text or ''):
-        url, k, word, space, n = m.groups()
+    "owner/name#N", "name#N" or "name #N" of a board repo, "name PR #N", and a bare "#N", which is
+    of where. The next numbers of a list ("name #1, #2") are of the repo of the first. A number is
+    never moved to another repo (AGENTS.md class 4): when its repo is not known, it is left out."""
+    text, out, last, end = text or '', set(), None, None
+    known = _known(where)
+    for m in REF_RE.finditer(text):
+        url, k, n = m.groups()
         if url:
-            out.add((known.get(url.lower(), url), int(k)))
-        elif not word:
-            out.add((where, int(n)))
-        elif word.lower() in known:
-            out.add((known[word.lower()], int(n)))
-        elif space:  # "see #12"; "other#12" with no space is a repo that no board has
-            out.add((where, int(n)))
+            repo = known.get(url.lower(), url)
+        elif end is None or not LIST_RE.fullmatch(text[end:m.start()]):
+            repo = _repo_before(text[:m.start()], where, known)
+        else:
+            repo = last  # also None: the list of a repo that is not known
+        if repo:
+            out.add((repo, int(k or n)))
+        last, end = repo, m.end()
     return out
+
+
+def _known(where):
+    """{lower-case full or short name: repo} of the board repos. A short name that two repos have
+    names none of them."""
+    repos = {*board.all_repos(), localcfg.SWARM_REPO, where} - {''}
+    short = [r.split('/')[-1].lower() for r in repos]
+    return {r.lower(): r for r in repos} | {r.split('/')[-1].lower(): r for r in repos
+                                            if short.count(r.split('/')[-1].lower()) == 1}
+
+
+def _repo_before(before, where, known):
+    """The repo of a "#N" that comes after the text before, or None when it is not known."""
+    m = QUALIFIER_RE.search(before)
+    while m and m.group(2) and NOUN_RE.fullmatch(m.group(1)):  # "owner/name issue #N"
+        before = before[:m.start()]
+        m = QUALIFIER_RE.search(before)
+    if not m:
+        return where
+    word = m.group(1).lower()
+    if word in known:
+        return known[word]
+    if '/' in word:
+        return m.group(1)  # an explicit repo that no board has
+    return where if m.group(2) and word in PLAIN else None
 
 
 def _tickets(gql, numbers):
@@ -137,16 +172,19 @@ def _tickets(gql, numbers):
     return out
 
 
-def why(pr, asked, repo):
-    """Why the Needs Input question of ISO time asked is answered, from the facts of add() in PR
-    read pr of repo, or None. A newer question on the PR itself is the one to answer."""
+def why(pr, issue, repo):
+    """Why the Needs Input question that ends the thread of issue (a closing issue in PR read pr of
+    repo) is answered, from the facts of add(), or None. A newer question on the PR itself is the
+    one to answer."""
     from .stophook import QUESTION_MARK
     facts = pr.get(KEY)
+    asked = (_nodes(issue, 'comments') or [{}])[-1].get('createdAt')
     if not asked or not facts:
         return None
     asked = max([asked] + [c.get('createdAt') or '' for c in _nodes(pr, 'comments')
                            if QUESTION_MARK in (c.get('body') or '')])
-    return _moved(facts['moves'], asked, repo) or _answered(facts, asked, repo)
+    return _moved(facts['moves'], asked, repo) or _answered(
+        facts, asked, repo, ((issue.get('repository') or {}).get('nameWithOwner') or repo, issue.get('number')))
 
 
 def _moved(moves, asked, repo):
@@ -165,14 +203,21 @@ def _moved(moves, asked, repo):
     return None
 
 
-def _answered(facts, asked, repo):
+def _answered(facts, asked, repo, issue):
+    """issue: (repo, number) of the question. A PR can close more issues, each with its question."""
     from .stophook import QUESTION_MARK
     from .webhook import MICHAL, OWNER_BOT_ANSWER_RE, login, michal_said, owner_bot_said
     swarm = localcfg.SWARM_REPO
-    names = {(r, k) for r, k in facts['names']}
+    pr, *issues = [(r, k) for r, k in facts['names']]
 
-    def about(text):
-        return bool(refs(text, swarm) & names)
+    def about(*texts):
+        """The first text that names the PR or an issue it closes decides. When it names issues,
+        the one of the question must be there; the PR alone stands for all of them."""
+        for text in texts:
+            got = refs(text, swarm)
+            if got & {pr, *issues}:
+                return issue in got or not got & set(issues)
+        return False
 
     def answer(c):
         first = next((x for x in (c.get('body') or '').splitlines() if x.strip()), '')
@@ -183,6 +228,6 @@ def _answered(facts, asked, repo):
         for c in sorted(_nodes(t, 'comments'), key=lambda c: c.get('createdAt') or ''):
             if QUESTION_MARK in (c.get('body') or ''):
                 q = c['body']
-            elif (c.get('createdAt') or '') > asked and answer(c) and (about(c['body']) or about(q)):
+            elif (c.get('createdAt') or '') > asked and answer(c) and about(c['body'], q):
                 return f"answered on {swarm}#{t.get('number')} at {c['createdAt']}"
     return None
