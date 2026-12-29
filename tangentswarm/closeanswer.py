@@ -88,6 +88,13 @@ _DOUBT_RE = re.compile(
     r"|\b(?:should|must|need)\s*(?:not|n['\u2019]t)\s+be\s+closed\b|(?<!\bI )\bdo(?:\s+not|n['\u2019]t)\s+close\b"
     r"|\b(?:should|must)\s+(?:stay|remain|be\s+kept)\s+open\b|\b(?:keep|build|finish|merge)\s+(?:this|the)\s+(?:PR|pull\s+request)\b"
     r"|\b(?:needs?|requires?)\s+(?:a\s+|some\s+)?(?:code|fix|change|work)\b|\b(?:I|my)\s+(?:pick|recommend|prefer|suggest)\b.{0,40}\b(?:build|keep|merge)\b", re.I)
+# A wish or a proposal with no "?" (questioncard.ASK_RE has the other asks): "we should build it".
+_WISH_RE = re.compile(r"\b(?:please|tell\s+(?:me|us)|instead|alternatively|better|you\s+(?:want|prefer|decide|choose|say)|your\s+\w+)\b"
+                      r"|\b(?:propose|suggest|recommend|prefer|would\s+like|wants?\s+to|decision|decide|confirm|approval|unclear|not\s+sure)\b"
+                      r"|\b(?:I|we|it|this|(?:this|the)\s+PR)\s+(?:should|could|would|might|need|needs|want)\b(?!\s+not\b)", re.I)
+_NEXT_ASK_RE = re.compile(r"(?:,|;|\band\b)\s*(?=(?:also\s+)?(?:which|what|how|why|where|when|whether|if|is|are|do|does|should|can|could|may|must|will)\b)", re.I)
+_PICKED_RE = re.compile(r'\W*(?:options?|(?:my\s+(?:pick|choice|recommendation)(?:\s+is)?|I\s+(?:pick|recommend|prefer|suggest))'
+                        r'(?:\W+(?:option\s+)?[a-h1-9])?)\W*', re.I)
 _OPTION_RE = re.compile(r'^\s*(?:[-*+]\s+)?[*_(]*(?:option\s+)?[a-h][.):]', re.I)
 _NUMBERED_RE = re.compile(r'^\s*(?:[-*+]\s+)?[*_(]*(?:option\s+)?\d[.):]', re.I)
 _CHOICES_RE = re.compile(r'\boptions?\b', re.I)
@@ -136,11 +143,13 @@ def closes(text, repo, n):
 def asks_who(body, repo, n):
     """True when the Needs Input comment body asks only who carries out the close of PR repo#n, or
     says only that its worker cannot do it (tangentswarm #991, platform #1447). A question with
-    another choice, a doubt or an unclear part is a real question: False."""
+    another choice, a doubt or an unclear part is a real question: False. So is an ask with no "?"."""
+    from . import questioncard
     m = _ASKED_RE.search(body or '')
-    asked = [re.sub(r'^\s*>\s?', '', l) for l in (m.group(1) if m else body or '').splitlines() if l.lstrip().startswith('>')]
-    text = '\n'.join(asked)
-    clauses = _clauses(text)
+    asked = [re.sub(r'^\s*(?:>\s?)+', '', l) for l in (m.group(1) if m else body or '').splitlines() if l.lstrip().startswith('>')]
+    text = re.sub(r'[*`]', '', '\n'.join(asked))
+    # every word counts here, a quoted one too: an ask that is not read must not be lost
+    clauses = [' '.join(c.split()) for c in _CLAUSE_RE.split(text) if c.strip()]
 
     def this_pr(m):
         what = m.groupdict().get('what') or ''
@@ -149,22 +158,29 @@ def asks_who(body, repo, n):
 
     def who_only(part):
         return bool(_WHO_RE.search(part)) and not _OTHER_RE.search(re.sub(_NO_MERGE, ' ', part, flags=re.I))
-    if any(_DOUBT_RE.search(c) for c in clauses):
+
+    def asks(c):
+        return '?' in c or bool(questioncard.ASK_RE.search(c) or _WISH_RE.search(c))
+    if questioncard.CUT in asked or any(_DOUBT_RE.search(c) for c in clauses):  # CUT: a part was not posted
         return False
-    cannot = any(this_pr(m) for c in clauses for m in _CANNOT_RE.finditer(c))
-    numbered = bool(_CHOICES_RE.search(text))  # else a numbered list is a list of steps
-    options = [l for l in asked if _OPTION_RE.match(l) or (numbered and _NUMBERED_RE.match(l))]
-    if numbered and not options or not all(who_only(o) for o in options):
+    cannot = any(this_pr(m) for c in _clauses('\n'.join(asked)) for m in _CANNOT_RE.finditer(c))
+    choices = bool(_CHOICES_RE.search(text))  # else a numbered list is a list of steps
+    options = [l for l in asked if _OPTION_RE.match(l) or (choices and _NUMBERED_RE.match(l))]
+    if choices and not options or not all(who_only(o) for o in options):
         return False
-    questions = [c for c in clauses if '?' in c]
-    for q in questions:
+    # Codex on PR #992: each clause that asks must be about who does the close, with or without a "?"
+    asking = [c for c in clauses if asks(c) and not (options and _PICKED_RE.fullmatch(c))]
+    for q in asking:
         first, *others = re.split(r'\bor\b', re.sub(_NO_MERGE, ' ', q, flags=re.I))
-        act = _ACT_RE.search(q)
         if _OTHER_RE.search(first) or not all(who_only(o) for o in others):
             return False
-        if not act or not this_pr(act) or not (cannot or _WHO_RE.search(q)):
+        if not (cannot or _WHO_RE.search(q)):
             return False
-    return bool(questions) or cannot
+        for part in _NEXT_ASK_RE.split(q):  # "who closes it, and which color is right?"
+            act = _ACT_RE.search(part)
+            if (asks(part) or _NEXT_ASK_RE.match(f', {part}')) and not (act and this_pr(act)):
+                return False
+    return bool(asking) or cannot
 
 
 def keeps_open(text, repo, issue):

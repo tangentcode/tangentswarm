@@ -158,7 +158,24 @@ def asked(text, n=NEW, at=300):
     ('I cannot close #1447. The PR needs a code change.', False),
     ('I cannot close #1447. Which color must the button have?', False),
     ('I did not close #1447. #1447 should not be closed.', False),
-    ('The tests pass.', False), ('', False)])
+    ('The tests pass.', False), ('', False),
+    # Codex on PR #992: an ask with no "?"
+    ('I cannot close #1447. Please confirm whether we should build it instead.', False),
+    ('I cannot close #1447. Tell me which color the button must have.', False),
+    ('I cannot close #1447. Let me know what comes next.', False),
+    ('I cannot close #1447. I need your decision on the port.', False),
+    ('I cannot close #1447. We should port the script to this repo.', False),
+    ('I cannot close #1447. I recommend a smaller script.', False),
+    ('I cannot close #1447. I am not sure that the column is there.', False),
+    ('I cannot close #1447.\nPlease confirm whether\nwe should build it.', False),
+    ('I cannot close #1447. My question is "should we build it?"', False),
+    ('I cannot close #1447. `Which color is right?`', False),
+    ('Who closes #1447, and which color is right?', False),
+    ('Who closes #1447 and what must the account page show?', False),
+    ('I cannot close #1447. Please close it with the owner account.', True),
+    ('I cannot close #1447. I recommend that minbot closes it.', True),
+    ('Which color is right.\n' + 'The log line is long.\n' * 900 + 'Who closes #1447?', False),  # the post cuts it
+    ('Who closes this PR?\nOptions:\nA. Minbot closes it.\nB. I close it with the gh login.\nMy pick: A.', True)])
 def test_a_question_that_asks_only_who_closes_it(text, want):
     assert C.asks_who(asked(text)['body'], PLAT, NEW) is want
 
@@ -166,9 +183,10 @@ def test_a_question_that_asks_only_who_closes_it(text, want):
 @pytest.mark.parametrize('more, want', [
     ([asked(LATER)], True), ([asked(LATER), asked('Who closes #1447?', at=60)], True),
     ([asked('Should I build option C?')], False),
+    ([asked('I cannot close #1447. Please confirm whether we should build it instead.')], False),
     ([asked('Should I build option C?', at=400), asked(LATER)], False),
     ([asked(LATER), said('Answer from minbot: build it here.', at=60)], False)],
-    ids=['1447', 'two of them', 'a real question', 'a real question before it', 'a newer answer'])
+    ids=['1447', 'two of them', 'a real question', 'an ask with no question mark', 'a real question before it', 'a newer answer'])
 @pytest.mark.parametrize('where', ['the PR', 'the issue'])
 def test_a_later_question_and_the_close_answer(more, want, where):
     first = [question(NEW), said(ANSWER2)]
@@ -397,6 +415,8 @@ SWEEP = {  # the world -> is the PR closed
     'a live worker': (dict(busy=True), False),
     'no answer': (dict(comments=[question(7)]), False),
     'a real question': (dict(comments=[said(CLOSE7), question(7, at=60)]), False),
+    'an ask with no question mark': (dict(comments=[said(CLOSE7), asked(
+        'I cannot close #7. Please confirm whether we should build it instead.', 7, at=60)]), False),
     'changed files': (dict(node=dict(changed=1)), False),
     'a commit of its own': (dict(node=dict(commits=2)), False),
 }
