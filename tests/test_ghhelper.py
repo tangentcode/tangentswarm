@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tangentswarm import ghclient, gqlmeter
+from tangentswarm import ghclient, gqlmeter, localcfg
 
 ROOT = Path(__file__).resolve().parents[1]
 ME = pwd.getpwuid(os.getuid()).pw_name
@@ -216,10 +216,48 @@ def test_another_unix_user_is_refused(w):
 
 
 def test_trace_names_the_identity(w):
-    assert 'tangentcode-minbot (minbot command)' in w.gh('api', 'x', GH_SHIM_TRACE='1')[2]
-    assert 'the gh login' in w.gh('pr', 'view', '1', GH_SHIM_TRACE='1')[2]
+    """#975: the App login comes from config.toml. The shim is one file and cannot import localcfg."""
+    cfg = w.tmp / 'config.toml'
+    cfg.write_text('[minbot]\nlogin = " Acme-Gate "\n')
+    env = {'GH_SHIM_TRACE': '1', 'TANGENTSWARM_CONFIG': str(cfg)}
+    assert 'served by acme-gate (minbot command)' in w.gh('api', 'x', **env)[2]
+    assert 'the gh login' in w.gh('pr', 'view', '1', **env)[2]
     w.start()
-    assert 'tangentcode-minbot (helper, app installation ID 7)' in w.gh('api', 'x', GH_SHIM_TRACE='1')[2]
+    assert 'served by acme-gate (helper, app installation ID 7)' in w.gh('api', 'x', **env)[2]
+
+
+@pytest.mark.parametrize('toml', [None, '', 'minbot = 3\n', '[minbot]\nlogin = ""\n', '[minbot\n', b'\xff'])
+def test_a_config_without_the_login_does_not_stop_the_call(w, toml):
+    cfg = w.tmp / 'config.toml'
+    if toml is not None:
+        cfg.write_bytes(toml if isinstance(toml, bytes) else toml.encode())
+    rc, out, err = w.gh('api', 'x', GH_SHIM_TRACE='1', TANGENTSWARM_CONFIG=str(cfg))
+    assert (rc, out) == (0, 'from the minbot command\n')
+    assert err == 'gh-shim: served by minbot (minbot command)\n'
+
+
+def test_the_shim_finds_the_config_as_the_package_does(monkeypatch, tmp_path):
+    from tangentswarm import config
+    assert ghclient.app() == localcfg.MINBOT_LOGIN  # the config of the tests
+    for unset in ('TANGENTSWARM_CONFIG', 'TANGENTSWARM_CONFIG_DIR', 'XDG_CONFIG_HOME'):
+        monkeypatch.delenv(unset, raising=False)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    for var, value in ((None, ''), ('XDG_CONFIG_HOME', 'xdg'), ('TANGENTSWARM_CONFIG_DIR', 'dir'),
+                       ('TANGENTSWARM_CONFIG', 'one.toml')):  # each one wins over those before it
+        if var:
+            monkeypatch.setenv(var, str(tmp_path / value))
+        p = config.path()
+        assert p.is_relative_to(tmp_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f'[minbot]\nlogin = "app-{value}"\n')
+        assert ghclient.app() == f'app-{value}'
+
+
+def test_a_call_without_the_trace_does_not_read_the_config(monkeypatch):
+    monkeypatch.delenv('GH_SHIM_TRACE', raising=False)
+    monkeypatch.setattr(ghclient, 'app', lambda: pytest.fail('read the config'))
+    monkeypatch.setattr(ghclient, 'helper', lambda argv: (0, b'ok', b'', 'app'))
+    assert ghclient.minbot_api(['x'], capture=True) == (0, b'ok', b'')
 
 
 # -- routing -------------------------------------------------------------------------------------
