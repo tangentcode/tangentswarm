@@ -98,4 +98,10 @@ describe('the total time in Staging', () => {
     expect(s.age).toBe('2m')
     expect(s.title).not.toContain('in Merging')
   })
+
+  it('a change of 99 days ago or more: the age is old, and the tooltip has the real days (#932)', () => {
+    const s = indicator({state: 'empty', icon: 'ok', text: 'empty', since: S - 120 * 24 * 60 * MIN}, NOW)!
+    expect(s.age).toBe('old')
+    expect(s.title).toContain('changed 120d ago')
+  })
 })
