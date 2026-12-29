@@ -108,6 +108,10 @@ move an issue card.
     Done. The order of the GitHub Status options does not matter for Pre-Merge, Merge Queue and
     Ready. The other columns keep the order of the board. On a board with no Merging and no queue
     column, Ready also keeps its place.
+  - The dark gray background of each column leans a little toward the color of its cards
+    (tangentswarm #999), in the Boards and Table views: the tone of `src/status-tone.ts`, mixed in
+    at `--tint-pct` of `src/style.css`. The stripes of the Table stay. A column with gray cards
+    (Backlog, Inbox, Done) stays gray.
 - Live board changes (tangentswarm #642, `server/board-events.mts`, `server/board_events.py`).
   The board cache does not wait for its TTL to show a change:
   - `board_events.py` follows the swarm events DB, the same DB as the events list. It runs
@@ -339,9 +343,9 @@ move an issue card.
     The color of a disk or a ring is the workflow status of the ticket (#917), in the colors of
     the squares (`src/status-tone.ts`): green for In Progress and Active, blue for Auto Review,
     gold for Needs Input, Human Review, Triage and Discuss, red for Blocked, purple for Pre-Merge,
-    Merge Queue and Merging, and gray for the others. It is the status of the PR when the ticket
+    Merge Queue, Merging and Ready (#999), and gray for the others. It is the status of the PR when the ticket
     has an open PR on a loaded board, else the status of the ticket. With more than one such PR,
-    the first of this order counts: waits for a person, blocked, active, in review, merge stages,
+    the first of this order counts: waits for a person, blocked, active, in review, merge stages, Ready,
     others. The worker of a row is the best one of the issue and its linked PRs, from the windows
     snapshot, through the same index as the worker badge of the board cards
     (`server/worker-index.mts`). The icons are painted again on each windows push. Done rows and
@@ -682,6 +686,7 @@ and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popu
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
 and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Merging" column, #690; a board whose option is still named "Staging" shows that name, #795).
+`web/src/column-tint.test.mts` tests the tint of the column backgrounds (#999).
 `web/src/view-menu.test.mts` tests the display dropdown and the page around it, and `web/src/server-load.test.mts` the load (#962).
 `web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `web/src/markdown.test.mts` tests the Markdown of the transcript messages and its safety (#949).

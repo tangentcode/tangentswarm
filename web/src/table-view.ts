@@ -6,7 +6,7 @@
 import { boardKeyOf, boardTag, columnOfStatus, columnOrder, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { WINDOW_PREFIX, isInteractive, windowKey } from '../server/worker-index.mts';
 import { bestWorker, ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
-import { effectiveStatus, statusTone, type Tone } from './status-tone.ts';
+import { effectiveStatus, statusTone, toneAttr, type Tone } from './status-tone.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { fmtStamp } from './display-tz.ts';
 import { labelClass, labelHtml, mergeLabels } from './label-pill.ts';
@@ -1011,7 +1011,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
     const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue, w)).join('');
-    return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}" data-ci="${i}">${marks}</td>`;
+    return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}"${toneAttr(col)} data-ci="${i}">${marks}</td>`;
   }).join('');
   const href = safeUrl(r.url);
   // One ID cell (#638): the board tag and the number. The tooltip names the board and repo.
@@ -1135,7 +1135,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
         : !soloed ? 'Ctrl-click (long-press on a phone) to add this column to the focus'
         : soloKeys.size > 1 ? 'Long-press or Ctrl-click to take it out of the focus, Escape to end the focus'
         : 'Long-press, Ctrl-click or Escape to end the focus');
-    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}"${toneAttr(c)} data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
@@ -1166,7 +1166,7 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr" data-tone="active"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft" data-tone="active"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
-  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Triage, Discuss, Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
+  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Triage, Discuss, Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging, Ready <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events; \u23f3 time since the ticket was created</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column, and more labels to add their columns · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
