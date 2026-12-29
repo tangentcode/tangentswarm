@@ -26,6 +26,7 @@ import { createWhyCache } from './why-cache.ts';
 import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { fromLegacy, nextTab, pickTab, toggleState, transcriptQuery } from './view-tabs.ts';
+import { markdownHtml } from './markdown.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
 import { wireLongPress } from './long-press.ts';
@@ -387,7 +388,7 @@ function entryHtml(e) {
   const time = fmtTs(e.ts);
   if (e.kind === 'user' || e.kind === 'assistant') {
     return `<div class="tmsg ${e.kind}"><div class="tmeta">${e.kind === 'user' ? 'User' : 'Claude'}${time ? ` · ${esc(time)}` : ''}</div>`
-      + `<div class="ttext">${esc(e.text)}</div>${cut}</div>`;
+      + `<div class="ttext">${markdownHtml(e.text)}</div>${cut}</div>`;
   }
   let summary;
   if (e.kind === 'tool_use') {
