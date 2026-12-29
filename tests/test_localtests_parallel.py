@@ -13,7 +13,9 @@ Edge cases (AGENTS.md classes):
     as before (tests/test_local_wait_clock.py).
   4 concurrent callers (class 2): mna and mna-diagram never run at once
     (test_mna_and_mna_diagram_never_run_together); the mna session cleanup keeps the
-    sessions of a sibling group (test_clear_sessions_keeps_a_sibling_groups_session).
+    sessions of a sibling group (test_clear_sessions_keeps_a_sibling_groups_session); two
+    test runs on one host never end each other's children, since every tag here is new
+    (#997, test_two_end_all_calls_at_once_leave_each_others_children_alone).
 """
 import json
 import os
@@ -24,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from runtags import new_tag
 from tangentswarm import localtests as L, testslot
 
 PTW = 'tangentcode/platform'
@@ -329,10 +332,12 @@ def tagged_child(tmp_path, tag):
 
 def test_end_all_ends_the_run_tag_and_every_group_tag(tmp_path):
     """Edge case 3: the run tag (a record before #803) and each group tag are ended."""
-    pids = [tagged_child(tmp_path, t) for t in ('R1', 'R1-vitest', 'R1-mna')]
-    other = tagged_child(tmp_path, 'R2-vitest')
+    run = new_tag('R1')
+    groups = [L.group_tag(run, n) for n in ('vitest', 'mna')]
+    pids = [tagged_child(tmp_path, t) for t in (run, *groups)]
+    other = tagged_child(tmp_path, L.group_tag(new_tag('R2'), 'vitest'))
     try:
-        killed, left = L.end_all({'run_tag': 'R1', 'group_tags': ['R1-vitest', 'R1-mna']})
+        killed, left = L.end_all({'run_tag': run, 'group_tags': groups})
         assert sorted(killed) == sorted(pids) and left == []
         assert not wait_dead(other, 0.2)
         assert L.end_all(None) == ([], []) and L.end_all({}) == ([], [])
@@ -340,14 +345,47 @@ def test_end_all_ends_the_run_tag_and_every_group_tag(tmp_path):
         reap(*pids, other)
 
 
+def test_two_end_all_calls_at_once_leave_each_others_children_alone(tmp_path):
+    """tangentswarm #997: two test runs on one host use the same tag name at the same time.
+    Each end_all ends only the children of its own run."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    states, pids = [], []
+    try:
+        for _ in range(2):
+            run = new_tag('R1')
+            groups = [L.group_tag(run, n) for n in ('vitest', 'mna')]
+            states.append({'run_tag': run, 'group_tags': groups})
+            pids.append([])
+            for t in (run, *groups):
+                pids[-1].append(tagged_child(tmp_path, t))
+        idle = tagged_child(tmp_path, new_tag('R1'))  # a third run, which ends nothing
+        pids.append([idle])
+        both = threading.Barrier(2, timeout=10)
+
+        def end(st):
+            both.wait()
+            return L.end_all(st)
+        with ThreadPoolExecutor(2) as ex:
+            ends = list(ex.map(end, states))
+        assert [(sorted(killed), left) for killed, left in ends] == [(sorted(p), []) for p in pids[:2]]
+        assert not wait_dead(idle, 0.2)
+    finally:
+        reap(*(p for run in pids for p in run))
+
+
+R3 = new_tag('R3')
+R3_GROUPS = [L.group_tag(R3, n) for n in ('vitest', 'rs')]
+
+
 def rec(**kw):
     return dict({'repo': PTW, 'pr': 7, 'head': H, 'status': 'running', 'pid': 12345,
-                 'started': int(time.time()), 'run_tag': 'R3', 'group_tags': ['R3-vitest', 'R3-rs']}, **kw)
+                 'started': int(time.time()), 'run_tag': R3, 'group_tags': list(R3_GROUPS)}, **kw)
 
 
 def test_a_dead_runner_ends_every_group(monkeypatch, tmp_path):
     monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
-    pids = [tagged_child(tmp_path, t) for t in ('R3-vitest', 'R3-rs')]
+    pids = [tagged_child(tmp_path, t) for t in R3_GROUPS]
     try:
         L.write_state(PTW, H, rec())
         assert L.verdict(PTW, H)[0] == 'error'
@@ -358,7 +396,7 @@ def test_a_dead_runner_ends_every_group(monkeypatch, tmp_path):
 
 def test_cancel_ends_every_group(monkeypatch, tmp_path):
     monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
-    pids = [tagged_child(tmp_path, t) for t in ('R3-vitest', 'R3-rs')]
+    pids = [tagged_child(tmp_path, t) for t in R3_GROUPS]
     try:
         L.write_state(PTW, H, rec())
         assert L.cancel(PTW, H, 'test')['status'] == L.CANCELED
@@ -372,7 +410,7 @@ def test_a_timed_out_run_ends_every_group(cfg, monkeypatch, tmp_path):
     limit = L.timeout_s()
     monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
     monkeypatch.setattr(os, 'getpgid', lambda pid: (_ for _ in ()).throw(ProcessLookupError()))
-    pids = [tagged_child(tmp_path, t) for t in ('R3-vitest', 'R3-rs')]
+    pids = [tagged_child(tmp_path, t) for t in R3_GROUPS]
     try:
         L.write_state(PTW, H, rec(started=1000))
         assert L.verdict(PTW, H, now=1000 + limit + 1)[0] == 'fail'
@@ -425,7 +463,8 @@ def test_clear_sessions_keeps_a_sibling_groups_session(tmp_path):
     script = tmp_path / 'detach.py'
     script.write_text(DETACH)
     pids = {}
-    for name, tag in (('sib', 'R4-mna'), ('old', 'R0-mna')):
+    sib = L.group_tag(new_tag('R4'), 'mna')
+    for name, tag in (('sib', sib), ('old', L.group_tag(new_tag('R0'), 'mna'))):
         tmp = target / f'tmp/home-{name}/sessions/{name}/tmp'
         tmp.mkdir(parents=True)
         pidfile = tmp_path / f'{name}.pid'
@@ -436,7 +475,7 @@ def test_clear_sessions_keeps_a_sibling_groups_session(tmp_path):
             time.sleep(0.02)
         pids[name] = int(pidfile.read_text())
     try:
-        killed, left = L.clear_sessions(str(target), keep=['R4-mna'])
+        killed, left = L.clear_sessions(str(target), keep=[sib])
         assert killed == [pids['old']] and left == []
         assert not wait_dead(pids['sib'], 0.2)
     finally:
@@ -496,7 +535,7 @@ def test_a_canceled_group_starts_no_command(tmp_path):
     cancel = threading.Event()
     cancel.set()
     res = L._run_group(Group('vitest', ['touch', str(mark)]), ['touch', str(mark)], dict(os.environ),
-                       tmp_path, tmp_path / 'out', [], 1, 'R5-vitest', cancel)
+                       tmp_path, tmp_path / 'out', [], 1, L.group_tag(new_tag('R5'), 'vitest'), cancel)
     assert isinstance(res['exc'], L.GroupCanceled) and not mark.exists()
 
 
@@ -506,16 +545,17 @@ def test_stop_groups_ends_a_command_started_just_after_the_cancel(tmp_path):
     import subprocess
     import threading
     cancel = threading.Event()
+    tag = L.group_tag(new_tag('R6'), 'vitest')
     pidfile = tmp_path / 'late.pid'
     code = f"import os, pathlib, time; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
 
     def late():
         cancel.wait(5)  # it is past its check when the cancel comes
-        subprocess.run([sys.executable, '-c', code], env=dict(os.environ, **{L.RUN_TAG: 'R6-vitest'}))
+        subprocess.run([sys.executable, '-c', code], env=dict(os.environ, **{L.RUN_TAG: tag}))
     th = threading.Thread(target=late, daemon=True)
     th.start()
     try:
-        assert L.stop_groups([(th, 'R6-vitest')], cancel, limit=10) == []
+        assert L.stop_groups([(th, tag)], cancel, limit=10) == []
         assert not th.is_alive()
         assert not pidfile.exists() or wait_dead(int(pidfile.read_text()), 0.5)
     finally:
