@@ -365,6 +365,36 @@ def test_a_file_that_can_be_visible_ui_still_needs_screenshots_834(path):
     assert 'no image' in body_problem(NO_UI_PATHS + [path], 'body with no image')
 
 
+# platform #1380 (tangentswarm #938): its files under web/, and the other fs client modules.
+PR_1380_PATHS = ['web/js/fs/WebDavFs.mts', 'web/js/fs/direct-upload.mts', 'web/js/fs/direct-upload.test.mts']
+
+
+@pytest.mark.parametrize('path', PR_1380_PATHS + [f'web/js/fs/{m}.mts' for m in (
+    'ElectronFs', 'IFs', 'IFileSystem', 'anim-clerk', 'autosave-pref', 'draft-file', 'mn-live',
+    'outline-file-ops', 'outline-format', 'remote-fs', 'save-as')])
+def test_an_fs_client_module_needs_no_screenshots_938(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns([path])
+
+
+def test_pr_1380_needs_no_screenshots_938():
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    paths = PR_1380_PATHS + ['api/tcode/fs_direct.py', 'ref/api.md', 'tools/mna/ops.json']
+    assert not ns(paths) and 'no image' not in (body_problem(paths, 'body with no image') or '')
+
+
+@pytest.mark.parametrize('path', [
+    'web/js/fs/ui-file-list.mts', 'web/js/fs/vc-status-view.mts', 'web/js/fs/vc-plugin.mts',
+    'web/js/fs/save-conflict.mts', 'web/js/fs/autosave-sidecar.mts',  # each draws a dialog
+    'web/js/fs/storage-usage.mts', 'web/js/fs/load-error.mts', 'web/js/fs/fs-ext-gsd.mts',
+    'web/js/fs/new-module.mts',                                       # not read by hand yet
+    'web/js/fs/WebDavFs.css', 'web/js/WebDavFs.mts', 'web/js/fs/ui/WebDavFs.mts',
+])
+def test_a_ui_or_unknown_fs_file_still_needs_screenshots_938(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert ns([path]) and ns(PR_1380_PATHS + [path])
+
+
 def test_body_problem_waives_a_pr_with_no_visible_ui_834():
     from tangentswarm.gatechecks import body_problem
     assert 'no image' not in (body_problem(NO_UI_PATHS, 'body with no image') or '')
