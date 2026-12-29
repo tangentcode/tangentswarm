@@ -759,6 +759,21 @@ JWT access token against the issuer's JWKS, which it finds through
 `introspection_url` is set. It also accepts tokens from `swarm auth token issue`
 (`accept_local_tokens`).
 
+An issuer where anyone can sign up needs an allowlist. `allowed_subjects` names the accounts
+that may connect, as values of the token's `subject_claim`. A token of any other account gets
+`401`, and the log names the account. When the issuer cannot mint `tangentswarm:*` scopes,
+`granted_scopes` gives them to every allowed account, and the token's own scopes are not
+used. `granted_scopes` without `allowed_subjects`, or an empty allowlist, stops the start.
+Clients ask the issuer for the scopes in `scopes_supported` of the metadata, so
+`advertised_scopes` must be scopes that the issuer knows. The allowlist does not apply to
+tokens from `swarm auth token issue`; `accept_local_tokens: false` refuses those.
+
+`deploy/swarm-mcp-oauth.service` uses this with `https://auth.minavo.app`, so that a connector
+signs in with a Minavo login and no approval code. The issuer must list the resource URL
+(`https://swarm.tangentcode.com/mcp/tmux`) in its `OAUTH_AUDIENCES`, or it answers
+`invalid_target`. Set that first. Its access tokens last one hour, and this server does not
+ask the issuer about revocation: after a logout, a token can work until it expires.
+
 **Builtin mode.** A small authorization server runs in the same process (the SDK's
 `OAuthAuthorizationServerProvider`) and keeps its state in
 `~/.local/state/tangentswarm/auth.db` (mode 0600). It supports:
@@ -791,6 +806,10 @@ override the file, and CLI flags override both.
 | `audience` | `TANGENTSWARM_AUTH_AUDIENCE` / `--audience` | resource_url |
 | `jwks_url`, `jwks_file` | `TANGENTSWARM_AUTH_JWKS_URL`, `..._JWKS_FILE` | discovered |
 | `required_scopes` | `TANGENTSWARM_AUTH_REQUIRED_SCOPES` | `tangentswarm:read` |
+| `allowed_subjects` | `TANGENTSWARM_AUTH_ALLOWED_SUBJECTS` | unset: any account of the issuer |
+| `subject_claim` | `TANGENTSWARM_AUTH_SUBJECT_CLAIM` | `sub` |
+| `granted_scopes` | `TANGENTSWARM_AUTH_GRANTED_SCOPES` | unset: the token's scopes |
+| `advertised_scopes` | `TANGENTSWARM_AUTH_ADVERTISED_SCOPES` | `required_scopes`; none with `granted_scopes` |
 | `introspection_url` | `TANGENTSWARM_AUTH_INTROSPECTION_URL` | unset |
 | `introspection_client_id` / `_secret` | `..._INTROSPECTION_CLIENT_ID` / `..._CLIENT_SECRET` (or `..._CLIENT_SECRET_FILE`) | unset |
 | `accept_local_tokens` | `TANGENTSWARM_AUTH_ACCEPT_LOCAL_TOKENS` | true |

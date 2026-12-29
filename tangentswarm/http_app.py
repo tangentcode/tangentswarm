@@ -113,6 +113,13 @@ def build_http_app(profile: HttpProfile, host='127.0.0.1', port=8765, path='/mcp
     security = TransportSecuritySettings(enable_dns_rebinding_protection=True,
                                          allowed_hosts=allowed_hosts, allowed_origins=allowed_origins)
     app = server.streamable_http_app(streamable_http_path=path, host=host, transport_security=security)
+    if cfg.mode == 'external' and (cfg.granted_scopes is not None or cfg.advertised_scopes is not None):
+        # The SDK advertises required_scopes. An issuer that does not know them refuses a
+        # client that asks for them, so this route goes in front of the SDK's.
+        from mcp.server.auth.routes import create_protected_resource_routes
+        app.router.routes[0:0] = create_protected_resource_routes(
+            resource_url=settings.resource_server_url, authorization_servers=[settings.issuer_url],
+            scopes_supported=cfg.advertised_scopes or None)
     if provider is not None:
         # /token (adds client_credentials, delegating other grants to the SDK) and /login
         app.router.routes[0:0] = A.make_extra_routes(provider)
