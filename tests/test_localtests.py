@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from runtags import new_tag
 from tangentswarm import config, localtests as L
 
 PTW, MNV, TS = 'tangentcode/platform', 'tangentcode/minavo.app', 'tangentcode/tangentswarm'
@@ -1131,9 +1132,10 @@ def test_a_timed_out_run_has_its_tagged_processes_killed(cfg, monkeypatch, tmp_p
     limit = L.timeout_s()
     monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
     monkeypatch.setattr(os, 'getpgid', lambda pid: (_ for _ in ()).throw(ProcessLookupError()))
-    pid = tagged_child(tmp_path, 'tagT')
+    tag = new_tag('tagT')
+    pid = tagged_child(tmp_path, tag)
     try:
-        L.write_state(PTW, H, rec(status='running', pid=12345, started=1000, run_tag='tagT'))
+        L.write_state(PTW, H, rec(status='running', pid=12345, started=1000, run_tag=tag))
         kind, st = L.verdict(PTW, H, now=1000 + limit + 1)
         assert kind == 'fail' and st['timed_out']
         assert wait_dead(pid, 0.5)
@@ -1143,10 +1145,11 @@ def test_a_timed_out_run_has_its_tagged_processes_killed(cfg, monkeypatch, tmp_p
 
 def test_a_dead_runner_has_its_tagged_processes_killed(monkeypatch, tmp_path):
     monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
-    pid = tagged_child(tmp_path, 'tagD')
-    other = tagged_child(tmp_path, 'tagOther')  # another run's process
+    tag = new_tag('tagD')
+    pid = tagged_child(tmp_path, tag)
+    other = tagged_child(tmp_path, new_tag('tagOther'))  # another run's process
     try:
-        L.write_state(PTW, H, rec(status='running', pid=12345, started=int(time.time()), run_tag='tagD'))
+        L.write_state(PTW, H, rec(status='running', pid=12345, started=int(time.time()), run_tag=tag))
         assert L.verdict(PTW, H)[0] == 'error'
         assert wait_dead(pid, 0.5) and not wait_dead(other, 0.2)
     finally:
