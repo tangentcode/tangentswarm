@@ -117,6 +117,83 @@ def test_which_answer_decides(case):
     assert bool(C.close_answer(pr_node(comments, issue), PLAT, 7)) is want
 
 
+# -- a later question that asks only who does the close (tangentswarm #991) ------------------------
+
+LATER = """I did not close #1447 or label #1408. Both are still open, and #1408 has no `blocked` label.
+
+`AGENTS.md` says to do labels and similar GitHub actions through `minbot`, never as Michal. `minbot` cannot run in this session: sudo fails with "no new privileges". The `gh` login here is Michal's account, so I did not use it.
+
+I confirmed that the answer is on the PR and is from minbot. PR #1447 has 0 changed files, so there is nothing to build or push.
+
+Minbot or the coordinator must do these steps, in this order:
+1. Add the `blocked` label to #1408. Do this first, so that the swarm does not start a new worker when the PR closes.
+2. Close #1447 with no merge.
+3. Close #1408 later, when a report on #1366 shows the "Slot wait" column for each suite. The timer starts again at 8:00 AM ET, but a run starts only if main has new merges.
+
+I did not call handoff. It marks the PR ready, and an empty merge would close #1408 too early because of the "Fixes #1408" line. **The Stop hook must not hand off this PR either.**
+
+Nothing of mine is running, and the worktree is clean.
+
+If you want me to do steps 1 and 2 from here, I must use Michal's `gh` login. Do you want me to add the `blocked` label to issue #1408 and close PR #1447 without merging, as Michal's account?"""
+
+
+def asked(text, n=NEW, at=300):
+    """The comment as questioncard posts it."""
+    from tangentswarm import questioncard
+    return said(questioncard.body(stophook.QUESTION_MARK, n, text, {'title': 'Should we build it?'}, [ISSUE]), at=at)
+
+
+@pytest.mark.parametrize('text, want', [
+    (LATER, True),
+    ('Who closes #1447?', True), ('I cannot close #1447 without merging: gh is not allowed here.', True),
+    ("I can't close this PR. Do you want me to do it with your login?", True),
+    ('Can you close #1447, or should I close it with my gh login?', True),
+    ('Who closes this PR?\nOptions:\nA. Minbot closes it without merging.\nB. I close it with the gh login.', True),
+    ('Who closes this PR?\nOptions:\nA. Minbot closes it.\nB. Keep the PR and build it.', False),
+    ('Who closes this PR?\nOptions:\n1. Minbot closes it.\n2. Build it.', False),
+    ('Should I close #1447 without merging?', False), ('Who closes #1408?', False), ('I cannot close #1408.', False),
+    ('Should I close #1447 with the gh login, or build it?', False),
+    ('Do you still want me to close #1447 with the gh login?', False),
+    ('I did not close #1447. The answer is wrong: the script is in the repo. Who closes it?', False),
+    ('I cannot close #1447. The PR needs a code change.', False),
+    ('I cannot close #1447. Which color must the button have?', False),
+    ('I did not close #1447. #1447 should not be closed.', False),
+    ('The tests pass.', False), ('', False),
+    # Codex on PR #992: an ask with no "?"
+    ('I cannot close #1447. Please confirm whether we should build it instead.', False),
+    ('I cannot close #1447. Tell me which color the button must have.', False),
+    ('I cannot close #1447. Let me know what comes next.', False),
+    ('I cannot close #1447. I need your decision on the port.', False),
+    ('I cannot close #1447. We should port the script to this repo.', False),
+    ('I cannot close #1447. I recommend a smaller script.', False),
+    ('I cannot close #1447. I am not sure that the column is there.', False),
+    ('I cannot close #1447.\nPlease confirm whether\nwe should build it.', False),
+    ('I cannot close #1447. My question is "should we build it?"', False),
+    ('I cannot close #1447. `Which color is right?`', False),
+    ('Who closes #1447, and which color is right?', False),
+    ('Who closes #1447 and what must the account page show?', False),
+    ('I cannot close #1447. Please close it with the owner account.', True),
+    ('I cannot close #1447. I recommend that minbot closes it.', True),
+    ('Which color is right.\n' + 'The log line is long.\n' * 900 + 'Who closes #1447?', False),  # the post cuts it
+    ('Who closes this PR?\nOptions:\nA. Minbot closes it.\nB. I close it with the gh login.\nMy pick: A.', True)])
+def test_a_question_that_asks_only_who_closes_it(text, want):
+    assert C.asks_who(asked(text)['body'], PLAT, NEW) is want
+
+
+@pytest.mark.parametrize('more, want', [
+    ([asked(LATER)], True), ([asked(LATER), asked('Who closes #1447?', at=60)], True),
+    ([asked('Should I build option C?')], False),
+    ([asked('I cannot close #1447. Please confirm whether we should build it instead.')], False),
+    ([asked('Should I build option C?', at=400), asked(LATER)], False),
+    ([asked(LATER), said('Answer from minbot: build it here.', at=60)], False)],
+    ids=['1447', 'two of them', 'a real question', 'an ask with no question mark', 'a real question before it', 'a newer answer'])
+@pytest.mark.parametrize('where', ['the PR', 'the issue'])
+def test_a_later_question_and_the_close_answer(more, want, where):
+    first = [question(NEW), said(ANSWER2)]
+    node = pr_node(first + more) if where == 'the PR' else pr_node(first, more)
+    assert bool(C.close_answer(node, PLAT, NEW)) is want
+
+
 # -- the Stop hook -------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -300,6 +377,134 @@ def test_a_cloud_worker_that_ended_is_closed_too(monkeypatch):
     monkeypatch.setattr(stophook, 'find_pr', lambda g, branch: (7, 'ITEM7', board.IN_PROGRESS, True))
     stophook.hand_off_remote('feat', g=g, sh=calls.append, outcome=outcome)
     assert calls[0] == CLOSE_ARGV and outcome == {'state': 'closed'} and g.moves == []
+
+
+# -- the sweep of the parked PRs: the state matrix (tangentswarm #991) ----------------------------
+
+class Parked:
+    """Platform PR #7 on the board with no live worker, as #1447 was."""
+
+    def __init__(self, col=board.NEEDS_INPUT, comments=None, node=None, busy=False, now=None):
+        self.head, self.calls, self.busy = 'h' * 40, [], busy
+        self.pr = pr_node([question(7), said(CLOSE7), asked('I cannot close #7. Who closes it?', 7)]
+                          if comments is None else comments, head=self.head, **(node or {}))
+        self.r = Rig([snap_node(7, col, branch='feat', closes=[ISSUE])])
+        self.snap = _snap(self.r)
+        self.r.w.g['gql'] = lambda q, **v: {'repository': {'pullRequest': self.pr}} if q == C.CLOSE_Q else \
+            {'node': {'fieldValueByName': {'name': now or col}}}
+
+    def sh(self, argv):
+        self.calls.append(argv)
+        if argv == CLOSE_ARGV:
+            self.pr['state'] = 'CLOSED'
+        return ''
+
+    def sweep(self, sh=None, **kw):
+        return C.sweep_prs(self.r.w.g, self.snap, sh=sh or self.sh, sleep=lambda s: None,
+                           worker=lambda c: (lambda: self.busy, 'platform.feat'), **kw)
+
+
+SWEEP = {  # the world -> is the PR closed
+    'Needs Input': (dict(), True),
+    'In Progress': (dict(col=board.IN_PROGRESS), True),
+    'Auto Review': (dict(col=board.AUTO_REVIEW), True),
+    'Blocked': (dict(col=board.BLOCKED), False),
+    'Human Review': (dict(col=board.HUMAN_REVIEW), False),
+    'Ready': (dict(col=board.READY), False),
+    'it left for Blocked': (dict(now=board.BLOCKED), False),
+    'a live worker': (dict(busy=True), False),
+    'no answer': (dict(comments=[question(7)]), False),
+    'a real question': (dict(comments=[said(CLOSE7), question(7, at=60)]), False),
+    'an ask with no question mark': (dict(comments=[said(CLOSE7), asked(
+        'I cannot close #7. Please confirm whether we should build it instead.', 7, at=60)]), False),
+    'changed files': (dict(node=dict(changed=1)), False),
+    'a commit of its own': (dict(node=dict(commits=2)), False),
+}
+
+
+@pytest.mark.parametrize('case', SWEEP)
+def test_the_sweep_of_a_parked_pr(case):
+    spec, closed = SWEEP[case]
+    w = Parked(**spec)
+    lines = w.sweep()
+    assert (CLOSE_ARGV in w.calls) is closed and bool(lines) is closed and READY not in w.calls
+    before = len(w.calls)
+    w.sweep()  # the snapshot is old now: no second close and no second comment
+    assert len(w.calls) == before
+
+
+def test_a_push_after_the_snapshot_stops_the_sweep():
+    w = Parked()
+    w.pr['headRefOid'] = 'b' * 40
+    assert w.sweep() == [] and w.calls == []
+
+
+@pytest.mark.parametrize('error, tries', [(RuntimeError('HTTP 502'), 1), (gqlmeter.RateLimited('API rate limit exceeded'), 4)])
+def test_a_failed_close_is_a_line_and_the_next_sweep_closes_it(error, tries):
+    w, tried = Parked(), []
+
+    def fail(argv):
+        tried.append(argv)
+        raise error
+    lines = w.sweep(sh=fail)
+    assert len(tried) == tries and len(lines) == 1 and 'failed' in lines[0] and w.pr['state'] == 'OPEN'
+    assert 'Closed the pull request' in w.sweep()[0] and w.calls[0] == CLOSE_ARGV
+
+
+def test_a_dry_sweep_closes_nothing():
+    w = Parked()
+    assert 'would close it' in w.sweep(dry=True)[0] and w.calls == []
+
+
+def test_a_handoff_of_the_parked_worker_after_the_answer_wins():
+    eventdb.log_event('mcp', source='mcp', action='handoff', actor='platform.feat')
+    w = Parked()
+    assert w.sweep() == [] and w.calls == []
+
+
+def test_a_stop_and_the_sweep_at_the_same_time_close_it_once():
+    import threading
+    w, inside, results = Parked(), threading.Event(), []
+
+    def slow(argv):
+        inside.set()
+        time.sleep(0.05)
+        return w.sh(argv)
+    t = threading.Thread(target=lambda: results.append(w.sweep(sh=slow)))
+    t.start()
+    assert inside.wait(10)
+    C.honor(w.r.w.g, PLAT, 7, 'ITEM7', w.head, w.sh, lambda t: t, sleep=lambda s: None)
+    t.join(10)
+    assert w.calls.count(CLOSE_ARGV) == 1 and len(w.calls) == 2 and results[0]
+
+
+@pytest.mark.parametrize('live, flying, closed', [(False, False, True), (True, False, False), (False, True, False)],
+                         ids=['parked', 'live', 'a request in the spool'])
+def test_the_watchdog_closes_the_pr_of_a_parked_worker(live, flying, closed, monkeypatch):
+    """The real worker test, through Watchdog.once's pass."""
+    from tangentswarm import parking, spool, sweep, tick
+    w = Parked()
+    row = dict(session='s', cwd='/ver/platform.feat', at='2026-12-29T10:46:00Z')
+    monkeypatch.setattr(parking, 'find_of_pr', lambda **kw: row)
+    monkeypatch.setattr(sweep, 'live_set', lambda: {('platform', 'feat')} if live else set())
+    monkeypatch.setattr(sweep, 'waiting_test', lambda: lambda c: False)
+    monkeypatch.setattr(spool, 'in_flight', lambda ops=(): [dict(op='report', pr=7, repo=None)] if flying else [])
+    monkeypatch.setattr(tick, 'sh', lambda argv, check=False: w.sh(argv))
+    lines = w.r.w.close_pass(w.snap)
+    assert (CLOSE_ARGV in w.calls) is closed and bool(lines) is closed
+
+
+def test_the_hourly_sweep_runs_the_close_pass(monkeypatch):
+    w, ran = Parked(), []
+    monkeypatch.setattr(w.r.w, 'close_pass', lambda snap: ran.append(snap) or [])
+    for name in ('needs_input_pass', 'selfparked_pass', 'promote_pass', 'hung_pass', 'slot_pass', 'reap_pass', 'codex_pass',
+                 'sweep_pass', 'colsweep_pass', 'runs_pass', 'sanity_tick', 'sitting_tick', 'autosit_tick'):
+        monkeypatch.setattr(w.r.w, name, lambda *a: [])
+    from tangentswarm import boardcache
+    monkeypatch.setattr(boardcache, 'snapshot', lambda *a, **kw: w.snap)
+    w.r.w.once(T0)
+    w.r.w.once(T0 + WD.SWEEP_EVERY / 2)
+    assert ran == [w.snap]
 
 
 # -- the issue: the state matrix ------------------------------------------------------------------

@@ -1288,7 +1288,10 @@ An answer "close without merging" is carried out (`tangentswarm/closeanswer.py`,
 A platform worker can stop with only the Start commit in its PR and no done report. When the newest
 answer of the human or of the board owner bot says to close that PR without merging, the Stop hook
 closes it. It does not mark the PR ready, and it does not move the card to Auto Review. A question
-that is newer than the answer stops this. When the same answer keeps the issue open ("keep #1408
+that is newer than the answer stops this. But a question that asks only who does the close, or says
+that the worker cannot do it, does not stop it (tangentswarm #991). A question that also has another
+choice, or that doubts the answer, does. A parked worker does not stop again, so the hourly sweep of
+the watchdog also closes such a PR when it has no live worker and no worker on its way. When the same answer keeps the issue open ("keep #1408
 open", "hold #1408"), the issue goes from Active to Discuss, never to Backlog, so the launcher opens
 no new PR. When the answer names an open blocker ("blocked by #1415", "until #1415 is merged"), the
 issue gets the "Blocked by" link and the `blocked` label, and goes to Blocked. An answer that asks

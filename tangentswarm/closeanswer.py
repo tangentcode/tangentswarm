@@ -7,7 +7,10 @@ and the launcher opened a second empty PR (#1447) for work that is outside the r
 
   the PR      honor(): a worker stopped with no done report, its PR has only the Start commit, and
               the newest answer after the newest question says to close it without merging. The
-              swarm closes the PR. It is never marked ready.
+              swarm closes the PR. It is never marked ready. A later question that asks only who
+              does that close does not cancel the answer (asks_who, tangentswarm #991).
+  parked      sweep_prs(): the watchdog does the same for each PR with no live worker. No Stop comes
+              for a parked worker (platform #1447).
   the issue   kept(): the answer that closes the PR also keeps the issue open ("keep #1408 open",
               "hold #1408"). When the PR is closed, the issue goes from Active to a hold column,
               never to Backlog, where the launcher would start it again. kept.settle (the close
@@ -27,7 +30,7 @@ import re
 import time
 from datetime import datetime
 
-from . import board, stacked
+from . import board, localcfg, stacked
 
 CLOSE_MARK = '<!-- swarm-closed-by-answer -->'
 CLOSE_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT)  # another column: held, or a person's move
@@ -68,6 +71,34 @@ _BLOCKER_RES = [re.compile(p.replace('REF', f'(?P<ref>{_REF})'), re.I) for p in 
     r'\bblocked\s+(?:by|on)\s*:?\s+(?:(?:issue|PR|ticket)\s+)?REF',
     r'\buntil\s+(?:(?:issue|PR|ticket)\s+)?REF\s+(?:(?:is|has|gets)\s+)?(?:closed|closes|merged|merges|landed|lands|done|fixed|ships|shipped)\b')]
 
+# tangentswarm #991: a worker question that asks only who does the close (asks_who).
+_ASKED_RE = re.compile(r'\*\*The (?:question|blocker):\*\*(.*)', re.S)  # questioncard.body
+_ACT_RE = re.compile(r'\bclos(?:e|es|ed|ing|ure)\b(?P<what>.*)|\bdo(?:es)?\s+(?:it|this|that|so|these|them|steps?)\b', re.I)
+_BOTS = rf'(?:minbot|swarmbot|methbot|{localcfg.HUMAN_RE}|(?:the\s+)?(?:swarm|coordinator|owner\s+bot))'
+_WHO_RE = re.compile(rf"\bwho\b|\b(?:account|log-?in|credentials?|by\s+hand)\b|\b{_BOTS}(?:\b|['\u2019]s\b)"
+                     r"|\b(?:can|could|will|would|must|should)\s+(?:you|somebody|someone)\b", re.I)
+_CANNOT_RE = re.compile(r"(?:\b(?:can\s?not|could\s+not|did\s+not|may\s+not|must\s+not|(?:not\s+able|unable|not\s+allowed|no\s+permission)\s+to)"
+                        r"|\b(?:can|could|did)n['\u2019]t)\s+(?:\w+\s+){0,3}?clos(?:e|ing)\b(?P<what>.*)", re.I)
+# Another choice than who does it, in a question or an option.
+_OTHER_RE = re.compile(r'\b(?:build|keep|leave|re-?open|instead|still|anyway|rather|really|implement|fix|write|change|port|split|'
+                       r'move|rework|new|another|wait|hold\s+off|hand\s*-?\s*off|ready|start|continue|go\s+on|not)\b|n[\'\u2019]t\b', re.I)
+# The worker doubts the answer, or has news that the answer did not know.
+_DOUBT_RE = re.compile(
+    r"\bdisagree|\b(?:wrong|mistaken?|reconsider|turns?\s+out|no\s+longer|new\s+(?:finding|fact|information))\b"
+    r"|\b(?:should|must|need)\s*(?:not|n['\u2019]t)\s+be\s+closed\b|(?<!\bI )\bdo(?:\s+not|n['\u2019]t)\s+close\b"
+    r"|\b(?:should|must)\s+(?:stay|remain|be\s+kept)\s+open\b|\b(?:keep|build|finish|merge)\s+(?:this|the)\s+(?:PR|pull\s+request)\b"
+    r"|\b(?:needs?|requires?)\s+(?:a\s+|some\s+)?(?:code|fix|change|work)\b|\b(?:I|my)\s+(?:pick|recommend|prefer|suggest)\b.{0,40}\b(?:build|keep|merge)\b", re.I)
+# A wish or a proposal with no "?" (questioncard.ASK_RE has the other asks): "we should build it".
+_WISH_RE = re.compile(r"\b(?:please|tell\s+(?:me|us)|instead|alternatively|better|you\s+(?:want|prefer|decide|choose|say)|your\s+\w+)\b"
+                      r"|\b(?:propose|suggest|recommend|prefer|would\s+like|wants?\s+to|decision|decide|confirm|approval|unclear|not\s+sure)\b"
+                      r"|\b(?:I|we|it|this|(?:this|the)\s+PR)\s+(?:should|could|would|might|need|needs|want)\b(?!\s+not\b)", re.I)
+_NEXT_ASK_RE = re.compile(r"(?:,|;|\band\b)\s*(?=(?:also\s+)?(?:which|what|how|why|where|when|whether|if|is|are|do|does|should|can|could|may|must|will)\b)", re.I)
+_PICKED_RE = re.compile(r'\W*(?:options?|(?:my\s+(?:pick|choice|recommendation)(?:\s+is)?|I\s+(?:pick|recommend|prefer|suggest))'
+                        r'(?:\W+(?:option\s+)?[a-h1-9])?)\W*', re.I)
+_OPTION_RE = re.compile(r'^\s*(?:[-*+]\s+)?[*_(]*(?:option\s+)?[a-h][.):]', re.I)
+_NUMBERED_RE = re.compile(r'^\s*(?:[-*+]\s+)?[*_(]*(?:option\s+)?\d[.):]', re.I)
+_CHOICES_RE = re.compile(r'\boptions?\b', re.I)
+
 
 def _target(m, repo):
     """(repo, number) of the reference match m, in a comment on repo (AGENTS.md class 4). A short
@@ -107,6 +138,49 @@ def closes(text, repo, n):
             elif not (_IF_RE.search(clause[:m.start()]) or _ONLY_RE.match(clause[m.end():].lstrip(' ,('))):
                 said = True
     return False if denied else True if said else None
+
+
+def asks_who(body, repo, n):
+    """True when the Needs Input comment body asks only who carries out the close of PR repo#n, or
+    says only that its worker cannot do it (tangentswarm #991, platform #1447). A question with
+    another choice, a doubt or an unclear part is a real question: False. So is an ask with no "?"."""
+    from . import questioncard
+    m = _ASKED_RE.search(body or '')
+    asked = [re.sub(r'^\s*(?:>\s?)+', '', l) for l in (m.group(1) if m else body or '').splitlines() if l.lstrip().startswith('>')]
+    text = re.sub(r'[*`]', '', '\n'.join(asked))
+    # every word counts here, a quoted one too: an ask that is not read must not be lost
+    clauses = [' '.join(c.split()) for c in _CLAUSE_RE.split(text) if c.strip()]
+
+    def this_pr(m):
+        what = m.groupdict().get('what') or ''
+        refs = [_target(r, repo) for r in _REF_RE.finditer(what)]
+        return not refs or (repo.lower(), int(n)) in refs or bool(_THIS_PR_RE.search(what))
+
+    def who_only(part):
+        return bool(_WHO_RE.search(part)) and not _OTHER_RE.search(re.sub(_NO_MERGE, ' ', part, flags=re.I))
+
+    def asks(c):
+        return '?' in c or bool(questioncard.ASK_RE.search(c) or _WISH_RE.search(c))
+    if questioncard.CUT in asked or any(_DOUBT_RE.search(c) for c in clauses):  # CUT: a part was not posted
+        return False
+    cannot = any(this_pr(m) for c in _clauses('\n'.join(asked)) for m in _CANNOT_RE.finditer(c))
+    choices = bool(_CHOICES_RE.search(text))  # else a numbered list is a list of steps
+    options = [l for l in asked if _OPTION_RE.match(l) or (choices and _NUMBERED_RE.match(l))]
+    if choices and not options or not all(who_only(o) for o in options):
+        return False
+    # Codex on PR #992: each clause that asks must be about who does the close, with or without a "?"
+    asking = [c for c in clauses if asks(c) and not (options and _PICKED_RE.fullmatch(c))]
+    for q in asking:
+        first, *others = re.split(r'\bor\b', re.sub(_NO_MERGE, ' ', q, flags=re.I))
+        if _OTHER_RE.search(first) or not all(who_only(o) for o in others):
+            return False
+        if not (cannot or _WHO_RE.search(q)):
+            return False
+        for part in _NEXT_ASK_RE.split(q):  # "who closes it, and which color is right?"
+            act = _ACT_RE.search(part)
+            if (asks(part) or _NEXT_ASK_RE.match(f', {part}')) and not (act and this_pr(act)):
+                return False
+    return bool(asking) or cannot
 
 
 def keeps_open(text, repo, issue):
@@ -157,7 +231,7 @@ def read(gql, repo, n):
 
 def answers(pr, repo, n):
     """(answers, asked) of the read pr of PR repo#n: its answers, oldest first, and the time of its
-    newest Needs Input question ('' for none). An answer is {at, text, first, who, url}. first: it
+    newest Needs Input question that can cancel an answer ('' for none; asks_who). An answer is {at, text, first, who, url}. first: it
     starts with "Answer". text also has the words of the option that a short answer picks. On an
     issue of the PR only an answer to a question of this PR, or one that names this PR, counts."""
     from .shotswaiver import _ASKED_ON_RE, _names_pr, _option, _pick
@@ -174,7 +248,7 @@ def answers(pr, repo, n):
                 question = body
                 head = _ASKED_ON_RE.search(body)  # its first line names its PR; its text can name others
                 mine = where is None or _names_pr(head.group(0) if head else body, repo, n, where)
-                asked = max(asked, at) if mine else asked
+                asked = max(asked, at) if mine and not asks_who(body, repo, n) else asked
                 continue
             if not answer_said(c, repo) or worker_status(body) or not (mine or _names_pr(body, repo, n, where)):
                 continue
@@ -307,14 +381,22 @@ def reported_done(n, since, tree=None):
         "event='mcp' AND action='handoff' AND actor=? AND received>=?", (tree, since)))
 
 
-def honor(g, repo, n, item, head, sh, say, dry=False, sleep=time.sleep, tree=None):
+def honor(g, repo, n, item, head, sh, say, dry=False, sleep=time.sleep, tree=None, busy=None):
     """The worker of PR repo#n stopped at head with no done report. When the newest answer says to
     close the PR without merging and the PR has only its Start commit, close it. Returns the line to
     log (then there is no handoff), or None. A failed read or close raises, so the next Stop or the
     pane watcher tries again; the PR is not marked ready.
 
     Codex on PR #989: every reason for the close is read again before each retry after a rate limit
-    (ghretry.Stale when one is gone), not only the column: a push or a newer answer stops it."""
+    (ghretry.Stale when one is gone), not only the column: a push or a newer answer stops it.
+    busy (the sweep): called last; true when a worker is there or on its way, so its Stop decides.
+    One lock per PR: a Stop and the sweep do not both close it and comment."""
+    from . import alerts
+    with alerts.once_lock(f'close-answer:{repo}#{n}'):
+        return _honor(g, repo, n, item, head, sh, say, dry, sleep, tree, busy)
+
+
+def _honor(g, repo, n, item, head, sh, say, dry, sleep, tree, busy):
     from . import advance, agent_report, ghretry
 
     def due():
@@ -329,6 +411,8 @@ def honor(g, repo, n, item, head, sh, say, dry=False, sleep=time.sleep, tree=Non
             return None
         if pr.get('state') == 'OPEN' and board.item_column(g, item) not in CLOSE_COLS:
             return None  # the handoff handles a held card and a card that a person moved
+        if busy and busy():
+            return None
         return pr.get('state'), a
 
     now = ghretry.retry(due, sleep)
@@ -349,3 +433,41 @@ def honor(g, repo, n, item, head, sh, say, dry=False, sleep=time.sleep, tree=Non
         note = f' The comment failed: {type(e).__name__}: {str(e)[:120]}.'
     return say(f"#{n} head {head[:7]} has only its Start commit, and {a['who']} answered to close it without "
                f"merging. Closed the pull request; not marked ready.{note}")
+
+
+def _worker(c):
+    """(busy, tree) of PR card c: busy(), true when a worker or a request of it is there or on its
+    way; tree, the name of its worktree folder (reported_done)."""
+    from . import selfparked, stophook, sweep
+    ops = selfparked.Ops(None)
+    row = ops.row(c)
+    tree = row and row.get('cwd') or f"{board._name(c['repo'])}.{stophook.branch_slug(c['branch'])}"
+    return lambda: bool(sweep.busy_now(c) or ops.in_flight(c, row)), tree.rstrip('/').rsplit('/', 1)[-1]
+
+
+def sweep_prs(g, snap, dry=False, sh=None, worker=_worker, sleep=time.sleep):
+    """tangentswarm #991: close each open platform PR that an answer closes and that no Stop will
+    see again: its worker is parked or gone. A live worker is left to its Stop. The snapshot only
+    names the PRs; honor() reads each one again. Returns the lines to log."""
+    from . import alerts, boardcache, ghretry, tick
+    sh = sh or (lambda argv: tick.sh(argv, check=True))
+    out = []
+    for it, c in boardcache.open_prs(snap):
+        if boardcache.col(it) not in CLOSE_COLS:
+            continue
+        n, repo = c['number'], boardcache.REPO
+        try:
+            busy, tree = worker(dict(repo=repo, n=n, branch=c.get('headRefName') or '', issues=[]))
+            line = honor(g, repo, n, it['id'], c.get('headRefOid') or '', sh, lambda t: t, dry, sleep, tree, busy)
+        except ghretry.Stale:
+            continue  # it changed during a backoff: the next pass looks again
+        except Exception as e:
+            out.append(f'#{n}: the close-without-merging check failed: {type(e).__name__}: {str(e)[:160]}')
+            if ghretry._limited(e):
+                break  # the other reads fail too
+            continue
+        if line:
+            out.append(line)
+            if not dry:
+                alerts.record('sweep', line, pr=n)
+    return out

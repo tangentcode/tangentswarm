@@ -27,7 +27,9 @@ An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBo
 Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog, but a plan
 issue that only groups child issues stays (tangentswarm #982, umbrella.py); a Done
 PR that is not merged into main leaves Done (open or merged elsewhere: In Progress; closed
-without a merge: Canceled). The column sweep (tangentswarm.colsweep, #265) puts every board's
+without a merge: Canceled); a PR with only its Start commit that an answer closes without
+merging, and that has no live worker, is closed (tangentswarm #991, closeanswer.sweep_prs).
+The column sweep (tangentswarm.colsweep, #265) puts every board's
 cards that sit in a wrong column (an issue in Parked or Done, a PR in Discuss) in a valid one. A merged PR is on main when its merge commit is on main, never
 by its head: a squash merge leaves the head off main (tangentswarm #213).
 The sanity check (tangentswarm.sanity, #43) runs at startup, on a board change (a webhook
@@ -494,7 +496,8 @@ class Watchdog:
             def colsweep(t):
                 seen.extend(self.colsweep_pass(t) or [])
                 return seen
-            ok = self.step('sweep', self.sweep_pass, snap, now)
+            ok = self.step('close-answers', self.close_pass, snap)
+            ok = self.step('sweep', self.sweep_pass, snap, now) and ok
             if self.step('colsweep', colsweep, now) and ok:
                 self.ran('sweep', now, seen)
         if now - self.last_runs >= RUNS_EVERY:
@@ -812,6 +815,11 @@ class Watchdog:
                        f"merge commit {(merge or '-')[:8]} is not on main")
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
+
+    def close_pass(self, snap):
+        """tangentswarm #991: the PRs that an answer closes without merging and that no Stop sees again."""
+        from . import closeanswer
+        return closeanswer.sweep_prs(self.g, snap, self.dry)
 
     def issue_to(self, c, b, to):
         """The move of kept.settle and closeanswer: issue card c of board b, from the column of its last read."""
