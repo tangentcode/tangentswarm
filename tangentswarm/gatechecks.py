@@ -66,7 +66,8 @@ SHOTS_RULE = ("Screenshots in the PR body must be absolute https URLs that rende
 # short: all worker jobs go in one relay of at most slots.FEEDBACK_MAX characters.
 NO_UI_RULE = ("A PR with no visible UI changes needs no screenshots: the gate waives them by file path "
               "(gatechecks.needs_screenshots). If it still asks and no user can see a change, add no "
-              "image: ask for the waiver as a question that names the files.")
+              "image: ask for the waiver as a question that names the files. A waiver holds for every "
+              "later head of the PR: do not ask again.")
 # Methodology #88 / tangentswarm #64: a verification worker wrote into the human's real staging
 # tree (methodology #87). Every brief that sends a worker to staging carries this rule.
 SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a throwaway user or a "
@@ -342,11 +343,21 @@ def needs_screenshots(paths, body=''):
                and (p.startswith('web/') or UI_EXT_RE.search(p)) for p in paths)
 
 
-def check_images(body, repo, exists):
+def check_images(body, repo, exists, pr=None):
     """(ok, why) for condition 7a. exists(path) -> bool says if a file is on swarm-shots.
-    Only user-attachments and swarm-shots URLs pass; no URL is fetched (tangentswarm #190)."""
+    Only user-attachments and swarm-shots URLs pass; no URL is fetched (tangentswarm #190).
+    tangentswarm #938: a body with no image passes when Michal or the board's owner bot waived
+    the screenshots of this PR, on this head or an older one (shotswaiver). A waiver never
+    passes an image on an outside host. pr: hr-gate's PR read. hr-gate calls this with no pr,
+    so it is found in the caller's frame (body_pr)."""
     urls = image_urls(body)
     if not urls:
+        pr = pr if pr is not None else body_pr(body)
+        if pr and pr.get('number'):
+            from . import shotswaiver
+            who = shotswaiver.waiver(repo, pr['number'], pr)
+            if who:
+                return True, f'screenshots waived for this PR by {who} (tangentswarm #938)'
         return False, 'no image in body'
     bad = []
     for u in urls:
@@ -541,15 +552,29 @@ def caller_pr(comments, depth=4):
     """The PR read whose comments list IS comments (the same object), from a caller's local
     "pr" (hr-gate's _evaluate and evaluate), or None. hr-gate lives in ~/bin and passes only
     the comments; the identity test means no other dict is ever taken for it."""
-    import sys
     if comments is None:
         return None
-    f = sys._getframe(2)
+    return _frame_pr(lambda pr, v: ((pr.get('comments') or {}).get('nodes')) is comments, depth)
+
+
+def body_pr(body, depth=4):
+    """The PR read whose body check_images got (tangentswarm #938), or None: the local "pr" of
+    the caller whose local "body" IS body (hr-gate's _evaluate cuts the brief section out of
+    pr["body"], so the PR's own text can be another string)."""
+    if body is None:
+        return None
+    return _frame_pr(lambda pr, v: v.get('body') is body, depth)
+
+
+def _frame_pr(is_it, depth):
+    """The local dict "pr" of the nearest frame above the caller's caller with is_it(pr, locals)."""
+    import sys
+    f = sys._getframe(3)
     for _ in range(depth):
         if f is None:
             break
         pr = f.f_locals.get('pr')
-        if isinstance(pr, dict) and ((pr.get('comments') or {}).get('nodes')) is comments:
+        if isinstance(pr, dict) and is_it(pr, f.f_locals):
             return pr
         f = f.f_back
     return None

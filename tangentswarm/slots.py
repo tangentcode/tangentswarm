@@ -713,17 +713,30 @@ def revive_reason(text):
     return 'shots' if 'needs screenshots before Human Review' in (text or '') else 'rework'
 
 
-def rework_open(rw, pr, head):
+def shots_waived(n):
+    """True when the screenshots of platform PR n are waived (shotswaiver). A failed read is
+    False: the worker keeps running and the next pass reads again."""
+    if not n:
+        return False
+    from . import shotswaiver
+    try:
+        return bool(shotswaiver.waiver(REPO, n))
+    except Exception:
+        return False
+
+
+def rework_open(rw, pr, head, n=None):
     """Why a rework Claude whose PR is in Ready must keep running, or None (park it).
     MethBot 2026-11-15 3:35 AM ET: #519's worker added the screenshots to the body (no new
     head) and stayed in a rework slot, so rework=3/3 held #516 with NEEDS_WORKER.
-      - revived for the screenshot job: it runs until the body has an image;
+      - revived for the screenshot job: it runs until the body has an image, or until Michal
+        or the owner bot waived the screenshots of the PR (tangentswarm #938);
       - revived for anything else: the card is back in Ready, so the reason is gone."""
     if not rw:
         return None
     if (rw.get('reason') or revive_reason(rw.get('feedback'))) == 'shots':
         from .gatechecks import image_urls
-        if not image_urls(pr.get('body') or ''):
+        if not image_urls(pr.get('body') or '') and not shots_waived(n):
             return 'its PR body has no screenshot yet'
     return None
 
@@ -753,7 +766,7 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
             continue
         head = (prs.get(n) or {}).get('head') or ''
         rw = st['rework'].get(str(n))
-        keep = rework_open(rw, prs.get(n) or {}, head)
+        keep = rework_open(rw, prs.get(n) or {}, head, n)
         if keep:
             out(f"park: #{n} is in rework and {keep}: it keeps running")
             continue

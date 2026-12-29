@@ -1067,7 +1067,11 @@ Only files under `web/` and UI source files under `app/` can count. Of those, th
 - protocol, server client and cache modules (`*-protocol.mts`, `*-api.mts`, `*-cache.mts`).
 
 Every other file there counts, and one such file is enough to need screenshots. The PR body never
-waives 7a. A path cannot show that a change to a general module (for example
+waives 7a. A comment does (tangentswarm #938): when Michal or the board's owner bot says on the PR,
+or in the answer on the issue it closes, that the screenshots are waived, 7a passes on that head and
+on every later head of the PR (`tangentswarm/shotswaiver.py`). The newest decision wins, so "do not
+waive the screenshots" or "please add screenshots" ends the waiver. A waiver never passes an image on
+an outside host. A path cannot show that a change to a general module (for example
 `web/tc/Xoxo.mts`) is not visible. Then the worker asks for the waiver as a question and does
 not make a screenshot only for the gate. Workers get this as `gatechecks.NO_UI_RULE`, in the brief
 and in the screenshot relay. Reviewers get it from the review guidelines in `AGENTS.md`.
