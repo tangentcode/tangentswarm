@@ -1,6 +1,9 @@
 """tangentswarm #916: a git fetch that loses a ref-lock race to another worktree of the same clone
 runs again. Real git with a local origin (no network). The race is a real lock file on
 refs/remotes/origin/main; the fake sleep plays the other fetch that ends and drops its lock."""
+import os
+import shlex
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -100,7 +103,9 @@ def clone(tmp_path, monkeypatch):
         c.slept.append(s)
         if len(c.slept) == c.free_after:
             lock.unlink()
-    monkeypatch.setattr(fetchretry.time, 'sleep', sleep)
+    # Only the name in fetchretry, never the global time.sleep: subprocess polls with that one while
+    # it waits for a git with a timeout, and each poll would count as a retry wait (tangentswarm #933).
+    monkeypatch.setattr(fetchretry, 'time', SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(watchdog, 'PLATFORM_GIT', path)
     return c
 
@@ -132,6 +137,26 @@ SITES = [by_launcher, by_p6launch, by_worktrees, by_localtests, by_stophook]
 
 @pytest.mark.parametrize('site', SITES)
 def test_a_shared_clone_fetch_wins_after_the_other_fetch_ends(clone, site):
+    site(clone)
+    assert git(clone.path, 'rev-parse', 'origin/main') == clone.new
+    assert clone.slept == [fetchretry.WAITS[0]]
+
+
+@pytest.fixture
+def late_git(tmp_path, monkeypatch):
+    """A git on PATH that closes its output first and exits later, as a loaded host can do.
+    subprocess.run(timeout=...) then polls for the exit with time.sleep."""
+    real, bin_dir = shutil.which('git'), tmp_path / 'late-bin'
+    bin_dir.mkdir()
+    script = bin_dir / 'git'
+    script.write_text(f'#!/bin/sh\n{shlex.quote(real)} "$@"\nrc=$?\nexec >&- 2>&-\nsleep 0.1\nexit $rc\n')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', str(bin_dir), prepend=os.pathsep)
+
+
+@pytest.mark.parametrize('site', SITES)
+def test_the_exit_polls_of_subprocess_are_not_retry_waits(clone, late_git, site):
+    """tangentswarm #933: the fake sleep was the global time.sleep, so it also took these polls."""
     site(clone)
     assert git(clone.path, 'rev-parse', 'origin/main') == clone.new
     assert clone.slept == [fetchretry.WAITS[0]]
