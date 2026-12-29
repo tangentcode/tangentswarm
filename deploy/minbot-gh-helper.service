@@ -1,0 +1,33 @@
+# minbot-gh-helper: one long-lived process that serves read-only `gh api` calls as
+# tangentcode-minbot (tangentswarm #969). A SYSTEM unit that runs as minbot. The socket starts it.
+# ExecStart runs a ROOT-OWNED copy: this process holds the App credentials, so it must never run
+# code that memnar can change (not flow-live). Install: docs/gh-helper.md (needs root).
+[Unit]
+Description=Persistent minbot GitHub read helper (tangentswarm #969)
+Requires=minbot-gh-helper.socket
+After=network-online.target minbot-gh-helper.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=minbot
+Group=minbot
+WorkingDirectory=/
+Environment=LANG=C.UTF-8
+ExecStart=/opt/minbot/venv/bin/python3 -I /opt/minbot/helper/ghhelper.py --allow-user memnar
+Restart=on-failure
+RestartSec=1
+# mixed: SIGTERM goes only to the helper, so its running gh reads can end
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/minbot
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0

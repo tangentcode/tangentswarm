@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -IS
+# gh shim (tangentswarm #969): read-only `gh api` calls go to the tangentcode-minbot App, everything
+# else to the real gh. Install with ghclient.py beside it: docs/gh-helper.md.
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ghclient
+ghclient.main()
