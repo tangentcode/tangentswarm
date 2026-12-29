@@ -1892,7 +1892,7 @@ report or `MERGE-READY`.
 - The run starts when a PR passes every other check. The PR waits in Ready. A done report moves
   the card there. One suite runs at a time, in its own user unit. At its end it queues a Ready sweep.
 - Pass: the sweep merges. The merge holds a lock and reads `main` again. When `main` moved, the
-  suite runs again.
+  suite runs again. Then it reads the card and every merge blocker again, right before the merge.
 - Fail: the PR goes back to In Progress with the end of the log. When the deploy says that `main`
   itself fails, the PR only waits.
 - A run that hangs, breaks or dies is started again, `SWARM_MERGE_SUITE_TRIES` (2) times. Then the

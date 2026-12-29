@@ -23,9 +23,12 @@ When main moved since, the suite runs again.
               red    the suite failed: rework for the worker, as red CI is (#531)
               judge  the run hung or broke TRIES times: a person or a bot must look
   merging   the merge itself runs in this block. It holds one lock, and reads main and the result
-            again under it: two merges can never both use a result of the same main.
+            again under it: two merges can never both use a result of the same main. The wait for
+            the lock and the read of main take time, so the caller then reads the card and the PR
+            again, and checks every merge blocker, right before the merge.
   start     one run in its own transient user unit. One suite runs at a time.
-  run       the run. At its end it queues the board's Ready sweep, which merges the PR, sends it
+  run       the run. Each start has its own id, and a runner whose id is not in the record any more
+            was replaced: it changes nothing. At its end it queues the board's Ready sweep, which merges the PR, sends it
             back with the log, or starts the next PR's run. The periodic sweep is the fallback.
 
 Cost, from the deploy units of 2026-12-29: about 7 CPU minutes on one core and 0.9 GB at the peak.
@@ -42,6 +45,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from . import deploy, fetchretry
@@ -236,7 +240,7 @@ def start(repo, n, head, main, run=None, now=None):
             return f"no suite started for {_key(repo, n)}: {other} runs"
         old = d.get(_key(repo, n)) or {}
         same = old.get('head') == head and old.get('main') == main
-        rec = {'head': head, 'main': main, 'status': 'queued', 'at': now,
+        rec = {'head': head, 'main': main, 'status': 'queued', 'at': now, 'run': uuid.uuid4().hex,
                'tries': (int(old.get('tries') or 0) if same else 0) + 1}
         d[_key(repo, n)] = rec
     live = deploy.live_path()
@@ -248,10 +252,13 @@ def start(repo, n, head, main, run=None, now=None):
     rc, out = (run or deploy.run_cmd)(
         ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}', f'--working-directory={live}',
          *(f'--setenv={k}={v}' for k, v in sorted(env.items())),
-         sys.executable, '-m', 'tangentswarm.mergesuite', 'run', '--repo', repo, '--pr', str(int(n)), '--head', head],
+         sys.executable, '-m', 'tangentswarm.mergesuite', 'run', '--repo', repo, '--pr', str(int(n)), '--head', head,
+         '--run', rec['run']],
         timeout=60)
     if rc:
-        _save(repo, n, dict(rec, status='error', detail=f"the unit did not start: {out[-200:]}"))
+        with _store() as d:  # a systemd-run that timed out can have started the unit: its record stays
+            if d.get(_key(repo, n)) == rec:
+                d[_key(repo, n)] = dict(rec, status='error', detail=f"the unit did not start: {out[-200:]}")
         return f"the suite of {_key(repo, n)} did not start: {out[-200:]}"
     return f"suite of {_key(repo, n)} at {head[:8]} started (unit {unit})"
 
@@ -284,29 +291,34 @@ def merged_commit(d, n, head):
     return commit, main, ''
 
 
-def run(repo, n, head, d=None, wake=None, sleep=time.sleep):
+def run(repo, n, head, d=None, wake=None, sleep=time.sleep, run_id=None):
     """Run the suite for PR n at head, record the result and wake the Ready sweep. Returns the
-    record, or None when another run holds the run lock."""
+    record, or None when another run holds the run lock or replaced this one. run_id: the id
+    that start() gave this run (None: a run by hand)."""
     for left in range(LOCK_TRIES, 0, -1):  # a look of running() holds the lock for a moment
         with _flock('merge-suite.run.lock', block=False) as free:
             if free:
-                rec = _run(repo, n, head, d)
+                rec = _run(repo, n, head, d, run_id)
                 break
         if left == 1:
             return None
         sleep(1)
+    if rec is None:
+        return None
     (wake or wake_sweep)(repo)  # after the run lock is free: the sweep may start the next run
     return rec
 
 
-def _run(repo, n, head, d):
-    """The run, under the run lock. Returns the record."""
-    old = load().get(_key(repo, n)) or {}
-    if old.get('status') == 'queued' and old.get('head') != head:
-        return old  # a late unit of an older head: the record is for a newer run
-    rec = {'head': head, 'main': old.get('main') if old.get('head') == head else None, 'status': 'running',
-           'at': time.time(), 'tries': int(old.get('tries') or 1) if old.get('head') == head else 1}
-    _save(repo, n, rec)
+def _run(repo, n, head, d, run_id=None):
+    """The run, under the run lock. Returns the record, or None when a newer start replaced it."""
+    with _store() as recs:  # the claim: one lock for the look and the write (start() holds it too)
+        old = recs.get(_key(repo, n)) or {}
+        if run_id and (old.get('run') != run_id or old.get('status') != 'queued'):
+            return None  # late: a newer start has the record, whatever its state is now
+        rec = {'head': head, 'main': old.get('main') if old.get('head') == head else None, 'status': 'running',
+               'at': time.time(), 'run': run_id,
+               'tries': int(old.get('tries') or 1) if old.get('head') == head else 1}
+        recs[_key(repo, n)] = rec
     d = d or deploy.Deploy(head, n, scratch=deploy.state_dir() / 'merge-suite-test')
     out = ''
     try:
@@ -349,6 +361,7 @@ def main(argv=None):
     ap.add_argument('--repo', default=deploy.REPO)
     ap.add_argument('--pr', type=int)
     ap.add_argument('--head')
+    ap.add_argument('--run', help='the id that start() gave this run')
     a = ap.parse_args(argv)
     if a.cmd == 'status':
         for key, r in sorted(load().items()):
@@ -358,7 +371,7 @@ def main(argv=None):
     if not a.pr or not SHA_RE.match(a.head or ''):
         ap.error('--pr and the full --head sha are needed')
     from . import board, readysweep  # noqa: F401  loaded now: a deploy can change the code on disk
-    rec = run(a.repo, a.pr, a.head)
+    rec = run(a.repo, a.pr, a.head, run_id=a.run)
     print(json.dumps(rec))
     return 0 if rec and rec.get('status') == 'pass' else 1
 

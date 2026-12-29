@@ -497,16 +497,13 @@ class P6Merge:
             if self.trigger in RESOLVE_TRIGGERS and self.resolve_addressed(pr):
                 pr, why = self.verify()  # the resolves changed the threads: read it all again
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
-            elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \
-                and pr.get('baseRefName') == self.base()
+            elsewhere = self.merged_here(pr)
             if not elsewhere and self.held():
                 # tangentswarm #356: Michal merges this repo's PRs by hand; his merge event
                 # comes back here as 'merged' (elsewhere) and runs the cleanup
                 why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; {localcfg.HUMAN} merges by hand"] + why
             if why and not elsewhere:
-                if self.trigger == 'done' and only_waits(pr, self.head, why, self.repo):
-                    return self.hold(pr, why)  # tangentswarm #270: it only waits for review
-                return self.refuse(why)
+                return self.stopped(pr, why)
             if elsewhere:
                 self.note(f"{self.repo}#{self.n} was already merged at {self.head[:8]}: cleanup only")
             else:
@@ -514,21 +511,43 @@ class P6Merge:
                 kind, why, _ = mergesuite.problem(self.repo, self.n, self.head)  # tangentswarm #977
                 if kind:
                     return self.to_ready(why) if kind == 'wait' else self.refuse([why])
+                late, why = [], None
                 with mergesuite.merging(self.repo, self.n, self.head) as moved:  # until main has the merge
-                    if moved:
-                        return self.to_ready(moved)
-                    try:
-                        self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
-                                 '--match-head-commit', self.head])
-                    except Exception as e:
-                        return self.refuse([f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}"])
-                    why = self.confirm_merged()
+                    if mergesuite.applies(self.repo):
+                        # Codex on PR #980: the lock and the read of main took time, so every
+                        # blocker is read again: a new `blocked` label or thread moves no sha
+                        pr, late = self.verify()
+                        if self.merged_here(pr):  # the Ready sweep merged it while this run waited
+                            moved, late = None, []
+                    if not moved and not late and not self.merged_here(pr):
+                        try:
+                            self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
+                                     '--match-head-commit', self.head])
+                        except Exception as e:
+                            return self.refuse([f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}"])
+                        why = self.confirm_merged()
+                if late:
+                    return self.stopped(pr, late)
+                if moved:
+                    return self.to_ready(moved)
                 if why:  # Codex on PR #90: a merge queue only queues it; no cleanup until GitHub merged it
                     return self.refuse([why])
                 self.note(f"merged {self.repo}#{self.n} at {self.head[:8]}")
             st.mark(once)
         self.after_merge(pr)
         return {'merged': True, 'pr': self.n, 'repo': self.repo, 'head': self.head, 'notes': self.notes}
+
+    def merged_here(self, pr):
+        """True when PR read pr is merged at this run's head into the board's base."""
+        return (pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head
+                and pr.get('baseRefName') == self.base())
+
+    def stopped(self, pr, why):
+        """The result of a run with the reasons why: a done report that only waits for review is
+        held (tangentswarm #270), anything else is refused."""
+        if self.trigger == 'done' and only_waits(pr, self.head, why, self.repo):
+            return self.hold(pr, why)
+        return self.refuse(why)
 
     def verify(self):
         """(pr, [reasons]): a fresh read; GitHub's UNKNOWN mergeable is read again."""
@@ -747,11 +766,17 @@ class P6Merge:
     def to_ready(self, why):
         """tangentswarm #977: every check passes, and only the deploy's test suite has no result
         yet. The PR goes to Ready with its staged record, as the MinBot pass does it; from there
-        the Ready sweep reads the result, and merges the PR or sends it back. The card is read
-        fresh right before the move. A card in another column (Human Review, Needs Input, ...) is
+        the Ready sweep reads the result, and merges the PR or sends it back. The blockers and
+        then the card are read fresh right before the move (the suite check took time). A card in another column (Human Review, Needs Input, ...) is
         there on purpose: it is not moved, and the reason goes out as an exception."""
         from . import eventdb, readymerge, readywake
         b = board.for_repo(self.repo)
+        pr, late = self.verify()
+        if self.merged_here(pr):  # the Ready sweep merged it meanwhile: its merge event cleans up
+            return {'merged': False, 'waiting': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
+                    'notes': self.notes, 'why': 'it was merged meanwhile; the merge event does the cleanup'}
+        if late:
+            return self.stopped(pr, late)
         try:
             card = board.pr_card(self.gql, self.repo, self.n, b)
             if not card or not card['item'] or card['state'] != 'OPEN' or card['head'] != self.head:

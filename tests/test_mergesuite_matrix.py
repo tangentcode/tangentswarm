@@ -129,6 +129,44 @@ def test_main_that_moves_between_the_check_and_the_merge_stops_the_merge(gate, m
     assert res['state'] == 'refused' and 'main moved' in res['why'] and m.wait and not w.merges()
 
 
+def while_waiting(monkeypatch, change):
+    """change() runs during the read of main under the merge lock (the second read of a run)."""
+    calls = []
+
+    def main_sha(run=None):
+        calls.append(1)
+        if len(calls) == 2:
+            change()
+        return MAIN
+    monkeypatch.setattr(M, 'main_sha', main_sha)
+
+
+THREAD = {'id': 'T', 'isResolved': False, 'isOutdated': False, 'comments': {'nodes': []}}
+
+
+@pytest.mark.parametrize('kw, why', [
+    (dict(labels={'nodes': [{'name': 'blocked'}]}), 'blocked'),
+    (dict(reviewThreads={'pageInfo': {}, 'nodes': [THREAD]}), 'unresolved review thread'),
+    (dict(isDraft=True), 'draft'), (dict(headRefOid=H2), 'the head'), (dict(state='CLOSED'), 'closed'),
+    (dict(mergeable='CONFLICTING'), 'conflicts'), (None, board.NEEDS_INPUT)])
+def test_a_blocker_that_comes_during_the_wait_for_the_lock_stops_the_ready_merge(gate, monkeypatch, kw, why):
+    """Codex on PR #980: neither the head nor main moves, so the suite still passes."""
+    w = World([ready()], repo=TS)
+    w.m(7).run()
+    finish()
+
+    def change():
+        if kw is None:
+            w.ex.cols[7] = board.NEEDS_INPUT
+        else:
+            w.prs[7] = dict(w.prs[7], **kw)
+    while_waiting(monkeypatch, change)
+    m = w.m(7)
+    res = m.run()
+    assert res['state'] == 'refused' and why in res['why'] and m.wait
+    assert not w.merges() and w.ex.moves == []
+
+
 def test_a_new_head_needs_its_own_run(gate):
     w = World([ready()], repo=TS)
     w.m(7).run()
@@ -226,11 +264,37 @@ def test_a_second_runner_leaves_the_first_ones_record_alone(gate):
     assert list(M.load()) == [f'{TS}#7'] and M.running() is None
 
 
-def test_a_late_unit_of_an_old_head_never_replaces_the_new_run(gate):
-    M.start(TS, 7, H2, MAIN)
+@pytest.mark.parametrize('newer', [H2, H1])  # a new head, and a new run of the same head
+@pytest.mark.parametrize('state', ['queued', 'pass', 'fail', 'error'])
+def test_a_late_unit_never_replaces_a_newer_run_in_any_state(gate, state, newer):
+    """Codex on PR #980: the unit of the first run starts after START_GRACE, when a newer run
+    has the record, also when that run is finished."""
+    M.start(TS, 7, H1, MAIN, now=1000.0)
+    late = M.load()[f'{TS}#7']['run']
+    M.start(TS, 7, newer, MAIN)
+    rec = dict(M.load()[f'{TS}#7'], status=state)
+    assert rec['run'] != late
+    M._save(TS, 7, rec)
     d = Suite(H1)
-    M.run(TS, 7, H1, d=d)
-    assert d.tested == [] and M.load()[f'{TS}#7']['head'] == H2
+    assert M.run(TS, 7, H1, d=d, run_id=late) is None
+    assert d.tested == [] and M.load()[f'{TS}#7'] == rec and gate.queued == []
+
+
+def test_the_unit_gets_the_id_of_its_run_and_the_same_unit_runs_once(gate):
+    argvs = []
+    M.start(TS, 7, H1, MAIN, run=lambda argv, timeout=None: argvs.append(argv) or (0, ''))
+    rid = argvs[0][argvs[0].index('--run') + 1]
+    assert M.run(TS, 7, H1, d=Suite(H1), run_id=rid)['status'] == 'pass'
+    d = Suite(H1)
+    assert M.run(TS, 7, H1, d=d, run_id=rid) is None and d.tested == []
+
+
+def test_a_start_that_times_out_keeps_the_result_of_the_unit_it_started(gate):
+    def slow(argv, timeout=None):
+        M.run(TS, 7, H1, d=Suite(H1), run_id=argv[argv.index('--run') + 1])
+        return 124, 'timed out'
+    M.start(TS, 7, H1, MAIN, run=slow)
+    assert M.result(TS, 7, H1, MAIN)[0] == 'pass'
 
 
 def test_a_human_review_pr_merges_only_with_its_approval_and_the_suite(gate):
@@ -313,6 +377,57 @@ def test_a_done_report_merges_after_a_pass_and_is_refused_after_a_failure(gate):
     assert not res['merged'] and 'test_no_string' in res['why'] and w.merges() == []
     M._save(TS, 90, {'head': HEAD, 'main': MAIN, 'status': 'pass', 'at': 1})
     assert w.run()['merged'] and len(w.merges()) == 1
+
+
+def passed(n=90):
+    M._save(TS, n, {'head': HEAD, 'main': MAIN, 'status': 'pass', 'at': 1})
+
+
+@pytest.mark.parametrize('kw, why', [
+    (dict(labels={'nodes': [{'name': 'blocked'}]}), 'blocked'),
+    (dict(reviewThreads={'nodes': [THREAD]}), 'unresolved review thread'),
+    (dict(headRefOid=H2), 'the PR head is')])
+@pytest.mark.parametrize('suite', ['pass', 'none'])  # the merge itself, and the move to Ready
+def test_a_blocker_that_comes_during_the_suite_check_stops_the_done_report(gate, monkeypatch, suite, kw, why):
+    monkeypatch.setattr(board, 'move_card', lambda *a, **k: pytest.fail('moved'))
+    w = P6World([full()])
+
+    def change():
+        w.prs = [dict(w.prs[-1], **kw)]
+    if suite == 'pass':
+        passed()
+        while_waiting(monkeypatch, change)
+    else:
+        monkeypatch.setattr(M, 'main_sha', lambda run=None: change() or MAIN)
+    res = w.run()
+    assert not res['merged'] and not res.get('waiting') and why in res['why'] and w.merges() == []
+
+
+@pytest.mark.parametrize('main', [MAIN, MAIN2])
+def test_a_pr_that_the_sweep_merged_during_the_wait_is_cleaned_up_with_no_second_merge(gate, monkeypatch, main):
+    w = P6World([full()])
+    passed()
+    seen = []
+
+    def main_sha(run=None):
+        seen.append(1)
+        if len(seen) == 1:
+            return MAIN
+        w.prs = [dict(w.prs[-1], state='MERGED')]
+        return main
+    monkeypatch.setattr(M, 'main_sha', main_sha)
+    assert w.run()['merged'] and w.merges() == [] and w.posts == [] and len(w.removed) == 1
+
+
+def test_a_pr_merged_before_the_move_to_ready_is_no_exception(gate, monkeypatch):
+    monkeypatch.setattr(board, 'move_card', lambda *a, **k: pytest.fail('moved'))
+    w = P6World([full()])
+
+    def main_sha(run=None):
+        w.prs = [dict(w.prs[-1], state='MERGED')]
+        return MAIN
+    monkeypatch.setattr(M, 'main_sha', main_sha)
+    assert w.run().get('waiting') and w.posts == []
 
 
 def test_a_merge_event_of_a_merged_pr_never_asks_for_the_suite(gate):
