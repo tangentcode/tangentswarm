@@ -15,15 +15,17 @@ Review and Staging are not reachable: the send-back acts only on an Auto Review 
 """
 import pytest
 
-from tangentswarm import board, boardflow, tslaunch, spool
+from tangentswarm import board, boardflow, parking, slots, sweep, tslaunch, spool
 from test_boardflow_matrix import node
 from test_boardflow_rework_matrix import CONFLICT, FULL, READY_HEAD, TS, World, det, B6
+from test_tslaunch_pr import BR, PRWorld
 
 AR, HR, RD, IP = board.AUTO_REVIEW, board.HUMAN_REVIEW, board.READY, board.IN_PROGRESS
 METH = 'tangentcode/methodology'
 LINK = {'closingIssuesReferences': {'nodes': [{'number': 900}]}}
 NONE = {'closingIssuesReferences': {'nodes': []}}
 REAL_QUEUE_PR = tslaunch.queue_pr
+REAL_HOLD_WAKE = parking.hold_wake
 
 
 def no_worker(w):
@@ -129,3 +131,101 @@ def test_a_manager_board_starts_no_worker(monkeypatch):
     monkeypatch.setattr(board, 'is_flow_repo', lambda repo: False)
     assert boardflow.start_rework_worker(w.adv, TS, 40, 'b40', 'h' * 40, 'closing', 'fix', 'why') is None
     assert w.launched == []
+
+
+# -- tangentswarm #942: the start is deferred by admission, and the relay is kept ----------------
+
+NOW = 1_800_000_000.0
+
+
+def sweep_card(repo=TS, n=40, branch=BR, col=IP):
+    old = NOW - 4 * sweep.IDLE_HOURS * 3600
+    return dict(board=B6.number, repo=repo, n=n, col=col, draft=True, branch=branch, head='h' * 40, url='u',
+                created=old, updated=old, reviews=1, mergeable='CONFLICTING', labels=set(), issues=[],
+                issue_labels=set())
+
+
+def sweep_picks(c):
+    return [r for _, r, _ in sweep.pick([c], set(), sweep.parked_test(st={}, windows={}),
+                                        sweep.waiting_test(st={}), NOW)]
+
+
+def run_spooled(w):
+    """The daemon runs the one tslaunch request in the spool, with the real held queue."""
+    req, = spool.in_flight(ops=('tslaunch',))
+    for p in spool.SPOOL.rglob('*.json'):
+        p.unlink()
+
+    def launcher(repo, n, title, **kw):
+        lz = w.pr_launcher(**kw)
+        lz._hold = None
+        return lz
+    return tslaunch.execute(req, launcher=launcher)
+
+
+def test_a_conflict_bounce_whose_start_is_deferred_starts_when_admission_clears(monkeypatch, tmp_path):
+    """jacobian-variety#250, rakesieve#4: bounced for a conflict, no worker, the start deferred."""
+    b = World(monkeypatch, [node(40, AR)], {(TS, 40): det(40, headRefName=BR, **CONFLICT, **LINK)}, take=False)
+    monkeypatch.setattr(tslaunch, 'queue_pr', REAL_QUEUE_PR)
+    monkeypatch.setattr(parking, 'hold_wake', REAL_HOLD_WAKE)
+    boardflow.board_pass(b.adv, B6)
+    assert [(m[0], m[2]) for m in b.moved] == [('I40', IP)] and parking.pending()[f'{TS}#40']['texts']
+
+    w = PRWorld(tmp_path, admit=(False, 'MemAvailable low'))
+    monkeypatch.setattr(tslaunch.p6cap, 'headroom', lambda **k: (1, 'room'))
+    first = None
+    for _ in range(2):  # class 5: deferred twice keeps one record, in its first place
+        assert 'MemAvailable low' in run_spooled(w)['deferred'] and w.starts == []
+        rec = tslaunch.held()[f'{TS}#40']
+        first = first or rec['at']
+        assert rec['kind'] == tslaunch.PR and rec['at'] == first and 'fails' not in rec
+        assert tslaunch.pr_launches() == {(TS, 40)}  # the sanity check: a queue, not a fault
+        assert sweep_picks(sweep_card()) == []       # its start waits: the sweep adds no second one
+        assert tslaunch.retry_held(live=0, out=lambda s: None) == ([f'{TS}#40'], 0)
+    w._admit = (True, 'room')
+    assert run_spooled(w)['ok'] and len(w.starts) == 1
+    assert 'conflicts with main' in open(w.starts[0][2]).read()
+    assert tslaunch.held() == {} and spool.in_flight(ops=('tslaunch',)) == []
+
+
+NO_CLAUDE = f'no live Claude in a {TS} worktree on branch {BR}'
+
+# (cell, column, relay kept, parked session, p6_worker's answer, start in the held queue) -> the sweep's rules
+KEPT_ROWS = [
+    ('kept relay, no worker: started', IP, True, False, (None, NO_CLAUDE), False, ['in-progress']),
+    ('no relay, no worker: started', IP, False, False, (None, NO_CLAUDE), False, ['in-progress']),
+    ('kept relay, no worker, the start is held', IP, True, False, (None, NO_CLAUDE), True, []),
+    ('kept relay, a parked session', IP, True, True, (None, NO_CLAUDE), False, []),
+    ('kept relay, a live Claude', IP, True, False, ({'pane': '%1'}, None), False, []),
+    ('kept relay, two Claudes', IP, True, False, (None, f'2 live Claudes on branch {BR}: a, b'), False, []),
+    ('kept relay, a Claude with no pane', IP, True, False,
+     (None, f'the Claude of branch {BR} (/v) has no agents pane'), False, []),
+    ('kept relay, the process read fails', IP, True, False, OSError('no /proc'), False, []),
+] + [(f'kept relay, no worker, in {col}: not picked', col, True, False, (None, NO_CLAUDE), False, [])
+     for col in board.COLUMNS if col != IP]
+
+
+@pytest.mark.parametrize('cell,col,kept,parked,worker,held,want', KEPT_ROWS, ids=[r[0] for r in KEPT_ROWS])
+def test_a_kept_relay_counts_only_while_a_worker_can_take_it(monkeypatch, cell, col, kept, parked, worker, held, want):
+    def p6_worker(repo, branch, *a, **kw):
+        if isinstance(worker, Exception):
+            raise worker
+        return worker
+    monkeypatch.setattr(slots, 'p6_worker', p6_worker)
+    if kept:
+        parking.hold_wake(TS, 40, BR, text='rebase it', why=NO_CLAUDE)
+    if parked:
+        parking.append('park', session='s1', pane='%1', window='w', cwd=f'/v/tangentswarm.{BR}', branch=BR,
+                       repo=TS, pr='40')
+    if held:
+        tslaunch.hold(TS, 40, 'PR #40', brief='/b.md', kind=tslaunch.PR)
+    assert sweep_picks(sweep_card(col=col)) == want
+
+
+def test_a_worker_of_the_same_branch_in_another_repo_does_not_hold_the_sweep(monkeypatch):
+    """Class 4: the worker is read by repo and branch."""
+    monkeypatch.setattr(slots, 'p6_worker', lambda repo, branch, *a, **kw:
+                        ({'pane': '%1'}, None) if repo == METH else (None, NO_CLAUDE))
+    for repo in (TS, METH):
+        parking.hold_wake(repo, 40, BR, text='rebase it', why='kept')
+    assert sweep_picks(sweep_card()) == ['in-progress'] and sweep_picks(sweep_card(repo=METH)) == []

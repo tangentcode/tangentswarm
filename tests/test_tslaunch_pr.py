@@ -102,6 +102,26 @@ def test_a_deferred_retry_goes_back_to_the_held_queue_as_a_pr_launch(tmp_path):
     assert kw['brief'] == tmp_path / 'rework.md' and w.starts == []
 
 
+def test_a_first_deferral_keeps_the_pr_launch(tmp_path):
+    """tangentswarm #942: no Backlog issue stands for it, so no pull would launch it again."""
+    w = PRWorld(tmp_path, admit=(False, 'slice full'))
+    lz = w.pr_launcher(by=L.UNBLOCKED)
+    with pytest.raises(L.Deferred, match='waits in the held queue'):
+        lz.run()
+    a, kw = w.held
+    assert a[:2] == (TS, 40) and kw['kind'] == L.PR and kw['brief'] == tmp_path / 'rework.md'
+    assert kw['by'] == L.UNBLOCKED and not kw['fails'] and 'not_before' not in kw  # not a fail
+    assert w.starts == [] and w.worktrees == [] and w.writes() == []
+
+
+def test_a_pr_closed_before_the_deferral_is_not_kept(tmp_path):
+    """Class 1: the PR is read before admission."""
+    w = PRWorld(tmp_path, pr_state='MERGED', admit=(False, 'slice full'))
+    w.held = None
+    w.pr_launcher().run()
+    assert w.held is None and w.starts == []
+
+
 def test_the_held_queue_and_the_spool_keep_the_kind(tmp_path, monkeypatch):
     path = tmp_path / 'held.json'
     L.hold(TS, 40, 'PR #40', brief='/b.md', why='cap', path=path, kind=L.PR)
