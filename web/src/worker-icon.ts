@@ -98,7 +98,7 @@ function esc(s: unknown): string {
 // The icon button. refs: the ticket and its linked PRs. label: the title of the popup.
 // main.ts paints it again in place on each windows push (paintIcons), so it stays live
 // between two board pushes. status: the workflow status of the ticket (#917), its color; null when
-// there is no ticket. A status with no tone (Backlog, Ready, ...) gives data-tone="": muted.
+// there is no ticket. A status with no tone (Backlog, Inbox, ...) gives data-tone="": muted.
 export function iconHtml(refs: string[], label: string, needsInput: boolean, idx: Index | null | undefined, status: string | null): string {
   const s = iconState(idx, refs, needsInput);
   const tip = `${s.label}. Click to see its screen.`;

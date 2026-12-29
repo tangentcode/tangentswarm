@@ -50,6 +50,8 @@ describe('markTone (#782)', () => {
     expect(tone('Blocked')).toBe('blocked')
     expect(tone('Merge Queue')).toBe('queue')
     expect(tone('Staging')).toBe('queue')
+    expect(tone('Merging')).toBe('queue')
+    expect(tone('Ready')).toBe('queue')    // #999: right before Merging, the same purple
     expect(tone('Done')).toBe('done')
     expect(tone('Canceled')).toBe('done')
     expect(tone('Cancelled')).toBe('done')
@@ -61,7 +63,7 @@ describe('markTone (#782)', () => {
   })
 
   it('gives the other columns, an empty column and an unknown column no tone', () => {
-    for (const c of ['Inbox', 'Backlog', 'Deferred', 'Ready', 'Worker slot', '', 'Something New'])
+    for (const c of ['Inbox', 'Backlog', 'Deferred', 'Worker slot', '', 'Something New'])
       expect(tone(c)).toBe('')
   })
 

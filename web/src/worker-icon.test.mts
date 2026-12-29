@@ -93,8 +93,8 @@ describe('icon glyph', () => {
   const STATUS: Record<string, string> = {
     'In Progress': 'working', 'Active': 'working', 'Auto Review': 'program',
     'Needs Input': 'idle', 'Human Review': 'idle', 'Triage': 'idle', 'Discuss': 'idle', 'Blocked': 'error',
-    'Pre-Merge': 'merging', 'Merge Queue': 'merging', 'Merging': 'merging', 'Staging': 'merging',
-    'Backlog': 'muted', 'Ready': 'muted', 'Inbox': 'muted', '': 'muted',
+    'Pre-Merge': 'merging', 'Merge Queue': 'merging', 'Merging': 'merging', 'Staging': 'merging', 'Ready': 'merging',   // Ready: #999
+    'Backlog': 'muted', 'Inbox': 'muted', '': 'muted',
   }
 
   it('is a gray X for a ticket that never had an agent, in each status', () => {
@@ -168,6 +168,12 @@ describe('workflow status of a ticket (#917)', () => {
     expect(effectiveStatus('In Progress', [])).toBe('In Progress')
     expect(effectiveStatus('In Progress', ['Merging'])).toBe('Merging')
     expect(effectiveStatus('Needs Input', ['Ready'])).toBe('Ready')
+  })
+
+  it('keeps Merging before Ready, which has the same tone (#999)', () => {
+    expect(effectiveStatus('In Progress', ['Ready', 'Merging'])).toBe('Merging')
+    expect(effectiveStatus('In Progress', ['Merging', ' READY '])).toBe('Merging')
+    expect(effectiveStatus('In Progress', ['Backlog', 'Ready'])).toBe('Ready')
   })
 
   it('does not count a PR that is done', () => {

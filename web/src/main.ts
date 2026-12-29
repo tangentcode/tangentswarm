@@ -13,7 +13,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { isFrozen, labelHtml } from './label-pill.ts';
 import { WINDOW_PREFIX } from '../server/worker-index.mts';
-import { effectiveStatus } from './status-tone.ts';
+import { effectiveStatus, toneAttr } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { heldHtml, launchIndicator } from './launch-status.ts';
@@ -1090,7 +1090,7 @@ function boardHtml(b) {
     const cards = by.get(col) || [];
     const open = isOpen(boardKeyOf(b), col) && cards.length > 0;
     const empty = cards.length === 0;
-    return `<div class="kcol${open ? '' : ' closed'}${empty ? ' empty' : ''}">
+    return `<div class="kcol${open ? '' : ' closed'}${empty ? ' empty' : ''}"${toneAttr(col)}>
       <button type="button" class="khead" data-board="${esc(boardKeyOf(b))}" data-col="${esc(col)}" ${empty ? 'disabled' : ''}
         title="${empty ? '' : open ? 'Collapse' : 'Expand'}"><span>${esc(col)}</span> <span class="kcount">${esc(cards.length)}</span></button>
       ${open ? `<div class="kcards">${cards.map((c) => cardHtml(c)).join('')}</div>` : ''}
@@ -1128,7 +1128,7 @@ function boardNotes(boards) {
 function lanesHtml(boards) {
   const s = shared(boards);
   const heads = sharedHeads(s);
-  const top = `<div class="lane lane-top"><div class="lname"></div>${heads.map((h) => `<div class="${h.cls}">${headButton(h)}</div>`).join('')}</div>`;
+  const top = `<div class="lane lane-top"><div class="lname"></div>${heads.map((h) => `<div class="${h.cls}"${toneAttr(h.col)}>${headButton(h)}</div>`).join('')}</div>`;
   const lanes = s.lanes.map((l) => {
     const b = l.board;
     const link = safeUrl(b.url);
@@ -1136,7 +1136,7 @@ function lanesHtml(boards) {
     const cells = heads.map((h, i) => {
       const cards = l.cells[i];
       const body = h.open ? cards.map((c) => cardHtml(c)).join('') : (cards.length ? `<span class="kcount">${esc(cards.length)}</span>` : '');
-      return `<div class="${h.cls} lcell"><div class="kcards">${body}</div></div>`;
+      return `<div class="${h.cls} lcell"${toneAttr(h.col)}><div class="kcards">${body}</div></div>`;
     }).join('');
     return `<div class="lane" data-lane="${esc(l.tag.key)}"><div class="lname">${link ? `<a class="tlink" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${name}</a>` : name}
       <span class="muted small">${esc(l.count)} ${l.count === 1 ? 'card' : 'cards'}</span>${READ_ONLY(b)}</div>${cells}</div>`;
@@ -1148,7 +1148,7 @@ function lanesHtml(boards) {
 function mergedHtml(boards) {
   const s = shared(boards);
   const cells = merged(s);
-  const cols = sharedHeads(s).map((h, i) => `<div class="${h.cls}">${headButton(h)}
+  const cols = sharedHeads(s).map((h, i) => `<div class="${h.cls}"${toneAttr(h.col)}>${headButton(h)}
     ${h.open ? `<div class="kcards">${cells[i].map((c) => cardHtml(c, c.board)).join('')}</div>` : ''}</div>`).join('');
   return `<div class="board">${boardNotes(boards)}<div class="kanban merged">${cols}</div></div>`;
 }
