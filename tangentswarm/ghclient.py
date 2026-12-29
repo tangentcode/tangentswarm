@@ -4,12 +4,13 @@
 little, because it starts once per gh call. docs/gh-helper.md has the install steps.
 
 Which identity serves a call:
-  tangentcode-minbot  a read-only `gh api` call, through the helper socket.
-  tangentcode-minbot  the same call, through the `minbot` command (sudo and a new Python), when
-                      the helper cannot answer, or when stdout is a terminal.
-  the gh login        every other gh command, every write, every call with GH_SHIM_OFF=1, and a
-                      read that minbot refuses (exit 2, for example --input).
-A helper failure never changes the identity. GH_SHIM_TRACE=1 prints on stderr who served the call.
+  the minbot App  a read-only `gh api` call, through the helper socket.
+  the minbot App  the same call, through the `minbot` command (sudo and a new Python), when the
+                  helper cannot answer, or when stdout is a terminal.
+  the gh login    every other gh command, every write, every call with GH_SHIM_OFF=1, and a read
+                  that minbot refuses (exit 2, for example --input).
+A helper failure never changes the identity. GH_SHIM_TRACE=1 prints on stderr who served the call,
+with the App login of [minbot] login in config.toml.
 
 A write never goes to the helper, and the helper refuses writes. So a request that a helper
 restart cut off is always a read, and it is safe to send it again. Nothing is printed before
@@ -29,11 +30,30 @@ MINBOT = '/usr/local/bin/minbot'
 SOCKET = '/run/minbot-gh/helper.sock'
 ACK = b'\x06'
 ACK_TIMEOUT = 10  # s for a helper to connect and accept; a helper that starts needs about 1 s
-APP = 'tangentcode-minbot'
+
+
+def tracing():
+    return os.environ.get('GH_SHIM_TRACE') == '1'
+
+
+def app():
+    """[minbot] login of config.toml, as localcfg.MINBOT_LOGIN, else 'minbot'. It is only a name
+    for the trace, so a missing or bad config never stops a gh call. This file is installed alone
+    (docs/gh-helper.md) and cannot import localcfg: the file is found as config.path() finds it."""
+    env = os.environ.get
+    path = env('TANGENTSWARM_CONFIG') or os.path.join(
+        env('TANGENTSWARM_CONFIG_DIR') or os.path.join(env('XDG_CONFIG_HOME') or '~/.config', 'tangentswarm'),
+        'config.toml')
+    try:
+        import tomllib  # here: only a traced call needs it, and Python 3.10 has none
+        with open(os.path.expanduser(path), 'rb') as f:
+            return str(tomllib.load(f)['minbot']['login']).strip().lower() or 'minbot'
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return 'minbot'
 
 
 def trace(text):
-    if os.environ.get('GH_SHIM_TRACE') == '1':
+    if tracing():
         print(f'gh-shim: {text}', file=sys.stderr, flush=True)
 
 
@@ -87,11 +107,13 @@ def minbot_api(argv, capture=False):
     got = None if not capture and sys.stdout.isatty() else helper(argv)
     if got is None:
         import subprocess
-        trace(f'served by {APP} (minbot command)')
+        if tracing():
+            trace(f'served by {app()} (minbot command)')
         p = subprocess.run([MINBOT, 'api'] + argv, capture_output=capture)
         return (p.returncode, p.stdout, p.stderr) if capture else p.returncode
     rc, out, err, who = got
-    trace(f'served by {APP} (helper, {who})' if who else f'answered by the helper (exit {rc})')
+    if tracing():
+        trace(f'served by {app()} (helper, {who})' if who else f'answered by the helper (exit {rc})')
     if capture:
         return rc, out, err
     emit(out, err)

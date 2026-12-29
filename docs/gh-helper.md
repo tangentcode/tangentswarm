@@ -28,7 +28,8 @@ The helper also keeps the App token until it is about to expire. Before, each re
 | a write, a mutation, any other gh command, `GH_SHIM_OFF=1` | the gh login, never the helper |
 
 A helper failure never changes the identity. `GH_SHIM_TRACE=1` prints on stderr who served a
-call. The routing rule is the same as before, and `gqlmeter.credential` has the same rule. That
+call. The App name in that line is `[minbot] login` of `config.toml`, or `minbot` when it is not set.
+The routing rule is the same as before, and `gqlmeter.credential` has the same rule. That
 includes one old detail: `-X GET` with a space goes to the gh login.
 
 ## Output, errors and restarts
@@ -73,7 +74,7 @@ helper: it then uses the `minbot` command.
    GH_SHIM_TRACE=1 ~/bin/ghshim/gh api rate_limit --jq .resources.core | cat
    ```
 
-   The last command must print `served by tangentcode-minbot (helper, ...)`. The `| cat` is
+   The last command must print `served by <[minbot] login> (helper, ...)`. The `| cat` is
    needed: a terminal uses the `minbot` command.
 
 3. `~/bin/mn-workflow-ghshim/gh` (swarmbot) has its own routing. Keep it, and change only its two
