@@ -286,6 +286,47 @@ def test_a_hold_stays_when_a_pr_with_no_answer_closes_and_the_duplicate_lost_its
     assert w.moves == [] and K.load()[K.key(PLAT, ISSUE)]['kept'] == KEPT
 
 
+CHAINS = {  # the answers {PR: the PRs it names}, the states -> the PR that the issue waits for
+    'one closed keeper': ({DUP: [KEPT], KEPT: [NEXT]}, {NEXT: 'OPEN'}, NEXT),
+    'two closed keepers': ({DUP: [KEPT], KEPT: [NEXT], NEXT: [1460]}, {NEXT: 'CLOSED', 1460: 'OPEN'}, 1460),
+    'the closed keeper has no answer': ({DUP: [KEPT]}, {}, None),
+    'the last keeper is merged': ({DUP: [KEPT], KEPT: [NEXT]}, {NEXT: 'MERGED'}, None),
+    'a merged keeper is not followed': ({DUP: [KEPT], KEPT: [NEXT]}, {KEPT: 'MERGED', NEXT: 'OPEN'}, None),
+    'a circle': ({DUP: [KEPT], KEPT: [NEXT], NEXT: [KEPT, DUP]}, {NEXT: 'CLOSED'}, None),
+    'a circle with a way out': ({DUP: [KEPT], KEPT: [DUP, NEXT]}, {NEXT: 'OPEN'}, NEXT),
+    'the second named PR leads on': ({DUP: [KEPT, 1470], 1470: [NEXT]}, {1470: 'CLOSED', NEXT: 'OPEN'}, NEXT),
+}
+CHAIN_MATRIX = [(b, repo, k) for b, repo in ((P4, PLAT), (P6, TS)) for k in CHAINS]
+
+
+@pytest.mark.parametrize('order', ['keeper first', 'duplicate first'])
+@pytest.mark.parametrize('b, repo, case', CHAIN_MATRIX, ids=[f'project {b.number}-{k}' for b, _, k in CHAIN_MATRIX])
+def test_a_keeper_that_was_closed_too_is_followed(b, repo, case, order, monkeypatch):
+    """Codex on PR #984: the keeper closed as a duplicate, with no link to the issue, before or
+    after the close event of the first duplicate."""
+    answers, states, want = CHAINS[case]
+    w = world(b, repo, state='CLOSED')
+    w.states.update(states)
+    w.comments = {p: [said(' '.join(f'Superseded by #{n}.' for n in ns))] for p, ns in answers.items()}
+    ex, link = _ex(w, monkeypatch), w.closes
+    for pr in (KEPT, DUP) if order == 'keeper first' else (DUP, KEPT):
+        w.closes = link if pr == DUP else []
+        close(w, ex, pr)
+    rec = K.load().get(K.key(repo, ISSUE)) or {}
+    assert (col(w), rec.get('kept')) == (ACTIVE if want else BACKLOG, want)
+
+
+def test_the_hold_follows_the_chain_when_the_last_keeper_ends(monkeypatch):
+    w = world(state='CLOSED')
+    w.states[NEXT] = 'OPEN'
+    w.comments[KEPT] = [said(f'Superseded by #{NEXT}.')]
+    ex = close(w, _ex(w, monkeypatch))
+    w.states.update({NEXT: 'CLOSED', 1460: 'OPEN'})
+    w.comments[NEXT] = [said('Superseded by #1460.')]
+    ex.end_holds(NEXT)
+    assert w.moves == [] and K.load()[K.key(PLAT, ISSUE)]['kept'] == 1460
+
+
 def test_a_new_hold_waits_for_a_release_in_progress(monkeypatch):
     """The release holds the lock from its first read to its move: a hold written by another handler
     during the reads is not lost, and the release does not act on it half way."""

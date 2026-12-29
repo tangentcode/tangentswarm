@@ -14,7 +14,8 @@ Backlog, so nothing starts it. A record (kept.json, keyed by owner/repo#N) names
   the end       the kept PR closes the issue: from then on it is the issue's own PR, and the code
                 that handles those needs no record. When the kept PR merges or closes and no open
                 PR closes the issue, the issue goes to Backlog (release). When the kept PR was
-                itself closed as a duplicate, the issue waits for the next kept PR.
+                itself closed as a duplicate, the issue waits for the next kept PR (kept_pr
+                follows the whole chain, whatever the order of the close events).
   by hand       a person who moves the card to Backlog starts it: no launch check reads the record.
 
 settle() makes the whole decision for one issue under the lock of the records, for the webhook and
@@ -140,19 +141,41 @@ def pr_state(gql, repo, n):
     return node.get('state') if node.get('__typename') == 'PullRequest' else None
 
 
-def kept_pr(gql, repo, pr):
-    """The open PR of repo that keeps the work of the closed PR repo#pr, or None. A failed read
-    raises: the outcome is unknown."""
+def answer(gql, repo, pr):
+    """The PRs that the newest answer on the closed PR repo#pr names as the ones that keep its work,
+    in order; [] when none does. A failed read raises: the outcome is unknown."""
     from .webhook import answer_said
     owner, name = repo.split('/')
     d = gql(COMMENTS_Q, owner=owner, name=name, n=int(pr))
     node = ((d or {}).get('repository') or {}).get('pullRequest') or {}
     for c in reversed((node.get('comments') or {}).get('nodes') or []):
-        if not answer_said(c, repo):
-            continue
-        prs, said = named(c.get('body'), repo, pr)
-        if said:
-            return next((n for n in prs if pr_state(gql, repo, n) == 'OPEN'), None)
+        if answer_said(c, repo):
+            prs, said = named(c.get('body'), repo, pr)
+            if said:
+                return prs
+    return []
+
+
+def kept_pr(gql, repo, pr, ended=()):
+    """The open PR of repo that keeps the work of the closed PR repo#pr, or None.
+
+    Codex on PR #984: a named PR that was closed too is followed to the PR that its own answer names,
+    and so on: its close event may have come before this one, when there was no hold to pass on. Each
+    PR is read once, so a circle ends. A merged PR ends its branch: its work is done. ended: PRs
+    that were seen to end, never the result."""
+    todo, seen = [int(pr)], {int(pr)}
+    while todo:
+        after = []
+        for n in answer(gql, repo, todo.pop(0)):
+            if n in seen:
+                continue
+            seen.add(n)
+            state = pr_state(gql, repo, n)
+            if state == 'OPEN' and n not in ended:
+                return n
+            if state == 'CLOSED':
+                after.append(n)
+        todo = after + todo
     return None
 
 
@@ -208,8 +231,8 @@ def settle(gql, repo, n, item, b, move, launching, closed=None, dry=False):
             closes = {p for p, s, _, _ in c['prs'] if s == 'CLOSED'} | {p for p, s in ended.items() if s == 'CLOSED'}
             closes |= {int(p) for p in (closed, (rec or {}).get('closed')) if p}
             for pr in sorted(closes, reverse=True):
-                kept = kept_pr(gql, repo, pr)
-                if kept and kept not in ended:
+                kept = kept_pr(gql, repo, pr, ended)
+                if kept:
                     break
             else:
                 break
