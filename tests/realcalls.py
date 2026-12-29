@@ -11,6 +11,10 @@ reach, must fail the test, not reach the live GitHub API. Two guards:
      the caller's PATH resolves to, and the usual absolute paths) by its absolute path too. A
      fake gh that a test writes in its tmp_path is not a real program and still runs.
 
+tangentswarm #1013: systemctl and loginctl run, but not to end the user manager or to signal its
+units: `systemctl --user exit`, `kill`, a power verb, `stop exit.target`, `loginctl terminate-user`
+... (STOPPERS). The same two guards refuse them, so a child process that uses PATH is covered.
+
 Each refused call is one line in LOG: the test (PYTEST_CURRENT_TEST), the program and its args.
 The conftest fails the test that made the call, and the session when a line is left over.
 """
@@ -22,6 +26,13 @@ import tempfile
 from pathlib import Path
 
 NAMES = ('gh', 'minbot', 'sudo')
+# program -> the words that end the user manager, the session or the host, or signal a unit
+STOPPERS = {
+    'systemctl': ('exit', 'kill', 'isolate', 'default', 'rescue', 'emergency', 'halt', 'poweroff', 'reboot', 'kexec',
+                  'soft-reboot', 'exit.target', 'shutdown.target', 'default.target', 'basic.target'),
+    'loginctl': ('terminate-user', 'terminate-session', 'terminate-seat', 'kill-user', 'kill-session',
+                 'disable-linger'),
+}
 RC = 97
 EXTRA_DIRS = ('/usr/bin', '/bin', '/usr/local/bin', '/opt/minbot/venv/bin', '/usr/sbin', '/sbin')
 
@@ -29,6 +40,17 @@ SHIM = """#!/bin/sh
 printf '%s\\t%s\\t%s\\n' "${{PYTEST_CURRENT_TEST:-no test}}" "{name}" "$*" >> '{log}'
 echo "tangentswarm tests: a test called the real {name} ($*); use a fake (tests/realcalls.py)" >&2
 exit {rc}
+"""
+
+STOP_SHIM = """#!/bin/sh
+for a in "$@"; do
+  case "$a" in {words})
+    printf '%s\\t%s\\t%s\\n' "${{PYTEST_CURRENT_TEST:-no test}}" "{name}" "$*" >> '{log}'
+    echo "tangentswarm tests: a test ran {name} $*: it can stop the user manager (tests/realcalls.py)" >&2
+    exit {rc};;
+  esac
+done
+exec '{real}' "$@"
 """
 
 DIR = None   # the shim dir, after install()
@@ -85,7 +107,19 @@ def resolve(program, env=None):
 def refused(args, executable=None, shell=False, env=None):
     """The real program that this Popen would start, or None when it may run."""
     real = resolve(program_of(args, executable, shell), env)
-    return real if real and real in REAL else None
+    if real and real in REAL:
+        return real
+    return real if stops(real, args) else None
+
+
+def stops(real, args):
+    """True when this Popen runs the real systemctl or loginctl (not a fake of the test, not the
+    shim, which looks for itself) with a word of STOPPERS (tangentswarm #1013)."""
+    name = os.path.basename(real or '')
+    if name not in STOPPERS or os.path.dirname(real) not in {os.path.realpath(d) for d in EXTRA_DIRS}:
+        return False
+    words = os.fsdecode(args).split() if isinstance(args, (str, bytes, os.PathLike)) else [str(a) for a in args]
+    return any(w in STOPPERS[name] for w in words[1:])
 
 
 def record(name, args_text):
@@ -105,6 +139,12 @@ def install(base=None):
         p = DIR / name
         p.write_text(SHIM.format(name=name, log=LOG, rc=RC))
         p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    for name, words in STOPPERS.items():
+        real = shutil.which(name)
+        if real:
+            p = DIR / name
+            p.write_text(STOP_SHIM.format(name=name, words='|'.join(words), log=LOG, rc=RC, real=os.path.realpath(real)))
+            p.chmod(0o755)
     os.environ['PATH'] = os.pathsep.join([str(DIR), os.environ.get('PATH', os.defpath)])
     if _real_popen_init is None:
         _real_popen_init = subprocess.Popen.__init__
@@ -145,4 +185,4 @@ def new_calls_failure(log, seen):
     new, seen[0] = calls[seen[0]:], len(calls)
     if not new:
         return ''
-    return 'a test called the real gh/minbot/sudo; fake it (tests/realcalls.py):\n' + '\n'.join(new[:20])
+    return 'a test called the real gh/minbot/sudo, or stopped the user manager; fake it (tests/realcalls.py):\n' + '\n'.join(new[:20])

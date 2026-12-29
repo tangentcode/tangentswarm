@@ -581,6 +581,7 @@ class Promoter:
         if go:
             self.p6_pull()
         self.retry_prestaging()
+        self.keep_tmux()  # before the held wakes: they need the agents session
         if go:
             self.retry_wakes()
         self.park_idle_workers()
@@ -972,6 +973,35 @@ class Promoter:
         if note:
             say(note)
         return note
+
+    def keep_tmux(self, now=None, check=None, thread=True):
+        """tangentswarm #1013: every tmuxrecover.EVERY s, make the tmux server and the agents
+        session again when they are gone, and keep a wake for each worker that ended with them,
+        in a thread of its own. One pass at a time. Never raises."""
+        from . import tmuxrecover
+        if not tmuxrecover.ENABLED:
+            return
+        now = time.time() if now is None else now
+        if now - getattr(self, 'tmux_at', 0.0) < tmuxrecover.EVERY:
+            return
+        t = getattr(self, 'tmux_thread', None)
+        if t and t.is_alive():
+            return
+        self.tmux_at = now
+
+        def go():
+            try:
+                (check or tmuxrecover.check)(out=lambda line: say(f"tmux: {line}"))
+                self.tmux_error = None
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                if error != getattr(self, 'tmux_error', None):  # the same error is said once
+                    say(f"tmux: {error}")
+                self.tmux_error = error
+        if not thread:
+            return go()
+        self.tmux_thread = threading.Thread(target=go, name='keep-tmux', daemon=True)
+        self.tmux_thread.start()
 
     def retry_wakes(self, now=None, retry=None, thread=True):
         """Every parking.RETRY_EVERY s: the held wakes (tangentswarm #219, Codex on PR #262: a

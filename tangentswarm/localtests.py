@@ -54,6 +54,7 @@ import uuid
 from . import config
 from . import fetchretry
 from . import localcfg
+from . import proc as procs
 from . import suiteprogress
 from . import testpg
 from . import testslot
@@ -616,7 +617,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     if exec_ > limit or wait > wait_limit:
         if pid and _pid_alive(pid):
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                procs.signal_group(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
         end_all(st)  # #763: also a driver that left the process group
@@ -703,7 +704,7 @@ def cancel(repo: str, head: str, why: str = '', state_dir: Path | None = None,
         pid = st.get('pid')
         if pid and _pid_alive(pid):
             try:
-                (kill or os.killpg)(os.getpgid(pid), signal.SIGTERM)
+                (kill or procs.signal_group)(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
         end_all(st)

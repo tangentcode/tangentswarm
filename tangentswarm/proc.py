@@ -52,10 +52,20 @@ TRANSIENT_RE = re.compile(r'timed out after \d+s|unexpected end of JSON input'
                           r'|\bServer Error\b', re.I)
 
 
+def signal_group(pgid, sig):
+    """os.killpg that refuses group 1 and lower (tangentswarm #1013). killpg(1) is kill(-1): it
+    signals every process of the user, the user's systemd and the tmux server too. A mocked
+    Popen has pid 1 (int(MagicMock())), and a pid read from a bad record can be 1 or 0. The
+    refusal is a PermissionError, an OSError as from a killpg that failed."""
+    if int(pgid) <= 1:
+        raise PermissionError(f'refused: a signal to process group {int(pgid)} reaches every process of the user')
+    os.killpg(pgid, sig)
+
+
 def kill_group(p):
     """SIGKILL the process group of p (p started a new session, so its pgid is its pid)."""
     try:
-        os.killpg(p.pid, signal.SIGKILL)
+        signal_group(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         try:
             p.kill()

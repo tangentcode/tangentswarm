@@ -71,6 +71,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from . import fetchretry, localcfg
+from .proc import signal_group
 
 REPO = localcfg.SWARM_REPO
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
@@ -305,7 +306,7 @@ def current_test(path):
 
 
 def run_watched(argv, cwd=None, env=None, timeout=TEST_TIMEOUT, per_test=PER_TEST_TIMEOUT, current=None,
-                poll=None, proc=Path('/proc'), kill=os.kill, killpg=os.killpg, clock=time.monotonic):
+                poll=None, proc=Path('/proc'), kill=os.kill, killpg=signal_group, clock=time.monotonic):
     """tangentswarm #470: run the test suite with a hard timeout and a per-test timeout.
     The suite runs in its own session, and each of its processes carries a TAG_ENV tag. When the
     whole run passes timeout s, or one test (the `current` file of tests/testwatch.py) runs past

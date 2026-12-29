@@ -947,3 +947,21 @@ def test_host_memory_does_not_count_page_cache_and_slab():
         assert 'cannot read' in str(e)
     else:
         raise AssertionError('an unreadable slice must refuse')
+
+
+def test_host_memory_of_a_slice_that_does_not_run_is_zero():
+    """tangentswarm #1013: no process is in it. With no unit file it has no MemoryHigh either."""
+    host = sp.Host.__new__(sp.Host)
+
+    def memory(high, state):
+        host.run = lambda *argv, **kw: SimpleNamespace(returncode=0, stderr='', stdout=(
+            f"MemoryCurrent=[not set]\nMemoryHigh={high}\nControlGroup=\nActiveState={state}\n"))
+        return host.memory()
+    assert memory(6000, 'inactive') == (6000, 0)
+    assert memory('infinity', 'inactive') == (sp.NO_LIMIT, 0) and sp.headroom(host) == sp.NO_LIMIT
+    try:
+        memory(6000, 'active')
+    except sp.Refused as e:
+        assert 'cannot read' in str(e)
+    else:
+        raise AssertionError('a running slice with no number must refuse')

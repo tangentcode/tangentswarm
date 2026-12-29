@@ -215,6 +215,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(parking, 'FAST_STATE', tmp_path / 'park-fast.json')
     monkeypatch.setattr(parking, 'CLEARED_PASTES', tmp_path / 'cleared-pastes')  # tangentswarm #743
     monkeypatch.setattr(parking, 'FAST', False)  # never a real tmux pass from a daemon test
+    from tangentswarm import tmuxrecover  # tangentswarm #1013: never a real tmux server from a daemon test
+    monkeypatch.setattr(tmuxrecover, 'ENABLED', False)
+    monkeypatch.setattr(tmuxrecover, 'STATE', tmp_path / 'tmux-workers.json')
     monkeypatch.setattr(parking, 'exited_pass', lambda **kw: [])  # tangentswarm #547: the sweep's, never real tmux
     monkeypatch.setattr(parking, 'adopt_of_pr', lambda *a, **kw: None)  # tangentswarm #592: never real tmux
     monkeypatch.setattr(parking, 'capture_pane', lambda pane: f'last screen of {pane}\n')  # no real tmux

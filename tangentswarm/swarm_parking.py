@@ -45,6 +45,7 @@ REGISTRY = VAR / 'swarm-parked.tsv'
 LOCKS = VAR / 'swarm-locks'
 SESSION = 'agents'
 SLICE = 'swarm-workers.slice'
+NO_LIMIT = 1 << 62  # bytes: the MemoryHigh of a slice that has none
 RUNTIME_DIR = f'/run/user/{os.getuid()}'
 PLATFORM = localcfg.MAIN_CLONE
 CLAUDE = HOME / '.npm-global' / 'bin' / 'claude'
@@ -442,12 +443,17 @@ class Host:
     def memory(self):
         """(MemoryHigh, the slice's memory in use). The use is MemoryCurrent less the reclaimable
         file cache and slab of its memory.stat (launches.in_use; tangentswarm #550: MemoryCurrent
-        alone made the headroom look short, so idle Claudes were parked and resumes were held)."""
+        alone made the headroom look short, so idle Claudes were parked and resumes were held).
+        A slice that does not run uses 0 bytes (launches.slice_down, tangentswarm #1013); with no
+        unit file it has no MemoryHigh either, and the headroom is NO_LIMIT."""
         from . import launches
         r = self.run('systemctl', '--user', 'show', SLICE, '-p', 'MemoryCurrent', '-p', 'MemoryHigh',
-                     '-p', 'ControlGroup', check=False)
+                     '-p', 'ControlGroup', '-p', 'ActiveState', check=False)
         vals = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
         try:
+            if launches.slice_down(vals):
+                high = vals['MemoryHigh'].strip()
+                return (NO_LIMIT if high == 'infinity' else int(high)), 0
             high, cur = int(vals['MemoryHigh']), int(vals['MemoryCurrent'])
         except (KeyError, ValueError):
             raise Refused(f"cannot read {SLICE} MemoryHigh/MemoryCurrent: {r.stdout.strip() or r.stderr.strip()}")
