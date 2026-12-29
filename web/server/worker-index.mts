@@ -19,7 +19,8 @@ export const CLAUDE_STATES = ['working', 'blocked', 'limit', 'idle'];  // limit:
 
 // interactive (#895): Michal works in the window himself; dump_status.py says which windows are.
 // about: only on the entry of the window itself (windowKey), not on the entries of its ticket.
-export type About = { repo: string; branch: string; at: number };   // at: its last activity (unix s)
+// at: its last activity; started: the start of its running Claude (unix s, 0: not known) (#919).
+export type About = { repo: string; branch: string; at: number; started: number };
 type Session = { interactive?: true; about?: About };
 export type Worker =
   | ({ kind: 'live' | 'dead'; state: string; window: string; pane: string } & Session)
@@ -63,7 +64,7 @@ export function workerIndex(data: any): Map<string, Worker> {
         : { kind: 'dead', state: w.state, window: w.name, pane: w.pane };
     if (w.interactive === true && v.kind !== 'dead' && w.pane) {
       v.interactive = true;
-      idx.set(windowKey(w.pane), { ...v, about: { repo: w.repo || '', branch: w.branch || '', at: Number(w.last_activity_at) || 0 } });
+      idx.set(windowKey(w.pane), { ...v, about: { repo: w.repo || '', branch: w.branch || '', at: Number(w.last_activity_at) || 0, started: Number(w.started_at) || 0 } });
     }
     add(t.repo, t.number, v);
     if (t.pr) add(t.repo, t.pr.number, v);

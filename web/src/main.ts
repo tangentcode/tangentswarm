@@ -19,7 +19,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, sessionsStale, historyHtml, inputMarks, latestRequest, popoverHtml, prStatuses, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, refreshSessions, sessionsStale, historyHtml, inputMarks, latestRequest, popoverHtml, prStatuses, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
 import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
@@ -773,6 +773,9 @@ let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done windo
 // Show empty columns (#665): a Table option next to Swimlanes, so it shows only in the Table view.
 const showEmptyEl = document.querySelector('#show-empty');
 const showEmptyWrapEl = document.querySelector('#show-empty-wrap');
+// Show interactive windows (#919): the same kind of Table option, for the session rows of #895.
+const showInteractiveEl = document.querySelector('#show-interactive');
+const showInteractiveWrapEl = document.querySelector('#show-interactive-wrap');
 const tableSearchEl = document.querySelector('#table-search');
 // The "?" button at the far right of the boards bar: the help key of the Table view (#657).
 const tableHelp = wireTableHelp(app);
@@ -884,7 +887,9 @@ async function loadTouched() {
 function resortTable() {
   if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
   const workers = workersNow();
-  if (sortStale(lastTable, { workers, touched }) || sessionsStale(lastTable, workers)) renderBoards();
+  if (sortStale(lastTable, { workers, touched }) || sessionsStale(lastTable, workers, touched)) { renderBoards(); return; }
+  // The same rows in the same order: only the times of the session rows can be new (#919).
+  if (refreshSessions(lastTable, workers)) tickAges();
 }
 function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
 // Draw the age cells again from the current table and touch times.
@@ -1137,6 +1142,7 @@ function renderBoards() {
   const loaded = `loaded ${fmtTime(d.generated_at * 1000)} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     showEmptyEl.checked = tableOpts.showEmpty;
+    showInteractiveEl.checked = tableOpts.showInteractive;
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
@@ -1223,6 +1229,7 @@ function showView(v) {
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
   showEmptyWrapEl.hidden = v !== 'table';
+  showInteractiveWrapEl.hidden = v !== 'table';
   petriWrapEl.hidden = v !== 'boards';
   if (v !== 'table') { closePop(); closeHist(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
@@ -1346,6 +1353,7 @@ petriEl.addEventListener('change', () => {
   renderBoards();
 });
 showEmptyEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked }));
+showInteractiveEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showInteractive: showInteractiveEl.checked }));
 document.querySelector('#boards-reload').addEventListener('click', () => loadBoards(true));
 showView(startView(location.hash));   // no hash: the Table (#655)
 

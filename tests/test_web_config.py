@@ -424,6 +424,19 @@ def test_the_snapshot_marks_the_interactive_windows(dump_status, tmp_path, monke
         'dol-cert-caller': True, 'tools': False, 'mn-3-x': False}
 
 
+def test_the_snapshot_gives_the_start_of_the_running_claude(dump_status, tmp_path, monkeypatch):
+    # tangentswarm #919: the age of an interactive window; None with no record or no start time
+    from types import SimpleNamespace as W
+    ds = dump_status('', screens=tmp_path / 'screens')
+    monkeypatch.setattr(ds.tmux_status, 'read_windows', lambda session: [
+        W(index=i, name=f'w{i}', ticket='', cls='idle', command='claude', branch='b', path='', activity='', idle_s=None,
+          pr=None, draft=False, card='', panes=1, pane=f'%{i}', pid=0) for i in (1, 2, 3)])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(ds, 'claude_records', lambda windows: {1: {'startedAt': 1700000000123}, 2: {}})
+    monkeypatch.setattr(ds, 'start_capacity', lambda host=None: {'free': 0, 'why': ''})
+    assert [r['started_at'] for r in ds.snapshot('agents')['windows']] == [1700000000, None, None]
+
+
 # ---- tangentswarm #896: the transcript that the worker popup offers ---------------------------
 
 def test_transcript_of_takes_the_recorded_session_then_the_newest(dump_status, tmp_path):

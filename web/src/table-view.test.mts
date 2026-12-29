@@ -486,9 +486,9 @@ describe('the stored table options (#631)', () => {
 
   it('keeps the sort, the reverse, the hidden columns and the Done window across a reload', () => {
     const s = store()
-    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14, showEmpty: false, hiddenLabels: [], labelSolo: ''}
+    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14, showEmpty: false, showInteractive: false, hiddenLabels: [], labelSolo: ''}
     writeTableOpts(s, o)
-    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14, showEmpty: false, hiddenLabels: [], labelSolo: ''})
+    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14, showEmpty: false, showInteractive: false, hiddenLabels: [], labelSolo: ''})
     writeTableOpts(s, {...o, hidden: []})
     expect(readTableOpts(s).hidden).toEqual([])   // all shown stays all shown
   })

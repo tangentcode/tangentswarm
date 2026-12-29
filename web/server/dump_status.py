@@ -280,6 +280,7 @@ def snapshot(session):
             'repo': repo or '',                  # origin owner/name of the worktree
             'found_session': found,
             'interactive': is_interactive(w.name, w.cls, found, utility),   # #895: user-driven
+            'started_at': ms_to_s(rec.get('startedAt')),   # the start of the running Claude (#919)
             'transcript_cwd': cwd,               # #896: the transcript of the popup, see transcript_of
             'transcript_session': sid,
         })

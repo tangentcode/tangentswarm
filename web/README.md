@@ -243,6 +243,9 @@ move an issue card.
     filters normally hide show dimmed. The column focus is not stored.
   - A column with no item is left out by default (tangentswarm #665). The "Show empty
     columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
+  - Interactive windows have no row by default (tangentswarm #919). The "Show interactive
+    windows" toggle, next to "Show empty columns", shows them as rows (see "Interactive
+    sessions" below).
   - Labels (tangentswarm #871): a row shows every GitHub label of its issue and of the PRs on
     the row. The cards of the Boards view show every label too, and a Petri net chip lists them
     in its tooltip. There is no allowlist. `fast-track`, `human-review`, `slow-track` and
@@ -254,8 +257,8 @@ move an issue card.
     its rows show, and the other pills are outlines. A row with no label always shows, except
     during a focus. A Ctrl-click on the pill in focus, or a plain click on any pill, ends the focus.
     A search finds the rows that the label filter hides, dimmed.
-  - The sort, the hidden columns, the Done window, "Show empty columns" and the label filter
-    (hidden labels and the label focus) are kept in localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
+  - The sort, the hidden columns, the Done window, "Show empty columns", "Show interactive
+    windows" and the label filter (hidden labels and the label focus) are kept in localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens a small popover (tangentswarm #638). It lists the issue and each of
     its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
     second click on the row, Escape, or a click outside closes it. A click on the ID opens the
@@ -328,8 +331,12 @@ move an issue card.
     join of the tickets and these windows. When the PR of the window's branch is on a ticket row,
     the icon of that row shows the session, in the status color of the ticket (#917), unless the row
     has a swarm worker of the same or a higher rank.
-    Each other interactive window has its own row (ID `tmux`), for each board pick, and in its own
-    lane with Swimlanes on. A click on its icon opens the popup.
+    With "Show interactive windows" on (#919), each other interactive window has its own row (ID
+    `-`), for each board pick, and in its own lane with Swimlanes on. A click on its icon opens
+    the popup. The hourglass is the time since its Claude started, and the stopwatch is the time
+    since its last activity. The rows sort by these times like the other rows; with no Claude
+    running, the last activity is used for both sorts. With the toggle off these windows are only
+    in the Windows view. The toggle does not change the ticket rows or their icons.
   - A click on the icon opens the worker popup of the Windows view: the same modal, the same
     `pane` and `parked-screen` endpoints and the same WebSocket pane push. It shows the live tmux
     screen of a running worker, or the saved screen of a parked one. A ticket with no worker shows
