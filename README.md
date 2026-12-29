@@ -1669,6 +1669,13 @@ the MinBot step and hr-gate condition 4.
   The card goes to Needs Input, and the PR gets the question once per head: "This PR has no
   changes left, probably because another PR already merged them. Close it as superseded?"
   (platform #611: #613 had pulled in its branch, #613 merged, then #611 merged main).
+  A PR whose only commit is the empty Start commit gets no such question: it was never built, and
+  it is held (tangentswarm #432). The exception is a finished no-code PR (tangentswarm #946,
+  `tangentswarm/nocode.py`): the work was done outside the repo, for example a board setting. It
+  is finished when its worker says so in the PR body ("There is no code change in this PR."), when
+  a Project 6 worker reported done on that head, or when Michal or the owner bot posted a
+  comment that starts with "No-code waiver" ("No-code waiver revoked" ends it). Then the other
+  facts of the check decide, and the PR advances and closes its issue like any other.
 - **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
   also has (`advance.carried`, a GraphQL read of ALL the open PRs, page by page, and their
   last 100 commits; a page that fails is a failed read, never a part of the list). Of PRs

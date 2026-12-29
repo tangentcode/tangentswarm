@@ -46,7 +46,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, localcfg, proc, readyreview, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
@@ -710,7 +710,8 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
       empty     the diff against the base is not empty (else: Needs Input, close as
                 superseded? superseded_to_needs_input). tangentswarm #432: an empty PR whose
                 only commit is the Start commit fails with kind 'unbuilt' instead: it was
-                never built, so no superseded question
+                never built, so no superseded question. tangentswarm #946: unless it is a
+                finished no-code PR (nocode.finished); then the facts below decide
       carries   it carries no commit of another open PR that is not on main yet (carried);
                 the reason names that PR, which has to land first
     prs: open_pr_commits(), or a function that returns it (default: one read of the repo's
@@ -720,9 +721,10 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
     if not head or now != head:
         return 'head', f"head moved to {now[:8] or '-'}, not {(head or '-')[:8]}"
     if empty_diff(d):
-        if start_only(d):  # tangentswarm #432: never asked "superseded?"
-            return 'unbuilt', f"{UNBUILT_WHY} at {head[:8]}"
-        return 'empty', f"{EMPTY_WHY} at {head[:8]}"
+        if not start_only(d):
+            return 'empty', f"{EMPTY_WHY} at {head[:8]}"
+        if not nocode.finished(d, repo):  # tangentswarm #432: never asked "superseded?"; #946: work off-repo
+            return 'unbuilt', f"{UNBUILT_WHY} at {head[:8]}; {nocode.HOW}"
     if d.get('isDraft'):
         return 'draft', 'draft'
     q = open_question(d, repo)
@@ -786,6 +788,9 @@ def minbot_state(d, resolved=(), waits=None):
     end = readyreview.wait_end(d)
     if end is not None:
         extra['ready_wait'] = end
+    done = nocode.finished(d) if empty_diff(d) and start_only(d) else None
+    if done:  # tangentswarm #946: a report or waiver after an 'unbuilt' failure is a change
+        extra['no_code'] = done
     return {**extra, 'head': d.get('headRefOid') or '',
             'decision': codex_decision(d)[0],
             'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
@@ -829,7 +834,7 @@ def save_failed(n, state):
 
 def minbot_facts(head):
     """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
-    return (f"MinBot check passed on {head[:8]}: a diff that is not empty, not a draft, no open question, "
+    return (f"MinBot check passed on {head[:8]}: a diff that is not empty (or a finished no-code PR), not a draft, no open question, "
             "no conflict with main, Codex clean with no open Codex thread, no commit of another open PR, "
             "every CI job green")
 
