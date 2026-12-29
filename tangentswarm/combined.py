@@ -34,7 +34,14 @@ _LINE = re.compile(
     r"|(?P<yes2>approved?)\s+(?:the\s+)?combined\s+scope"
     r"|(?P<no2>(?:do\s+not|don't|did\s+not|didn't|cannot|can't)\s+approve|refuse|reject|revoke|withdraw)\s+(?:the\s+)?combined\s+scope)"
     r"\b(?P<rest>.*)$", re.I)
-_UNSURE = re.compile(r"\?|\b(?:if|unless|until|once|when|provided|except|not|but)\b", re.I)
+# A question or a condition: the line decides nothing, for an approval and for a refusal alike.
+_IF = r"if|once|when|whenever|whether|provided|providing|assuming|as\s+long\s+as|in\s+case"
+_OPEN = re.compile(rf"\?|\b(?:{_IF})\b", re.I)
+# More words that make an approval unclear. After a refusal they change nothing: "not approved
+# until #1416 is split" and "revoked, but keep the PR open" both refuse now.
+_LIMIT = re.compile(r"\b(?:unless|until|except|not|but|only)\b", re.I)
+_GOES_ON = re.compile(rf"^\W*(?:(?:but|and|only|even)\s+)*(?:{_IF}|unless|until|except)\b", re.I)
+_SENTENCE = re.compile(r"(?<=[.!?;])\s+")
 
 
 def _nodes(conn):
@@ -68,24 +75,40 @@ def linked(owners, closes, repo):
     return bool(want) and want <= seen
 
 
+def decisions(text):
+    """[(True for an approval or False for a refusal, the rest of its line)] of the clear decisions
+    in text, in order. A question, or a condition in front of the decision, behind it or at the
+    start of the next line, is no decision of either kind (Codex on PR #990). A refusal is
+    judged by its own sentence only: "Revoked. Ask me if it is not clear." refuses. An approval
+    needs its whole line to be clear."""
+    lines, out = [re.sub(r'[*_`]+', '', x).strip() for x in (text or '').splitlines()], []
+    for at, line in enumerate(lines):
+        m = _LINE.match(line)
+        if not m:
+            continue
+        after = lines[at + 1] if at + 1 < len(lines) else ''
+        rest = m.group('rest') + (f' {after}' if _GOES_ON.match(after) else '')
+        yes = bool(m.group('yes') or m.group('yes2'))
+        front = line[:min(m.start(g) for g in ('yes', 'yes2', 'no', 'no2') if m.group(g))]
+        said = rest if yes else _SENTENCE.split(rest, maxsplit=1)[0]
+        if _OPEN.search(front) or _OPEN.search(said) or (yes and _LIMIT.search(rest)):
+            continue
+        out.append((yes, m.group('rest')))
+    return out
+
+
 def approved(comments, repo):
     """The issue numbers of repo whose combined scope the newest decision in the PR's comments
     (author, body, createdAt) approves; an empty set when there is none, or it was refused.
     Only Michal's words and the owner bot's count (shotswaiver.is_said): never the swarm's own
-    comment, a worker's status line, quoted text, or a line with a condition."""
+    comment, a worker's status line, quoted text, a question, or a line with a condition."""
     from . import oneactive, shotswaiver
     out = set()
     for c in sorted(comments or [], key=lambda c: c.get('createdAt') or ''):
         if 'combined' not in (c.get('body') or '').lower() or not shotswaiver.is_said(c, repo):
             continue
-        for line in shotswaiver.own_words(c['body']).splitlines():
-            m = _LINE.match(re.sub(r'[*_`]+', '', line))
-            if not m:
-                continue
-            if m.group('no') or m.group('no2'):
-                out = set()
-            elif not _UNSURE.search(m.group('rest')):
-                out = set(oneactive.title_refs(m.group('rest'), repo))
+        for yes, rest in decisions(shotswaiver.own_words(c['body'])):
+            out = set(oneactive.title_refs(rest, repo)) if yes else set()
     return out
 
 

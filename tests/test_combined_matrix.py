@@ -119,6 +119,37 @@ def test_the_newest_decision_wins_in_any_order_of_the_read():
     assert verdict(SIBLINGS, [again, no, yes])['kind'] == 'ok'
 
 
+@pytest.mark.parametrize('body', [
+    'Combined scope not approved?', 'Combined scope revoked if #1416 expands further',  # Codex on PR #990
+    'Is the combined scope revoked?', 'Revoke the combined scope?', 'Combined scope revoked once #1416 is split',
+    'Combined scope refused when the tests fail', 'Reject the combined scope as long as CI is red',
+    "I don't approve the combined scope if it grows", 'If the answer is no: combined scope revoked',
+    'Combined scope revoked\nif #1416 expands further', 'Combined scope rejected,\nbut only if #1416 grows',
+    '> Combined scope revoked', 'The worker wrote "combined scope revoked".'])
+def test_a_question_or_a_condition_does_not_end_an_approval(body):
+    later = '2026-12-29T11:00:00Z'
+    for c in (human(body, later), owner_bot(body, later)):
+        assert verdict(SIBLINGS, [human(LINE), c])['kind'] == 'ok'
+    w = World(combined_pr(SIBLINGS, [human(LINE), human(body, later)]))
+    assert w.fixer().check(1441)['kind'] == 'ok' and w.moves == [] and w.drafts == []
+
+
+@pytest.mark.parametrize('body', [
+    'Combined scope not approved', 'Combined scope revoked.', 'I do not approve the combined scope.',
+    'Combined scope not approved until #1416 is split', 'Combined scope revoked, but keep the PR open',
+    'Combined scope revoked. Ask me if it is not clear.', 'Combined scope rejected. Can you split it?',
+    'Combined scope revoked.\nIf you need help, ask.', 'Answer from minbot: combined scope refused: #1415, #1416'])
+def test_a_clear_refusal_ends_an_approval(body):
+    assert verdict(SIBLINGS, [human(LINE), human(body, '2026-12-29T11:00:00Z')])['kind'] == 'two'
+
+
+@pytest.mark.parametrize('body', [
+    LINE + '\nif the tests pass', LINE + '\nbut only when CI is green', LINE + '. Only if CI is green.',
+    LINE + ' as long as it stays small', LINE + ' unless it grows', 'If the answer is yes: ' + LINE])
+def test_a_condition_anywhere_in_an_approval_is_no_approval(body):
+    assert verdict(SIBLINGS, [human(body)])['kind'] == 'two'
+
+
 def test_an_issue_added_after_the_approval_needs_a_new_one():
     assert verdict(SIBLINGS + [node(1500)], [human(LINE)])['kind'] == 'two'
 
