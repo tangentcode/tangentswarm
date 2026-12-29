@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import board, deploy, fetchretry, launcher, localtests, p6launch, stophook, watchdog, worktrees
+from tangentswarm import board, deploy, fetchretry, launcher, localtests, stophook, tslaunch, watchdog, worktrees
 
 RACE = ("error: cannot lock ref 'refs/remotes/origin/main': is at 5ba0bcff00286c7160e10f7529b1002f6bbe3a26 "
         "but expected f86393f27a48989bbb8a2754f5400abd728f3415")
@@ -114,8 +114,8 @@ def by_launcher(c):
     launcher.Launcher(git_dir=c.path, run=subprocess.run).git('fetch', '-q', 'origin', 'main')
 
 
-def by_p6launch(c):
-    p6launch.P6Launcher.git(SimpleNamespace(_git=None, plain=lambda: str(c.path)), 'fetch', '-q', 'origin', 'main')
+def by_tslaunch(c):
+    tslaunch.TSLauncher.git(SimpleNamespace(_git=None, plain=lambda: str(c.path)), 'fetch', '-q', 'origin', 'main')
 
 
 def by_worktrees(c):
@@ -132,7 +132,7 @@ def by_stophook(c):
         raise RuntimeError('fetch failed')
 
 
-SITES = [by_launcher, by_p6launch, by_worktrees, by_localtests, by_stophook]
+SITES = [by_launcher, by_tslaunch, by_worktrees, by_localtests, by_stophook]
 
 
 @pytest.mark.parametrize('site', SITES)
