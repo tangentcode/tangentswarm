@@ -130,7 +130,9 @@ def takes_tickets(name):
 
 
 def _open_issue_target(c):
-    return board.ACTIVE if any(s == 'OPEN' for _, s, _, _ in c['prs']) else board.BACKLOG
+    from . import kept  # tangentswarm #981: an open PR keeps its work, with no closing link yet
+    return board.ACTIVE if any(s == 'OPEN' for _, s, _, _ in c['prs']) or (c['repo'], c['n']) in kept.held() \
+        else board.BACKLOG
 
 
 PARTIAL = 'more PRs close it than one read shows (Codex on PR #309): left alone, a person looks'
@@ -299,6 +301,10 @@ def act(gql, c, b, d, apply, move, close, record):
     try:
         if action == 'close':
             close(fresh, why)
+        elif to == board.BACKLOG:
+            from . import kept  # tangentswarm #981: a hold written since the read
+            if not kept.unless_held(c['repo'], c['n'], lambda: move(fresh, to, b))[0]:
+                return f"{name} ({rule}): an open PR keeps its work now: skipped; the next pass looks again"
         else:
             move(fresh, to, b)
     except Exception as e:  # nothing is recorded: the next pass tries again

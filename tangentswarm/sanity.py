@@ -826,6 +826,8 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     st = slots.load()
     # the launch records hold platform numbers only (slots, webhook.Executor.do_closed)
     hold_issues = {(boardcache.REPO, n) for n in watchdog.launching_issues(st, now)}
+    from . import kept  # tangentswarm #981: Active with no PR of its own until the kept PR closes it
+    hold_issues |= kept.held()
     # an In Progress PR that waits for a Claude (unstarted, or a queued revive: tangentswarm #101)
     hold_prs = {(boardcache.REPO, n) for n in slots.waiting(st=st)}
     # tangentswarm #388: a Project 6 PR whose first start the worker gate held waits for its start

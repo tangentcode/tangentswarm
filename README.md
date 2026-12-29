@@ -1272,6 +1272,18 @@ default 600 s, keyed by `owner/repo`), only when a slot is free. Each launcher r
 before it makes anything. A failed read holds the issue for that pass. `SWARM_COVERED=0` turns
 the check off.
 
+A PR that is closed as a duplicate holds its issue (`tangentswarm/kept.py`, tangentswarm #981).
+When a PR is closed without a merge, its open issue goes from Active to Backlog, and a new worker
+can start. But when an answer on the closed PR (the human's words, or the board owner bot's
+answer) says that another open PR of the same repo keeps the work ("keep the work in #1441", "a
+duplicate of #1441", "#1441 is the PR for #1416"), the issue stays in Active. The launcher starts
+only Backlog issues, so it opens no new PR before the kept PR has its closing link. The hold is
+one record in `kept.json` in the state directory. It ends when the kept PR merges or closes: an
+issue that no PR closes then goes to Backlog. When another closed PR of the issue has no such
+answer, the hold stays. The hourly sweep ends a hold whose event was lost. No other swarm move
+(the sweeps, an approval, an unblock) puts a held issue in Backlog.
+To start a worker during a hold, move the card to Backlog.
+
 Every comment that the swarm posts carries a `<!-- swarm-...` marker. The webhook reads such a
 comment as the swarm's own: never as a Michal comment, an answer or a triage wake.
 
