@@ -51,7 +51,7 @@ export const SHELL_HTML = `
         <label class="toggle" id="petri-wrap" title="On: each board is drawn as the methodology Petri net, each card a chip beside its place (#371). Off: the column grid." hidden><input type="checkbox" id="petri" /> Petri net</label>
         <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
         <label class="toggle" id="show-empty-wrap" title="On: the Table shows all columns. Off: it leaves out the columns with no item." hidden><input type="checkbox" id="show-empty" /> Show empty columns</label>
-        <label class="toggle" id="show-interactive-wrap" title="Interactive windows are tmux sessions that Michal drives by hand (such as dol-cert-caller). They are not tied to a ticket or PR, and usually run for a long time. On: the Table shows them as rows. Off: it leaves them out." hidden><input type="checkbox" id="show-interactive" /> Show interactive windows</label>
+        <label class="toggle" id="show-interactive-wrap" title="Interactive windows are tmux sessions someone drives by hand, not tied to a ticket or PR, and usually long-running. On: the Table shows them as rows. Off: it leaves them out." hidden><input type="checkbox" id="show-interactive" /> Show interactive windows</label>
         <button type="button" id="boards-reload" class="btn icon-btn" title="Reload the boards" aria-label="Reload the boards">&#x21bb;</button>
         <span id="boards-status" class="muted small"></span>
         <span id="agents-active" class="muted small" title="the counted Claudes of the swarm and their cap" hidden></span>

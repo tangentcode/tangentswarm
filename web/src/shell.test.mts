@@ -107,7 +107,7 @@ describe('the status page shell', () => {
     expect(wrap.hidden).toBe(true)
     expect(wrap.textContent!.trim()).toBe('Show interactive windows')
     expect((wrap.querySelector('input#show-interactive') as HTMLInputElement).checked).toBe(false)
-    for (const s of ['tmux', 'dol-cert-caller', 'not tied to a ticket or PR', 'shows them as rows']) expect(wrap.title).toContain(s)
+    for (const s of ['tmux', 'someone drives by hand', 'not tied to a ticket or PR', 'shows them as rows']) expect(wrap.title).toContain(s)
     const main = src('./main.ts')
     expect(main).toContain(`showInteractiveWrapEl.hidden = v !== 'table'`)
     expect(main).toContain('showInteractiveEl.checked = tableOpts.showInteractive')
