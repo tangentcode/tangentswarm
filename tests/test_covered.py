@@ -2,6 +2,7 @@
 closes. The doubt goes to Needs Input with a question for the board owner, and the answer
 releases it. A mention is no link. No network: gh is a fake."""
 import json
+import re
 
 import pytest
 
@@ -31,6 +32,13 @@ class Gh:
         self.prs, self.fail, self.page, self.state = dict(prs or {}), fail, page, state
         self.comment_fail, self.move_fail = comment_fail, move_fail
         self.cards, self.calls, self.comments, self.moves = dict(cards or {}), [], [], []
+        self.batches = []  # the repos of each query for many repos
+
+    def page_of(self, repo, at):
+        nodes = self.prs.get(repo, [])
+        size = self.page or max(len(nodes), 1)
+        return {'pullRequests': {'nodes': nodes[at:at + size],
+                                 'pageInfo': {'hasNextPage': at + size < len(nodes), 'endCursor': str(at + size)}}}
 
     def col(self, k):
         return self.cards.get(k, board.BACKLOG)
@@ -41,6 +49,10 @@ class Gh:
             if self.fail:
                 raise RuntimeError(self.fail)
             v = dict(a.split('=', 1) for a in argv[4::2])
+            many = re.findall(r'(r\d+): repository\(owner:"([^"]+)",name:"([^"]+)"\)', v['query'])
+            if many:  # tangentswarm #957: one aliased query for many repos, the first page of each
+                self.batches.append([f'{o}/{n}' for _, o, n in many])
+                return json.dumps({'data': {a: self.page_of(f'{o}/{n}', 0) for a, o, n in many}})
             repo = f"{v['owner']}/{v['name']}"
             if 'issue(number:$n)' in v['query']:  # the card read
                 k, b = f"{repo}#{v['n']}", board.for_repo(repo)
@@ -50,11 +62,7 @@ class Gh:
                      'fieldValueByName': {'name': col, 'optionId': (board.OPTION if b is board.DEFAULT else b.option)[col]}}]
                 return json.dumps({'data': {'repository': {'issue': {'state': self.state,
                                                                      'projectItems': {'nodes': items}}}}})
-            nodes, at = self.prs.get(repo, []), int(v.get('c') or 0)
-            size = self.page or max(len(nodes), 1)
-            r = {'pullRequests': {'nodes': nodes[at:at + size],
-                                  'pageInfo': {'hasNextPage': at + size < len(nodes), 'endCursor': str(at + size)}}}
-            return json.dumps({'data': {'repository': r}})
+            return json.dumps({'data': {'repository': self.page_of(repo, int(v.get('c') or 0))}})
         if argv[:3] == ['gh', 'project', 'item-edit']:
             if self.move_fail:
                 raise RuntimeError(self.move_fail)
@@ -375,7 +383,8 @@ class FailFor(Gh):
         self.bad, self.why = set(bad), why
 
     def __call__(self, argv):
-        if argv[:3] == ['gh', 'api', 'graphql'] and any(f"name={r.split('/')[1]}" in argv for r in self.bad):
+        if argv[:3] == ['gh', 'api', 'graphql'] and any(
+                f"name={r.split('/')[1]}" in argv or f'name:"{r.split("/")[1]}"' in argv[4] for r in self.bad):
             self.calls.append(argv)
             raise RuntimeError(self.why)
         return super().__call__(argv)
@@ -416,6 +425,73 @@ def test_a_rate_limit_stops_the_scan(tmp_path):
     assert gh.reads() == 1 and '3 issue(s) wait for the next pass' in out[0]
     with pytest.raises(C.Covered, match='could not be read'):  # the launch holds, never crashes
         C.check(PTW, 1, sh=gh, path=tmp_path / 'c.json', scan=(PTW,))
+
+
+# -- tangentswarm #957: one query for the open PRs of the other repos ------------------------------
+
+def test_the_other_repos_are_read_with_one_query(tmp_path):
+    """The scan of N repos was N gh process chains. Now: the own repo, then one for the rest."""
+    others = [f'o/r{k}' for k in range(C.BATCH)]
+    gh = Gh({others[-1]: [pr(5, '', [closes(78, PTW)])]})
+    why, found = C.why_covered(PTW, 78, sh=gh, path=tmp_path / 'c.json', scan=[PTW, *others])
+    assert found == [{'pr': f'{others[-1]}#5'}] and 'open PR' in why
+    assert len(gh.calls) == 2 and gh.batches == [others]
+    gh.calls.clear()  # each repo of the query is in the cache for the pickers
+    assert C.why_covered(PTW, 78, sh=gh, path=tmp_path / 'c.json', scan=[PTW, *others])[1] == found
+    assert gh.calls == []
+
+
+def test_more_repos_than_one_query_holds(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, 'BATCH', 2)
+    others = [f'o/r{k}' for k in range(5)]
+    gh = Gh()
+    assert C.why_covered(PTW, 78, sh=gh, path=tmp_path / 'c.json', scan=[PTW, *others]) == ('', [])
+    assert gh.batches == [others[:2], others[2:4]] and gh.reads('o/r4') == 1
+
+
+def test_only_the_repos_with_an_old_record_are_read_again(tmp_path):
+    p, gh = tmp_path / 'c.json', Gh()
+    C.repo_links(TS, sh=gh, path=p, now=100)
+    C.read_many([PTW, TS, METH], sh=gh, path=p, now=101)
+    assert gh.batches == [[PTW, METH]]
+
+
+def test_the_next_page_of_a_repo_in_the_query_is_read(tmp_path):
+    gh = Gh({TS: [pr(100 + k) for k in range(4)] + [pr(522, '', [closes(78, PTW)])]}, page=2)
+    assert C.why_covered(PTW, 78, sh=gh, path=tmp_path / 'c.json', scan=REPOS)[1] == [{'pr': f'{TS}#522'}]
+    assert gh.batches == [[TS, METH]] and gh.reads(TS) == 2  # pages 2 and 3
+
+
+def test_a_failed_query_reads_each_repo_alone_and_caches_only_the_good_ones(tmp_path):
+    """Class 3: the bad repo is no answer and is not cached; the good one still counts."""
+    p, gh = tmp_path / 'c.json', FailFor({METH}, prs={TS: [pr(522, '', [closes(78, PTW)])]})
+    got = C.read_many([TS, METH], sh=gh, path=p, now=100)
+    assert got[TS]['closes'] == {f'{PTW}#78': [f'{TS}#522']} and isinstance(got[METH], RuntimeError)
+    assert set(json.loads(p.read_text())['repos']) == {TS}
+
+
+def test_a_repo_that_is_missing_in_the_answer_is_not_read_as_no_prs(tmp_path):
+    class Null(Gh):
+        def page_of(self, repo, at):
+            return None if repo == METH else super().page_of(repo, at)
+    got = C.read_many([TS, METH], sh=Null(), path=tmp_path / 'c.json', now=100)
+    assert got[TS]['closes'] == {} and isinstance(got[METH], RuntimeError)
+
+
+def test_a_rate_limit_of_the_query_ends_the_reads(tmp_path):
+    p, gh = tmp_path / 'c.json', Gh(fail='API rate limit exceeded')
+    got = C.read_many([PTW, TS, METH], sh=gh, path=p)
+    assert len(gh.calls) == 1 and set(got) == {PTW, TS, METH} and not p.exists()
+    assert all(isinstance(e, RuntimeError) for e in got.values())
+
+
+def test_an_older_query_never_replaces_a_newer_record(tmp_path):
+    """Class 5: a slow query that ends after a newer read of one of its repos."""
+    p = tmp_path / 'c.json'
+    C.repo_links(TS, sh=Gh({TS: [pr(522, '', [closes(78, PTW)])]}), max_age=0, path=p, now=200)
+    C.read_many([TS, METH], sh=Gh(), max_age=0, path=p, now=100)
+    repos = json.loads(p.read_text())['repos']
+    assert repos[TS]['at'] == 200 and repos[TS]['closes'] and repos[METH]['at'] == 100
 
 
 def test_the_flag_turns_the_checks_off(monkeypatch, tmp_path):

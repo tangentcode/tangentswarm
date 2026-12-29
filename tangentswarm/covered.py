@@ -26,9 +26,11 @@ There is no override label and no silent hold in Backlog.
 Two checks, as in blockers.py:
 
   pick time    the Backlog pickers (advance.Advance.signal for Project 4, p6merge.backlog_pull
-               for Project 6) skip a covered issue and ask the question. One GraphQL read per
-               repo gives the open PRs; it is cached for TTL s (keyed by owner/repo) and made
-               only when a slot is free.
+               for Project 6) skip a covered issue and ask the question. A GraphQL read gives
+               the open PRs of each repo; it is cached for TTL s (keyed by owner/repo) and made
+               only when a slot is free. tangentswarm #957: the issue's own repo is read alone,
+               and the other repos with ONE aliased query (read_many). One query for each repo
+               was 699 of the 2766 gh process chains that swarm-promoted started in an hour.
   launch time  launcher.Launcher.launch and tslaunch.TSLauncher.launch read again (max_age 0)
                right before anything is made, and raise Covered (nothing made). An issue that
                was asked about and answered starts only when a fresh read of its card shows
@@ -50,6 +52,8 @@ MARK = '<!-- swarm-covered -->'
 
 _PRS = """pullRequests(states:OPEN, first:50, after:$c){pageInfo{hasNextPage endCursor} nodes{number
   closingIssuesReferences(first:20){nodes{number repository{nameWithOwner}}}}}"""
+_FIRST = _PRS.replace(', after:$c', '')  # the first page, for the query of many repos
+BATCH = 30  # repos in one aliased query
 PRS_Q = "query($owner:String!,$name:String!,$c:String){repository(owner:$owner,name:$name){%s}}" % _PRS
 CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issue(number:$n){state projectItems(first:20){nodes{id project{id}
@@ -123,12 +127,13 @@ def _gh(argv):
     return (tick.sh(argv, check=True).stdout or '').strip()
 
 
-def fetch(repo, sh=None):
-    """The open PR nodes of repo, read now. Raises on any error: the outcome is unknown."""
+def fetch(repo, sh=None, prs=(), cursor=None):
+    """The open PR nodes of repo, read now. Raises on any error: the outcome is unknown.
+    prs, cursor: the pages that the caller already has, and where the next page starts."""
     from . import ghretry
     sh = sh or _gh
     owner, name = repo.split('/', 1)
-    prs, cursor = [], None
+    prs = list(prs)
     while True:
         argv = ['gh', 'api', 'graphql', '-f', f'query={PRS_Q}', '-f', f'owner={owner}', '-f', f'name={name}']
         argv += ['-f', f'c={cursor}'] if cursor else []
@@ -145,6 +150,84 @@ def fetch(repo, sh=None):
         cursor = page['endCursor']
 
 
+def fetch_many(repos, sh=None):
+    """{repo: its open PR nodes} of repos, read now with ONE aliased query (tangentswarm #957).
+    The next pages of a repo with more PRs are read alone. Raises on any error."""
+    from . import ghretry
+    sh = sh or _gh
+    parts = []
+    for i, repo in enumerate(repos):
+        owner, name = repo.split('/', 1)
+        parts.append(f'r{i}: repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{{_FIRST}}}')
+    argv = ['gh', 'api', 'graphql', '-f', f"query=query{{{' '.join(parts)}}}"]
+    data = json.loads(ghretry.retry(lambda: sh(argv), backoff=())).get('data') or {}
+    out = {}
+    for i, repo in enumerate(repos):
+        got = (data.get(f'r{i}') or {}).get('pullRequests')
+        if not isinstance(got, dict):
+            raise RuntimeError(f"no open PR list in the answer for {repo}")
+        page = got.get('pageInfo') or {}
+        out[repo] = got.get('nodes') or []
+        if page.get('hasNextPage'):
+            out[repo] = fetch(repo, sh, out[repo], page['endCursor'])
+    return out
+
+
+def _young(rec, max_age, now):
+    return bool(rec) and isinstance(rec.get('closes'), dict) and now - float(rec.get('at') or 0) < max_age
+
+
+def _keep(recs, path):
+    """Cache recs ({repo: record}) under the lock; never an older read over a newer one."""
+    with _locked(path):
+        d = _read(path)
+        new = {r: rec for r, rec in recs.items() if float((d['repos'].get(r) or {}).get('at') or 0) <= rec['at']}
+        if new:
+            d['repos'].update(new)
+            _write(path, d)
+
+
+def read_many(repos, sh=None, max_age=TTL, path=None, now=None):
+    """{repo: its repo_links record, or the error of its read} (tangentswarm #957). The repos
+    with no young record in the cache are read with one query for each BATCH of them. When that
+    query fails, each of its repos is read alone, so one bad repo never hides the others. A
+    rate limit ends the reads: it is the answer of every repo that is not read yet."""
+    from . import gqlmeter
+    path = Path(path) if path else cache_path()
+    now = time.time() if now is None else now
+    out = {}
+    if max_age > 0:
+        with _locked(path):
+            kept = _read(path)['repos']
+        out = {r: kept[r] for r in repos if _young(kept.get(r), max_age, now)}
+    miss = [r for r in repos if r not in out]
+
+    def limited(e):
+        return isinstance(e, gqlmeter.RateLimited) or gqlmeter.is_rate_limit(str(e))
+    for i in range(0, len(miss), BATCH):
+        chunk = miss[i:i + BATCH]
+        if len(chunk) > 1:
+            try:
+                got = {r: dict(links(prs, r), at=now) for r, prs in fetch_many(chunk, sh).items()}
+            except Exception as e:
+                if limited(e):
+                    out.update({r: e for r in miss[i:]})
+                    return out
+            else:
+                _keep(got, path)
+                out.update(got)
+                continue
+        for r in chunk:
+            try:
+                out[r] = repo_links(r, sh=sh, max_age=0, path=path, now=now)
+            except Exception as e:
+                out[r] = e
+                if limited(e):
+                    out.update({x: e for x in miss if x not in out})
+                    return out
+    return out
+
+
 def repo_links(repo, sh=None, max_age=TTL, path=None, now=None):
     """links() of repo's open PRs. From the cache when it is younger than max_age. A fresh
     read is cached under the lock (keyed by owner/repo). A failed read raises and caches
@@ -154,14 +237,10 @@ def repo_links(repo, sh=None, max_age=TTL, path=None, now=None):
     if max_age > 0:
         with _locked(path):
             rec = _read(path)['repos'].get(repo)
-        if rec and isinstance(rec.get('closes'), dict) and now - float(rec.get('at') or 0) < max_age:
+        if _young(rec, max_age, now):
             return rec
     rec = dict(links(fetch(repo, sh=sh), repo), at=now)
-    with _locked(path):
-        d = _read(path)
-        if float((d['repos'].get(repo) or {}).get('at') or 0) <= now:  # never an older read over a newer one
-            d['repos'][repo] = rec
-            _write(path, d)
+    _keep({repo: rec}, path)
     return rec
 
 
@@ -190,12 +269,11 @@ def find(repo, n, sh=None, max_age=TTL, path=None, now=None, scan=None, memo=Non
     memo = {} if memo is None else memo
     # Codex on PR #522: the issue's own repo is read first; its own PR ends the scan at once, so a
     # failed read of another repo does not hold an issue that has its own PR.
-    for r in dict.fromkeys((repo,) + tuple(scan or _scan(repo))):
-        if r not in memo:
-            try:
-                memo[r] = repo_links(r, sh=sh, max_age=max_age, path=path, now=now)
-            except Exception as e:
-                memo[r] = e
+    order = list(dict.fromkeys((repo,) + tuple(scan or _scan(repo))))
+    for r in order:
+        if r not in memo:  # tangentswarm #957: the own repo alone, then all the others at once
+            want = [r] if r == repo else [x for x in order if x not in memo]
+            memo.update(read_many(want, sh=sh, max_age=max_age, path=path, now=now))
         if isinstance(memo[r], Exception):
             failed = failed or memo[r]
             if r == repo:
