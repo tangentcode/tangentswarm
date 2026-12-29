@@ -43,6 +43,15 @@ retired, Michal 2026-11-14 7:23 PM ET). Issues with the `work2` label stay in In
 are never promoted to Active, and if found in Active they are demoted
 back to Inbox. Their PRs do not count.
 
+  active-gate --sweep --demote --promote-missing
+                             both passes in one run (tangentswarm #968): one
+                             board read, the demotions first, then the
+                             promotions from the board after them. An error
+                             in the sweep does not stop the promotions.
+
+Issues are read in batches (ISSUE_BATCH in one query). An issue is read again
+right before its card is moved, and the move is decided from that read.
+
 Read-only unless --demote or --promote-missing is set. Idempotent.
 Every --demote/--promote decision is appended to ~/.local/state/active-gate.log.
 Exit 0 = all pass, 1 = some fail, 2 = usage/tool error.
@@ -144,10 +153,7 @@ query($c:String){
 }
 """
 
-ISSUE_Q = """
-query($n:Int!){
-  repository(owner:"tangentcode", name:"platform"){
-    issue(number:$n){
+ISSUE_FIELDS = """
       id number title state stateReason
       labels(first:30){nodes{name}}
       subIssues(first:50){nodes{number state title} pageInfo{hasNextPage}}
@@ -179,10 +185,18 @@ query($n:Int!){
           }
         }
       }
+"""
+
+ISSUE_Q = """
+query($n:Int!){
+  repository(owner:"tangentcode", name:"platform"){
+    issue(number:$n){
+      ...F
     }
   }
 }
-"""
+fragment F on Issue{""" + ISSUE_FIELDS + "}\n"
+ISSUE_BATCH = 20  # issues in one query of fetch_issues (tangentswarm #968)
 
 
 def sh(*a, check=True):
@@ -498,6 +512,53 @@ def fetch_issue(n):
     return gql(ISSUE_Q, n=n)["repository"]["issue"]
 
 
+def fetch_issues(nums):
+    """{number: issue} for nums from one query (tangentswarm #968). An issue that GitHub does not
+    give is left out."""
+    if len(nums) == 1:
+        return {nums[0]: fetch_issue(nums[0])}
+    parts = " ".join(f"i{int(n)}:issue(number:{int(n)}){{...F}}" for n in nums)
+    data = gql(f'query{{repository(owner:"tangentcode", name:"platform"){{{parts}}}}}\n'
+               f"fragment F on Issue{{{ISSUE_FIELDS}}}")
+    return {int(k[1:]): i for k, i in data["repository"].items() if i}
+
+
+class Issues:
+    """The issues of one run (tangentswarm #968). read() gets many of them in batches; get()
+    gives one, from GitHub when no batch has it."""
+
+    def __init__(self):
+        self.got = {}
+
+    def read(self, nums):
+        want = [n for n in dict.fromkeys(nums) if n not in self.got]
+        for i in range(0, len(want), ISSUE_BATCH):
+            try:
+                self.got.update(fetch_issues(want[i:i + ISSUE_BATCH]))
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+                # one bad issue fails the whole query: get() reads the issues of this batch alone,
+                # so only the bad one is an error, as before the batches
+                print(f"active-gate: batch read failed, reading one by one: {e}", file=sys.stderr)
+
+    def get(self, n):
+        if n not in self.got:
+            self.got[n] = fetch_issue(n)
+        return self.got[n]
+
+    def again(self, n):
+        """Issue n read now: right before a move, or after one."""
+        self.forget(n)
+        return self.get(n)
+
+    def forget(self, n):
+        self.got.pop(n, None)
+
+
+def set_col(item, col):
+    """Record in the board read that item's card is in col now, so no second board read is needed."""
+    item["fieldValueByName"] = {"name": col, "optionId": OPT.get(col)}
+
+
 def classify_item(item):
     """Return a tuple for an Active (or any) project item: typ, number, title, state, id, item_id, col."""
     col = col_of(item.get("fieldValueByName"))
@@ -515,10 +576,10 @@ def pr_board_from_items(items):
     return board
 
 
-def evaluate_item(item, pr_board=None):
+def evaluate_item(item, pr_board=None, read=None):
     typ, num, title, state, _nid, item_id, col = classify_item(item)
     if typ == "Issue":
-        issue = fetch_issue(num)
+        issue = (read or fetch_issue)(num)
         rows, ok, kind = eval_issue(issue, pr_board)
         return dict(typ=typ, number=num, title=title, col=col, item_id=item_id,
                     rows=rows, ok=ok, kind=kind, issue=issue)
@@ -586,88 +647,32 @@ def demote_status(kind):
     return None
 
 
-def main(argv):
-    sweep = "--sweep" in argv
-    demote = "--demote" in argv
-    promote = "--promote-missing" in argv
-    nums = [int(a) for a in argv if a.isdigit()]
-    if demote and not sweep:
-        print("active-gate: --demote requires --sweep", file=sys.stderr)
-        return 2
-    if promote and (demote or sweep or nums):
-        print("active-gate: --promote-missing cannot mix with --sweep, --demote, or issue numbers",
-              file=sys.stderr)
-        return 2
-    if not nums and not sweep and not promote and any(
-            a.startswith("-") and a not in ("--sweep", "--demote", "--promote-missing", "-h", "--help")
-            for a in argv):
-        print(__doc__)
-        return 2
-    if "-h" in argv or "--help" in argv:
-        print(__doc__)
-        return 0
+def demotion(ev):
+    """(column, why, log verdict) for an item that fails the gate: the column its card goes to,
+    or None and why it stays."""
+    if ev["kind"] in ("unlinked", "pending"):
+        return None, f"needs-launch (no linked PR; leaving in {ev['col']})", ("needs-launch", ev["kind"])
+    dest = demote_status(ev["kind"])
+    if not dest or not ev["item_id"]:
+        why = "no destination" if not dest else "no project item id"
+        return None, f"not moved ({why})", ("SKIP", why)
+    if ev["col"] == dest:
+        return None, f"already in {dest}", None
+    # Not assigned only (card not in Active or later), but the issue is otherwise
+    # valid: do not kick a linked in-progress issue out of Active.
+    if ev["kind"] == "unassigned" and ev["issue"]:
+        has_link = any(name.startswith("open sub-issues") and rok for name, rok, _ in ev["rows"])
+        is_open = any(name == "open issue" and rok for name, rok, _ in ev["rows"])
+        if has_link and is_open:
+            return None, "not moved (only the swarm-assigned check fails; it has a link)", \
+                ("SKIP-UNASSIGNED", "has link; card not in Active or later")
+    return dest, "", None
 
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    lock = open(LOCK, "w")
-    if demote or promote:
-        fcntl.flock(lock, fcntl.LOCK_EX)
 
+def sweep_pass(items, issues, nums=(), sweep=True, demote=False):
+    """Check the Active cards (or the issues nums) and, with demote, move the failing ones. Each
+    move is also recorded in items. Returns the exit code."""
     rc = 0
-    items = project_items()
-
-    if promote:
-        print(f"promote-missing {datetime.now(ET):%-I:%M %p} ET: open swarm-assigned issues with a link")
-        # Swarm-assigned = the card is in Active or a later column; plus Inbox, Triage, Discuss and Backlog issues (below).
-        assigned_cols = {"Active", "In Progress", "Auto Review", "Pre-Merge", "Merge Queue", "Needs Input", "Ready", "Pending",
-                         "Human Review"}  # tangentswarm #741: Merge Queue; #795: Pre-Merge
-        want = set()
-        on_board = {}
-        pr_board = pr_board_from_items(items)
-        for it in items:
-            typ, num, title, state, nid, item_id, col = classify_item(it)
-            if typ == "Issue" and num:
-                on_board[num] = (item_id, col, state, title)
-                # Inbox, Triage, Discuss and Backlog issues with a linked flow PR must be
-                # promotable too (tangentswarm #612).
-                if state == "OPEN" and (col in PRE_ACTIVE_COLS or col in assigned_cols):
-                    want.add(num)
-        for n in sorted(want):
-            issue = fetch_issue(n)
-            rows, ok, kind = eval_issue(issue, pr_board)
-            item_id, col = card_of(issue)
-            title = issue["title"]
-            labels = {l["name"].lower() for l in issue["labels"]["nodes"]}
-            if WORK2 in labels:
-                print(f"  #{n:<4} work2  card={col or 'Inbox'}  (side lane stays in Inbox)")
-                continue
-            held = triage_held(n, col, labels)
-            if held:
-                print(f"  #{n:<4} held  card={col}  ({held})")
-                continue
-            # Promote an issue whose card is not yet in Active only for an open linked PR in a
-            # flow column (tangentswarm #612). Open sub-issues alone do not take an issue out
-            # of Inbox, Triage, Discuss or Backlog (Codex on PR #615); they count only for an
-            # issue the swarm already has (kind 'ok').
-            has_flow_pr = bool(flow_pr_nums(linked_pr_nums(issue), pr_board))
-            promote_ok = (kind == "ok") or (kind == "unassigned" and has_flow_pr and col in PRE_ACTIVE_COLS)
-            if not promote_ok:
-                print(f"  #{n:<4} skip  card={col or '-'}  (does not yet pass the Active rule)")
-                for name, rok, why in rows:
-                    if not rok:
-                        print(f"         FAIL  {name}: {why}")
-                continue
-            if col == "Active" and item_id:
-                print(f"  #{n:<4} already Active  {title[:50]}")
-                continue
-            if not item_id:
-                item_id = add_to_project(f"https://github.com/{REPO}/issues/{n}")
-                col = "(added)"
-            move(item_id, "Active")
-            log("promote", n, "PROMOTED", f"from {col}")
-            print(f"  #{n:<4} {col or '-':<16} -> Active  {title[:50]}")
-        return 0
-
-    # dry run / sweep
     print(f"{'sweep' if sweep or not nums else 'check'} {datetime.now(ET):%-I:%M %p} ET: Active column")
     pr_board = pr_board_from_items(items)
     targets = []
@@ -685,7 +690,7 @@ def main(argv):
             else:
                 # Issue may exist but have no card, or the number is a PR, etc.
                 try:
-                    issue = fetch_issue(n)
+                    issue = issues.get(n)
                 except RuntimeError as e:
                     print(f"#{n} not found: {e}")
                     rc = 1
@@ -707,43 +712,40 @@ def main(argv):
         print("  (no Active cards)" if not nums else "  (no matching cards)")
         return 0
 
+    issues.read(num for typ, num, *_ in map(classify_item, targets) if typ == "Issue")
     linked = []
     for it in targets:
-        ev = evaluate_item(it, pr_board)
+        ev = evaluate_item(it, pr_board, issues.get)
+        now_col = None
+        if demote and ev["issue"] and not ev["ok"] and demotion(ev)[0]:
+            # the batch read can be old by now: decide the move from a read made right before it
+            ev = evaluate_item(it, pr_board, issues.again)
+            card, col = card_of(ev["issue"])
+            if card and col != ev["col"]:
+                now_col = col or "no column"
         for p in ((ev.get("issue") or {}).get("closedByPullRequestsReferences") or {}).get("nodes") or []:
             if p["state"] == "OPEN" and p["number"] not in linked:
                 linked.append(p["number"])
         ok = show(ev["number"], ev["title"], ev["typ"], ev["col"], ev["rows"], ev["kind"])
         if not ok:
             rc = 1
-        if not demote:
+        if not demote or ev["ok"]:
             continue
-        if ev["ok"]:
+        if now_col:
+            print(f"        not moved (the card is in {now_col} now)")
+            log("demote", ev["number"], "SKIP", f"card is in {now_col} now")
+            set_col(it, col)
             continue
-        if ev["kind"] in ("unlinked", "pending"):
-            print(f"        needs-launch (no linked PR; leaving in {ev['col']})")
-            log("demote", ev["number"], "needs-launch", ev["kind"])
+        dest, why, verdict = demotion(ev)
+        if not dest:
+            print(f"        {why}")
+            if verdict:
+                log("demote", ev["number"], *verdict)
             continue
-        dest = demote_status(ev["kind"])
-        if not dest or not ev["item_id"]:
-            why = "no destination" if not dest else "no project item id"
-            print(f"        not moved ({why})")
-            log("demote", ev["number"], "SKIP", why)
-            continue
-        if ev["col"] == dest:
-            print(f"        already in {dest}")
-            continue
-        # Not assigned only (card not in Active or later), but the issue is otherwise
-        # valid: do not kick a linked in-progress issue out of Active.
-        if ev["kind"] == "unassigned" and ev["issue"]:
-            _, _, link_kind_unused = ev["kind"], None, None
-            has_link = any(name.startswith("open sub-issues") and rok for name, rok, _ in ev["rows"])
-            is_open = any(name == "open issue" and rok for name, rok, _ in ev["rows"])
-            if has_link and is_open:
-                print("        not moved (only the swarm-assigned check fails; it has a link)")
-                log("demote", ev["number"], "SKIP-UNASSIGNED", "has link; card not in Active or later")
-                continue
+        if ev["issue"]:
+            issues.forget(ev["number"])  # before the move: a failed move can still have moved the card
         move(ev["item_id"], dest)
+        set_col(it, dest)
         log("demote", ev["number"], f"DEMOTED-{dest.upper().replace(' ', '-')}", ev["kind"])
         print(f"        -> moved to {dest} ({ev['kind']})")
     lab = _labels()
@@ -753,6 +755,121 @@ def main(argv):
         except Exception as e:
             print(f"  label-sync failed: {e}")
     return rc
+
+
+def promotion(n, issue, pr_board):
+    """(promote, line, item id, column) for issue n: whether its card goes to Active, and the
+    line that says why not."""
+    rows, ok, kind = eval_issue(issue, pr_board)
+    item_id, col = card_of(issue)
+    labels = {l["name"].lower() for l in issue["labels"]["nodes"]}
+    if WORK2 in labels:
+        return False, f"  #{n:<4} work2  card={col or 'Inbox'}  (side lane stays in Inbox)", item_id, col
+    held = triage_held(n, col, labels)
+    if held:
+        return False, f"  #{n:<4} held  card={col}  ({held})", item_id, col
+    # Promote an issue whose card is not yet in Active only for an open linked PR in a
+    # flow column (tangentswarm #612). Open sub-issues alone do not take an issue out
+    # of Inbox, Triage, Discuss or Backlog (Codex on PR #615); they count only for an
+    # issue the swarm already has (kind 'ok').
+    has_flow_pr = bool(flow_pr_nums(linked_pr_nums(issue), pr_board))
+    if not (kind == "ok" or (kind == "unassigned" and has_flow_pr and col in PRE_ACTIVE_COLS)):
+        lines = [f"  #{n:<4} skip  card={col or '-'}  (does not yet pass the Active rule)"]
+        lines += [f"         FAIL  {name}: {why}" for name, rok, why in rows if not rok]
+        return False, "\n".join(lines), item_id, col
+    if col == "Active" and item_id:
+        return False, f"  #{n:<4} already Active  {issue['title'][:50]}", item_id, col
+    return True, "", item_id, col
+
+
+def promote_pass(items, issues):
+    """Move each issue that passes the Active rule into Active. Returns the exit code."""
+    print(f"promote-missing {datetime.now(ET):%-I:%M %p} ET: open swarm-assigned issues with a link")
+    # Swarm-assigned = the card is in Active or a later column; plus Inbox, Triage, Discuss and Backlog issues (below).
+    assigned_cols = {"Active", "In Progress", "Auto Review", "Pre-Merge", "Merge Queue", "Needs Input", "Ready", "Pending",
+                     "Human Review"}  # tangentswarm #741: Merge Queue; #795: Pre-Merge
+    want = set()
+    pr_board = pr_board_from_items(items)
+    for it in items:
+        typ, num, title, state, nid, item_id, col = classify_item(it)
+        # Inbox, Triage, Discuss and Backlog issues with a linked flow PR must be
+        # promotable too (tangentswarm #612).
+        if typ == "Issue" and num and state == "OPEN" and (col in PRE_ACTIVE_COLS or col in assigned_cols):
+            want.add(num)
+    issues.read(sorted(want))
+    for n in sorted(want):
+        yes, line, item_id, col = promotion(n, issues.get(n), pr_board)
+        if yes:  # the batch read can be old by now: decide the move from a read made right before it
+            yes, line, item_id, col = promotion(n, issues.again(n), pr_board)
+        if not yes:
+            print(line)
+            continue
+        title = issues.get(n)["title"]
+        if not item_id:
+            item_id = add_to_project(f"https://github.com/{REPO}/issues/{n}")
+            col = "(added)"
+        move(item_id, "Active")
+        log("promote", n, "PROMOTED", f"from {col}")
+        print(f"  #{n:<4} {col or '-':<16} -> Active  {title[:50]}")
+    return 0
+
+
+def both_passes():
+    """tangentswarm #968: --sweep --demote, then --promote-missing, from one board read. Each pass
+    catches its own error, as two processes did: a failed sweep does not stop the promotions.
+    After a sweep that failed, a card can be where no answer said, so the promotions then read
+    the board and the issues again, as the second process did."""
+    items, issues, errs, rc = None, Issues(), [], 0
+    try:
+        items = project_items()
+        rc = sweep_pass(items, issues, demote=True)
+    except (Exception, SystemExit) as e:
+        errs.append(f"--sweep: {type(e).__name__}: {e}")
+        items, issues = None, Issues()
+    try:
+        promote_pass(project_items() if items is None else items, issues)
+    except (Exception, SystemExit) as e:
+        errs.append(f"--promote-missing: {type(e).__name__}: {e}")
+    sys.stdout.flush()
+    for e in errs:
+        print("active-gate error: " + " ".join(e.split()), file=sys.stderr)
+    return 2 if errs else rc
+
+
+def main(argv):
+    sweep = "--sweep" in argv
+    demote = "--demote" in argv
+    promote = "--promote-missing" in argv
+    nums = [int(a) for a in argv if a.isdigit()]
+    if demote and not sweep:
+        print("active-gate: --demote requires --sweep", file=sys.stderr)
+        return 2
+    if promote and (nums or sweep != demote):
+        # the callers look for "cannot mix" (tangentswarm/activegate.py): an installed copy from
+        # before #968 says it for the two passes in one run
+        print("active-gate: --promote-missing cannot mix with issue numbers, or with --sweep without --demote",
+              file=sys.stderr)
+        return 2
+    if not nums and not sweep and not promote and any(
+            a.startswith("-") and a not in ("--sweep", "--demote", "--promote-missing", "-h", "--help")
+            for a in argv):
+        print(__doc__)
+        return 2
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock = open(LOCK, "w")
+    if demote or promote:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    if promote and demote:
+        return both_passes()
+    items = project_items()
+    if promote:
+        return promote_pass(items, Issues())
+    return sweep_pass(items, Issues(), nums, sweep, demote)
 
 
 if __name__ == "__main__":

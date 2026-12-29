@@ -79,6 +79,8 @@ def load_gate(tmp_path, monkeypatch):
     g._board = lambda: tsboard   # this checkout's board.py, not SWARM_HOOK_SRC
     g.project_items = lambda: list(g.items)
     g.fetch_issue = lambda n: g.issues[n]
+    g.real_fetch_issues = g.fetch_issues
+    g.fetch_issues = lambda nums: {n: g.issues[n] for n in nums}
     g.move = lambda item, status: g.moves.append((item, status))
     g.add_to_project = no_network
     return g

@@ -653,7 +653,7 @@ def merged_payload(base='main', merged=True, n=540):
 
 def test_a_merge_into_main_wakes_swarm_promoted_before_the_done_move_and_the_sweeps():
     """tangentswarm #67 (a): SIGUSR1 to swarm-promoted is the FIRST thing a merge into main
-    does: before the cascade, the Done-card move and active-gate --sweep / --promote-missing."""
+    does: before the cascade, the Done-card move and active-gate --sweep --demote --promote-missing."""
     order = []
     ex = Fake(col=board.HUMAN_REVIEW, full={'closingIssuesReferences': {'nodes': []}})
     ex.signal_promoted = lambda: order.append('signal') or 'woken (test)'
@@ -662,9 +662,9 @@ def test_a_merge_into_main_wakes_swarm_promoted_before_the_done_move_and_the_swe
     W.handle('pull_request', merged_payload(), ex=ex)
     assert order[0] == 'signal' and order.count('signal') == 1
     done = next(i for i, c in enumerate(order) if isinstance(c, list) and c[-1] == board.OPTION[board.DONE])
-    sweep = next(i for i, c in enumerate(order) if isinstance(c, list) and c[1:] == ['--sweep', '--demote'])
-    missing = next(i for i, c in enumerate(order) if isinstance(c, list) and c[1:] == ['--promote-missing'])
-    assert 0 < order.index('cascade') < done < sweep < missing
+    gate = [i for i, c in enumerate(order) if isinstance(c, list) and c[0].endswith('active-gate')]
+    assert [order[i][1:] for i in gate] == [['--sweep', '--demote', '--promote-missing']]  # one run (#968)
+    assert 0 < order.index('cascade') < done < gate[0]
     assert any('swarm-promoted woken' in d for d in ex.done)
     assert W.PROMOTED_WOKEN == []  # the injected signal ran, never the module default
 

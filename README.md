@@ -1031,7 +1031,10 @@ idle-dirty, asking, input, menu, exited). It then does the safe mechanical moves
 - A draft In Progress PR whose Claude is finished (idle, clean worktree, local HEAD is
   the pushed PR head, no open Codex findings, head merges cleanly onto origin/main) is
   marked ready and moved to Auto Review, with one `@codex review` per head.
-- `active-gate --sweep --demote` and `active-gate --promote-missing` run as they are.
+- `active-gate --sweep --demote --promote-missing` runs as it is: the demotions, then the
+  promotions, from one board read (tangentswarm #968). The two passes also still run alone:
+  `active-gate --sweep --demote` and `active-gate --promote-missing`. When the installed copy
+  is older than #968 and refuses the combined run, the webhook and the tick run the two apart.
   The source of `active-gate` is `bin/active-gate` in this repo (tangentswarm #140). An
   Active issue whose linked open PRs are all in Deferred, with no open sub-issue, moves to
   Deferred; an issue with no linked PR stays needs-launch. No ticket
