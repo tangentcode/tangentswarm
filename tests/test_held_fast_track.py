@@ -160,3 +160,90 @@ def test_a_held_queue_that_cannot_be_read_pulls_nothing(monkeypatch):
     monkeypatch.setattr(L, 'held_waiting', boom)
     launched, res = pull(1, [issue(5)])
     assert launched == [] and not res['ran'] and 'held launches' in res['note']
+
+
+# -- Codex on PR #963: the priority of a held launch is read again before it is compared --------
+
+def gql_of(nodes, asked=None):
+    """A fake gql for read_pick: nodes {number: node}, by the numbers in the query."""
+    import re
+
+    def gql(q):
+        if asked is not None:
+            asked.append(q)
+        return {f'i{i}': {'issue': nodes.get(int(n))}
+                for i, n in re.findall(r'i(\d+): repository.*?number:(\d+)', q)}
+    return gql
+
+
+FT = {'title': 'plain', 'labels': {'nodes': [{'name': 'fast-track'}]}}
+
+
+def pull_fresh(starts, issues, gql):
+    launched = []
+    res = M.backlog_pull(B6, gql=gql, live=lambda: 0, host=host(starts), backlog=lambda: list(issues),
+                         launch=lambda i: launched.append((i['repo'], i['number'])))
+    return launched, res
+
+
+@pytest.mark.parametrize('node', [FT, {'title': RED}])
+@pytest.mark.parametrize('kind', [None, L.PR])
+def test_the_pull_sees_a_label_or_title_changed_after_the_hold(node, kind):
+    hold(TS, 952, kind=kind)
+    launched, res = pull_fresh(1, [issue(5)], gql_of({952: node}))
+    assert launched == [] and f'before {TS}#5' in res['note']
+
+
+@pytest.mark.parametrize('label', ['fast-track', 'slow-track'])
+def test_the_pull_sees_a_label_change_that_puts_the_held_launch_last(label):
+    was, now = (['fast-track'], []) if label == 'fast-track' else ([], ['slow-track'])
+    hold(TS, 4 if now else 952, labels=was)
+    node = {'title': 'plain', 'labels': {'nodes': [{'name': x} for x in now]}}
+    assert pull_fresh(1, [issue(5)], gql_of({952: node, 4: node}))[0] == [(TS, 5)]
+
+
+def test_a_failed_read_in_the_pull_uses_the_kept_fields_and_says_so():
+    def boom(q):
+        raise RuntimeError('rate limited')
+    hold(TS, 952, labels=['fast-track'])
+    launched, res = pull_fresh(1, [issue(5)], boom)
+    assert launched == [] and 'kept labels' in res['note']
+
+
+def test_the_counts_are_read_after_the_held_labels():
+    """Stale state: a worker that starts during the label read takes its slot."""
+    workers = [0]
+
+    def gql(q):
+        workers[0] = p6cap.LIVE_TARGET
+        return {}
+    hold(TS, 952)
+    launched = []
+    M.backlog_pull(B6, gql=gql, live=lambda: workers[0], host=host(5), backlog=lambda: [issue(5)],
+                   launch=launched.append)
+    assert launched == []
+
+
+def test_the_pull_reads_no_labels_with_nothing_held():
+    asked = []
+    assert pull_fresh(1, [issue(5)], gql_of({}, asked))[0] == [(TS, 5)] and asked == []
+
+
+def test_the_drain_reads_a_held_pr_launch_again():
+    hold(TS, 10, at=1.0)
+    hold(TS, 40, at=2.0, kind=L.PR, brief='/b.md')
+    asked = []
+    gql = gql_of({10: {'title': 'plain'}, 40: FT}, asked)
+    assert retry(1, fresh=lambda recs: L.read_pick(recs, gql=gql)) == [(TS, 40)]
+    assert 'issue:issue(number:10)' in asked[0] and 'issue:pullRequest(number:40)' in asked[1]
+
+
+def test_a_failed_pr_read_keeps_the_read_of_the_issues():
+    def gql(q):
+        if 'pullRequest' in q:
+            raise RuntimeError('gone')
+        return gql_of({10: FT})(q)
+    hold(TS, 10)
+    hold(TS, 40, kind=L.PR)
+    got = L.read_pick(list(L.held().items()), gql=gql)
+    assert set(got) == {f'{TS}#10'} and got[f'{TS}#10']['ft']

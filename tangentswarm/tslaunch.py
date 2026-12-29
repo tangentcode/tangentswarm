@@ -1682,26 +1682,37 @@ def held_order(recs, fresh=None):
     return sorted(recs, key=key)
 
 
-PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue(number:{n}){{
+PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue:{field}(number:{n}){{
  title labels(first:30){{nodes{{name}}}} milestone{{title dueOn}}}}}}"""
 
 
 def read_pick(recs, gql=None):
-    """{key: pick fields} of the held records [(key, rec)], read now in one GraphQL query, so
-    a label set or taken off after the hold counts (a fast-track label added later). Raises on
-    a failed read: retry_held then uses the fields kept at hold time."""
-    # tangentswarm #474: a PR launch is not an issue (issue(number:) of a PR fails the whole
-    # query); it keeps the fields read at its hold
-    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '') and r.get('kind') != PR]
+    """{key: pick fields} of the held records [(key, rec)], read now, so a label or a title changed
+    after the hold counts (a fast-track label added later). One GraphQL query for the issues, and
+    one for the PR launches (kind PR). Raises on a failed read of the issues: the caller then uses
+    the fields kept at hold time."""
+    # tangentswarm #474: a PR launch is not an issue: issue(number:) of a PR fails the whole query
+    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '')]
     if not recs:
         return {}
     if gql is None:
         from .advance import hr_gate
         gql = hr_gate()['gql']
+    out = _read_pick([x for x in recs if x[1].get('kind') != PR], 'issue', gql)
+    try:  # Codex on PR #963: the labels of a PR launch go stale too
+        out.update(_read_pick([x for x in recs if x[1].get('kind') == PR], 'pullRequest', gql))
+    except Exception:
+        pass  # the PR launches use their kept fields; the read of the issues still counts
+    return out
+
+
+def _read_pick(recs, field, gql):
+    if not recs:
+        return {}
     parts = []
     for i, (_, r) in enumerate(recs):
         owner, name = r['repo'].split('/', 1)
-        parts.append(PICK_Q.format(i=i, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
+        parts.append(PICK_Q.format(i=i, field=field, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
     d = gql('query{' + '\n'.join(parts) + '}')
     out = {}
     for i, (k, _) in enumerate(recs):

@@ -1006,7 +1006,7 @@ def finishing():
 
 
 def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lock_wait=PULL_LOCK_WAIT,
-                 lock_path=None, host=None, backoff=None, failed=None):
+                 lock_path=None, host=None, backoff=None, failed=None, fresh=None):
     """The Project 6 Backlog pull of board b: free = p6cap.headroom (tangentswarm #317): LIVE_TARGET
     - live workers - launches still queued or held (tslaunch.in_flight), and no more than the
     memory and the load of the host admit (host: the host state function, tests); the next free Backlog issues in pick order (not
@@ -1026,6 +1026,8 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
 
     tangentswarm #958: the held launches and the picks share the free starts in one pick order
     (behind_held), so a pull never takes the start that a held fast-track launch waits for.
+    The labels and titles of the held launches are read again first (fresh, default
+    tslaunch.read_pick with gql), as retry_held does; a failed read uses the kept ones.
 
     Returns {pulled: [repo#n], failed: [str], note: str, ran: bool}; ran is False when the
     lock was busy (another pull runs) or the live count could not be read."""
@@ -1062,6 +1064,9 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             res.update(ran=True, note=f"Backlog pull: {why}: none pulled")
             return res
         issues = (backlog or (lambda: backlog_issues(gql, b)))()
+        # before the counts, which are read right before the picks
+        fields, unread = held_fields(fresh or (lambda recs: tslaunch.read_pick(recs, gql=gql) if gql else {})) \
+            if issues else ({}, '')
         n, queued, free, why = free_now()  # again: the Backlog read can take seconds
         # tangentswarm #189: an issue with an open blocker is not picked (cached reads, and no
         # read past the last pick); the launch reads its blockers again before it makes anything
@@ -1084,7 +1089,7 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             free_issues = covered.uncovered(free_issues, lambda i: i['repo'], out=has_pr.append)
         picks = blockers.unblocked(free_issues, lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         try:
-            picks, behind = behind_held(picks, n, queued, host)
+            picks, behind = behind_held(picks, n, queued, host, fields)
         except Exception as e:  # fail closed, as for the counts above
             res['note'] = f"Backlog pull: cannot read the held launches ({type(e).__name__}: {str(e)[:120]}): none pulled"
             return res
@@ -1093,12 +1098,12 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         res['covered'] = [x for x in has_pr if ' skipped: ' in x]  # #651: not the answered ones
         has_pr = res['covered']
         res['backoff'] = [f"{i['repo']}#{i['number']}" for i in backed]
-        held_back = (f" ({len(backed)} in launch backoff: {', '.join(res['backoff'])[:200]})" if backed else '')
+        held_back = (f" ({len(backed)} in launch backoff: {', '.join(res['backoff'])[:200]})" if backed else '') + unread
         if free <= 0:
             res['note'] = f"Backlog pull: {why}: none pulled"
             return res
         if behind and not picks:
-            res['note'] = f"Backlog pull: the free start goes to a held launch before {behind[0]}: none pulled"
+            res['note'] = f"Backlog pull: the free start goes to a held launch before {behind[0]}: none pulled{unread}"
             return res
         if not picks:
             res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start" + (
@@ -1121,21 +1126,37 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         return res
 
 
-def behind_held(picks, n, queued, host=None):
+def held_fields(fresh):
+    """({key: pick fields}, note) of the waiting held launches, read now with fresh (Codex on PR
+    #963: a label or a title changed after the hold). A failed read gives {} and a note: the
+    fields kept at hold time then give the order, as in tslaunch.retry_held."""
+    from . import tslaunch
+    try:
+        recs = [(tslaunch._held_key(r['repo'], r['issue']), r) for r in tslaunch.held_waiting()]
+        return (fresh(recs) or {}) if recs else {}, ''
+    except Exception as e:
+        return {}, f" (held launches ordered by their kept labels: {type(e).__name__}: {str(e)[:120]})"
+
+
+def behind_held(picks, n, queued, host=None, fields=None):
     """(picks, behind): the Backlog picks that may start now, and the repo#n of those that wait
     for a held launch (tangentswarm #958). The worker cap counts the held launches (queued), but
     the memory and the load do not: with room for one start, the pull took it before the held
     launch that was first in line. starts: what the cap, the memory and the load admit with
     the waiting held launches not counted; they and the picks share it in the pick order. A held
     launch that waits for its not_before takes no start. n: the live workers; queued: the
-    {(repo, n)} in flight, read just before."""
+    {(repo, n)} in flight, read just before. fields: held_fields; a launch not in it uses its
+    kept fields."""
     from . import slowtrack, tslaunch
     if not picks:
         return picks, []
     held = [r for r in tslaunch.held_waiting() if (r['repo'], int(r['issue'])) in queued]
     if not held:
         return picks, []
-    keys = [(slowtrack.is_slow_track(r.get('labels')), tslaunch.held_pick_key(r)) for r in held]
+    keys = []
+    for r in held:
+        f = (fields or {}).get(tslaunch._held_key(r['repo'], r['issue']))
+        keys.append((slowtrack.is_slow_track((f or r).get('labels')), tslaunch.held_pick_key(r, f)))
     starts, _ = p6cap.headroom(live=lambda: n, queued=len(queued) - len(held), host=host)
     ok = []
     for k, i in enumerate(picks):
