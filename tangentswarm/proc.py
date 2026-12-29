@@ -26,7 +26,8 @@ child it started. A `gh api --paginate` child that hit the 120 s limit while tco
              GitHub 5xx reply (HTTP 500/502/503/504, "Server Error"; tangentswarm #751).
   commit     tangentswarm #957: a `gh api repos/<owner>/<repo>/commits/<full sha>` read never
              changes, so one process asks GitHub once for each (in run_group, so sh() and a
-             hardened hr-gate have it too). Only a good answer is kept.
+             hardened hr-gate have it too). Only a whole JSON answer that
+             names that sha is kept.
   read_json  a read-only gh call that returns parsed JSON; a transient error is tried again
              after each READ_BACKOFF delay. Only reads are retried: a write can have happened.
 """
@@ -92,6 +93,16 @@ def _commit_path(args, kw):
     return None
 
 
+def _is_commit(text, path):
+    """True when text is the whole JSON answer for the commit that path names. An exit code of 0
+    is not enough (Codex on PR #961): a kept truncated answer would defeat each retry."""
+    try:
+        d = json.loads(text or '')
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get('sha') == path.rsplit('/', 1)[1]
+
+
 def run_group(args, **kw):
     """subprocess.run, but the child gets its own process group, and on a timeout the whole
     group is killed and the child is reaped before TimeoutExpired is raised. A read of one
@@ -103,7 +114,7 @@ def run_group(args, **kw):
     if kept is not None:
         return subprocess.CompletedProcess(args, 0, kept, '')
     r = _run_group(args, **kw)
-    if r.returncode == 0 and (r.stdout or '').strip():
+    if r.returncode == 0 and _is_commit(r.stdout, path):
         if len(_commits) >= COMMITS_MAX:
             _commits.clear()
         _commits[path] = r.stdout

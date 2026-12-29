@@ -478,6 +478,18 @@ def test_a_repo_that_is_missing_in_the_answer_is_not_read_as_no_prs(tmp_path):
     assert got[TS]['closes'] == {} and isinstance(got[METH], RuntimeError)
 
 
+def test_a_truncated_answer_of_the_query_is_not_cached(tmp_path):
+    """The neighbor case of Codex on PR #961: exit 0 with half of the JSON. Each repo is read alone."""
+    class Cut(Gh):
+        def __call__(self, argv):
+            out = super().__call__(argv)
+            return out[:len(out) // 2] if self.batches and 'r0: ' in argv[4] else out
+    p, gh = tmp_path / 'c.json', Cut({TS: [pr(522, '', [closes(78, PTW)])]})
+    got = C.read_many([TS, METH], sh=gh, path=p, now=100)
+    assert got[TS]['closes'] == {f'{PTW}#78': [f'{TS}#522']} and gh.reads(TS) == gh.reads(METH) == 1
+    assert json.loads(p.read_text())['repos'] == got
+
+
 def test_a_rate_limit_of_the_query_ends_the_reads(tmp_path):
     p, gh = tmp_path / 'c.json', Gh(fail='API rate limit exceeded')
     got = C.read_many([PTW, TS, METH], sh=gh, path=p)

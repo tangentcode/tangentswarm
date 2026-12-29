@@ -1,4 +1,5 @@
 """proc: every gate subprocess has a hard timeout; a hang becomes a normal failure."""
+import json
 import subprocess
 
 import pytest
@@ -62,28 +63,33 @@ SHA = 'c' * 40
 
 @pytest.fixture
 def child(monkeypatch):
-    """The calls that start a child process; each answers with rc and its own number."""
+    """The calls that start a child process; each answers with rc and, by default, the
+    commit that was asked for and its own number."""
     calls = []
 
     def run(args, **kw):
         calls.append(list(args))
-        return subprocess.CompletedProcess(args, child.rc, f'answer {len(calls)}', '')
-    child.rc = 0
+        good = json.dumps({'sha': args[-1].rsplit('/', 1)[-1], 'read': len(calls)})
+        return subprocess.CompletedProcess(args, child.rc, child.bad.pop(0) if child.bad else good, '')
+    child.rc, child.bad = 0, []
     monkeypatch.setattr(proc, '_run_group', run)
     monkeypatch.setattr(proc, '_commits', {})
     child.calls = calls
     return child
 
 
+def read_no(repo='o/r'):
+    """The number of the read that answered."""
+    return json.loads(proc.sh('gh', 'api', f'repos/{repo}/commits/{SHA}').stdout)['read']
+
+
 def test_a_commit_is_read_once_in_a_process(child):
-    a, b = (proc.sh('gh', 'api', f'repos/o/r/commits/{SHA}').stdout for _ in range(2))
-    assert a == b == 'answer 1' and len(child.calls) == 1
+    assert [read_no(), read_no()] == [1, 1] and len(child.calls) == 1
 
 
 def test_the_same_sha_in_two_repos_is_two_reads(child):
     """Class 4: the key holds owner/repo."""
-    assert proc.sh('gh', 'api', f'repos/o/r/commits/{SHA}').stdout == 'answer 1'
-    assert proc.sh('gh', 'api', f'repos/o/fork/commits/{SHA}').stdout == 'answer 2'
+    assert [read_no('o/r'), read_no('o/fork')] == [1, 2]
 
 
 def test_a_failed_commit_read_is_not_kept(child):
@@ -91,7 +97,22 @@ def test_a_failed_commit_read_is_not_kept(child):
     child.rc = 1
     assert proc.sh('gh', 'api', f'repos/o/r/commits/{SHA}', check=False).returncode == 1
     child.rc = 0
-    assert proc.sh('gh', 'api', f'repos/o/r/commits/{SHA}').stdout == 'answer 2'
+    assert read_no() == 2
+
+
+@pytest.mark.parametrize('bad', ['', '{"sha": "ccc', 'null', '[]', '{"message": "Server Error"}',
+                                 json.dumps({'sha': 'd' * 40})])
+def test_an_answer_that_is_not_the_commit_is_not_kept(child, bad):
+    """Codex on PR #961: exit 0 with a truncated, empty or other answer. The next read asks again."""
+    child.bad = [bad]
+    assert proc.sh('gh', 'api', f'repos/o/r/commits/{SHA}').stdout == bad
+    assert [read_no(), read_no()] == [2, 2]
+
+
+def test_a_truncated_commit_answer_is_retried_by_read_json(child):
+    child.bad = ['{"sha": "ccc']
+    got = proc.read_json('gh', 'api', f'repos/o/r/commits/{SHA}', sleep=lambda s: None, backoff=(1, 1))
+    assert got == {'sha': SHA, 'read': 2} and len(child.calls) == 2
 
 
 @pytest.mark.parametrize('args', [
