@@ -1284,6 +1284,16 @@ answer, the hold stays. The hourly sweep ends a hold whose event was lost. No ot
 (the sweeps, an approval, an unblock) puts a held issue in Backlog.
 To start a worker during a hold, move the card to Backlog.
 
+An answer "close without merging" is carried out (`tangentswarm/closeanswer.py`, tangentswarm #987).
+A platform worker can stop with only the Start commit in its PR and no done report. When the newest
+answer of the human or of the board owner bot says to close that PR without merging, the Stop hook
+closes it. It does not mark the PR ready, and it does not move the card to Auto Review. A question
+that is newer than the answer stops this. When the same answer keeps the issue open ("keep #1408
+open", "hold #1408"), the issue goes from Active to Discuss, never to Backlog, so the launcher opens
+no new PR. When the answer names an open blocker ("blocked by #1415", "until #1415 is merged"), the
+issue gets the "Blocked by" link and the `blocked` label, and goes to Blocked. An answer that asks
+for a new worker or PR holds nothing. To end the hold in Discuss, move the card to Backlog.
+
 Every comment that the swarm posts carries a `<!-- swarm-...` marker. The webhook reads such a
 comment as the swarm's own: never as a Michal comment, an answer or a triage wake.
 

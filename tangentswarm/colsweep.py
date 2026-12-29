@@ -302,7 +302,13 @@ def act(gql, c, b, d, apply, move, close, record):
         if action == 'close':
             close(fresh, why)
         elif to == board.BACKLOG:
-            from . import kept  # tangentswarm #981: a hold written since the read
+            from . import closeanswer, kept
+            # tangentswarm #987: the answer that closed its last PR keeps it open: a hold column
+            line = closeanswer.sweep_hold(gql, None, c['repo'], c['n'], c['item'], b, lambda x, y, col: move(x, col, y))
+            if line:
+                record(f"{line} ({rule})", c)
+                return f"{line} ({rule})"
+            # tangentswarm #981: a hold written since the read
             if not kept.unless_held(c['repo'], c['n'], lambda: move(fresh, to, b))[0]:
                 return f"{name} ({rule}): an open PR keeps its work now: skipped; the next pass looks again"
         else:

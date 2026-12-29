@@ -60,7 +60,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   closed_issue  after 'closed' (tangentswarm #679): each open issue of this repo that the
            closed PR closes goes Active -> Backlog when no open PR closes it now. It stays in
            Active when an answer on the closed PR says that another open PR keeps the work,
-           until that PR ends (tangentswarm #981, kept.py)
+           until that PR ends (tangentswarm #981, kept.py). It goes to Discuss or Blocked when
+           the answer that closed the PR keeps the issue open (tangentswarm #987, closeanswer.py)
   issue_closed  an issue closed while its card is in an open column (any column but Done and
            Canceled; tangentswarm #122, #264, #509): card Done (completed) or Canceled (not
            planned, duplicate); off the board if the board has no such column
@@ -1437,7 +1438,12 @@ class Executor:
         def move():
             board.move_card(self.g, c['item'], to, self._sh, n=n, b=self.board_, repo=c['repo'], kind='issue',
                             frm=c['col'], expect=(c['col'],))
-        from . import kept
+        from . import closeanswer, kept
+        # tangentswarm #987: the answer that closed its last PR keeps it open: a hold column
+        held = to == board.BACKLOG and closeanswer.sweep_hold(self.g['gql'], self._sh, c['repo'], n, c['item'],
+                                                              self.board_, self.issue_to)
+        if held:
+            return self.note(f"{held} ({rule})")
         if to != board.BACKLOG:
             move()
         elif not kept.unless_held(c['repo'], n, move)[0]:  # tangentswarm #981: a hold written since the read
@@ -3136,15 +3142,15 @@ class Executor:
             if not item:
                 self.note(f"#{a.pr} closed: {name} has no card on Project {self.board_.number}: left alone")
                 continue
-            line = kept.settle(self.g['gql'], repo, n, item, self.board_, self.to_backlog, self.launching,
-                               closed=a.pr, dry=self.dry)
+            line = kept.settle(self.g['gql'], repo, n, item, self.board_, self.issue_to, self.launching,
+                               closed=a.pr, dry=self.dry, sh=self._sh)
             self.note(f"#{a.pr} closed without a merge: {line}")
         self.end_holds(a.pr)
 
-    def to_backlog(self, c, b):
-        """The move of kept.settle: issue card c of board b, Active -> Backlog."""
-        board.move_card(self.g, c['item'], board.BACKLOG, self._sh, n=c['n'], b=b, repo=c['repo'],
-                        kind='issue', frm=board.ACTIVE, expect=(board.ACTIVE,))
+    def issue_to(self, c, b, to):
+        """The move of kept.settle: issue card c of board b, from the column of its last read."""
+        board.move_card(self.g, c['item'], to, self._sh, n=c['n'], b=b, repo=c['repo'],
+                        kind='issue', frm=c['col'], expect=(c['col'],))
 
     def launching(self, c):
         """True for an issue card with a launch in flight."""
@@ -3156,8 +3162,8 @@ class Executor:
         (kept.py) and that no PR closes go Active -> Backlog. A failed step keeps its record and
         raises: a replay or the watchdog sweep tries again."""
         from . import kept
-        for line in kept.release(self.g['gql'], self.to_backlog, self.launching, only=(self.repo, int(n)),
-                                 dry=self.dry):
+        for line in kept.release(self.g['gql'], self.issue_to, self.launching, only=(self.repo, int(n)),
+                                 dry=self.dry, sh=self._sh):
             self.note(line)
 
     def waited_on(self, n):
