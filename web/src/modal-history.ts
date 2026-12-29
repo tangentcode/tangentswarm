@@ -1,6 +1,6 @@
 // The start view and the Back button of the pane modal (tangentswarm #655).
 //
-// startView(hash): the view for the URL hash. No hash (or an unknown one) opens the Table.
+// startView(hash): the view for the URL hash. No hash (or an unknown one) opens Windows (#962).
 // viewHash(v): the hash of a view; each view has one, so a switch always writes it.
 //
 // createModalHistory(hist, close): the pane modal (#pane-modal) as one browser history entry.
@@ -18,7 +18,7 @@ export const MODAL_MARK = 'swarmPaneModal';
 
 export function startView(hash: string): View {
   const v = (hash || '').replace(/^#/, '');
-  return (VIEWS as readonly string[]).includes(v) ? (v as View) : 'table';
+  return (VIEWS as readonly string[]).includes(v) ? (v as View) : 'windows';
 }
 
 export function viewHash(v: View): string {

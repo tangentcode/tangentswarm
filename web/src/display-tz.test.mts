@@ -61,7 +61,7 @@ describe('the header clock', () => {
     const el = document.createElement('server-clock') as any
     document.body.append(el)
     el.update({ok: true, now: WINTER / 1000, load: [1, 2, 3]})   // an older server: no zone
-    expect(el.textContent).toMatch(/^16:15:0\d ET · load 1\.00/)
+    expect(el.textContent).toMatch(/^16:15:0\d ET$/)
     el.update({ok: true, now: WINTER / 1000 + 5, display_timezone: 'America/Los_Angeles', load: []})
     expect(el.textContent).toMatch(/^13:15:0\d PT/)
     el.update({ok: true, now: WINTER / 1000, display_timezone: 'UTC', load: []})

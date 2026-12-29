@@ -35,11 +35,11 @@ function setup(start: any = null) {
 
 describe('startView', () => {
   it('opens the Table with no hash, and each named view with its hash', () => {
-    expect(startView('')).toBe('table')
+    expect(startView('')).toBe('windows')
     expect(startView('#windows')).toBe('windows')
     expect(startView('#boards')).toBe('boards')
     expect(startView('#table')).toBe('table')
-    expect(startView('#nonsense')).toBe('table')
+    expect(startView('#nonsense')).toBe('windows')
   })
   it('gives each view its own hash, the Windows view too', () => {
     for (const v of ['windows', 'boards', 'table'] as const) expect(startView(viewHash(v))).toBe(v)

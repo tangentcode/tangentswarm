@@ -235,7 +235,7 @@ describe('Table view icon', () => {
     expect(rowHtmlOf(h, 2)).toContain(`<button type="button" class="wicon w-working" data-wrefs="${ref(2)} ${ref(3)}" data-tone="active"`)
     expect(rowHtmlOf(h, 1)).toContain('class="wicon w-none"')   // a Backlog card: no worker yet, still clickable
     expect(rowHtmlOf(h, 4)).toMatch(/class="wicon w-input" data-wrefs="[^"]*" data-tone="human" data-winput="1"/)
-    expect(rowHtmlOf(h, 5)).toContain('<td class="t wk"></td>')   // done: no icon
+    expect(rowHtmlOf(h, 5)).toContain('<span class="wk"></span>')   // done: no icon
     expect(rowHtmlOf(h, 5)).not.toBe('')
   })
 

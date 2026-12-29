@@ -26,9 +26,10 @@ describe('the status page shell', () => {
     expect(app.textContent).not.toContain('All account details')
   })
 
-  it('keeps the usage strip as the first thing on the page', () => {
+  it('keeps the usage strip at the very top of the page, in the app bar (#962)', () => {
     const app = mount()
-    expect(app.firstElementChild!.tagName.toLowerCase()).toBe('usage-strip')
+    expect(app.firstElementChild!.id).toBe('app-bar')
+    expect(app.firstElementChild!.querySelector('usage-strip')).not.toBeNull()
     expect(app.querySelectorAll('usage-strip')).toHaveLength(1)
   })
 
@@ -69,28 +70,44 @@ describe('the status page shell', () => {
     for (const id of ids) expect(app.querySelector(`#${id}`), id).not.toBeNull()
   })
 
-  // tangentswarm #629: the table of the Table tab is in the section of the Boards view, so it
-  // shares the board tabs, All boards, Swimlanes and Reload. tangentswarm #778: the view tabs are
-  // Table, Boards, Windows; the search box and Events stay after them.
-  it('has the view tabs Table, Boards, Windows, then Events; the table is inside the boards section', () => {
+  // tangentswarm #629: the table of the Table view is in the section of the Boards view, so it
+  // shares the board tabs, All boards, Swimlanes and Reload. tangentswarm #962: the header is the
+  // display dropdown, the Events and Merge Queue icons, the merge status, the search box, the load.
+  it('has the header controls in the order of #962; the table is inside the boards section', () => {
     const app = mount()
-    const tabs = [...app.querySelectorAll('.views > .vtab')].map((b) => b.textContent)
-    expect(tabs.slice(0, 4)).toEqual(['Table', 'Boards', 'Windows', 'Events'])
-    expect([...app.querySelectorAll('.views > .vtab')].slice(0, 3).map((b) => (b as HTMLElement).dataset.view))
-      .toEqual(['table', 'boards', 'windows'])
-    expect([...app.querySelector('.views')!.children].map((e) => e.id || (e as HTMLElement).dataset.view))
-      .toEqual(['table', 'boards', 'windows', 'table-search', 'events-toggle', 'mq-open', 'mq-status', 'launch-status', 'full-ci'])
+    const header = app.querySelector('header')!
+    expect([...header.children].map((e) => e.id)).toEqual(['view-menu', 'events-toggle', 'mq-open', 'mq-status', 'table-search', 'load'])
+    for (const id of ['events-toggle', 'mq-open']) {
+      const b = header.querySelector(`#${id}`) as HTMLElement
+      expect(b.textContent, id).toBe('')   // an icon only, with a name and a tooltip
+      expect(b.querySelector('svg.hicon'), id).not.toBeNull()
+      expect(b.title.startsWith(b.getAttribute('aria-label')!), id).toBe(true)
+    }
     const section = app.querySelector('#view-boards')!
     for (const id of ['table-view', 'board-tabs', 'swimlanes', 'boards-reload']) expect(section.querySelector(`#${id}`), id).not.toBeNull()
     expect(src('./main.ts')).toContain('showView(startView(location.hash))')
     expect(startView('#table')).toBe('table')
+    expect(startView('')).toBe('windows')   // #962
+  })
+
+  // tangentswarm #962: each toggle is a small icon with its explanation as the tooltip.
+  it('has the three Table toggles as icons, in order, each with a tooltip', () => {
+    const wraps = [...mount().querySelectorAll<HTMLElement>('#boards-tools > .itoggle')]
+    expect(wraps.map((w) => w.id)).toEqual(['show-interactive-wrap', 'show-empty-wrap', 'swimlanes-wrap'])
+    for (const w of wraps) {
+      expect(w.querySelector('svg.hicon'), w.id).not.toBeNull()
+      const name = w.textContent!.trim()
+      expect(w.querySelector('span.vh')!.textContent, w.id).toBe(name)   // the name is for a screen reader
+      expect(w.title, w.id).toMatch(new RegExp(`^${name}\\. .*On: .*Off: `))
+    }
+    expect(src('./style.css')).toMatch(/\.itoggle:has\(input:checked\)/)
   })
 
   // tangentswarm #665: "Show empty columns" is next to Swimlanes, off by default, shown only in the Table view.
   it('has a Show empty columns toggle next to Swimlanes, hidden until the Table view', () => {
     const bar = mount().querySelector('#view-boards .boards-bar')!
     const wrap = bar.querySelector('#show-empty-wrap') as HTMLElement
-    expect(wrap.previousElementSibling?.id).toBe('swimlanes-wrap')
+    expect(wrap.nextElementSibling?.id).toBe('swimlanes-wrap')
     expect(wrap.hidden).toBe(true)
     expect(wrap.textContent!.trim()).toBe('Show empty columns')
     expect((wrap.querySelector('input#show-empty') as HTMLInputElement).checked).toBe(false)
@@ -103,7 +120,7 @@ describe('the status page shell', () => {
   // tangentswarm #919: "Show interactive windows" is next to "Show empty columns", off by default.
   it('has a Show interactive windows toggle with a tooltip, hidden until the Table view', () => {
     const wrap = mount().querySelector('#view-boards .boards-bar #show-interactive-wrap') as HTMLElement
-    expect(wrap.previousElementSibling?.id).toBe('show-empty-wrap')
+    expect(wrap.nextElementSibling?.id).toBe('show-empty-wrap')
     expect(wrap.hidden).toBe(true)
     expect(wrap.textContent!.trim()).toBe('Show interactive windows')
     expect((wrap.querySelector('input#show-interactive') as HTMLInputElement).checked).toBe(false)
@@ -116,7 +133,7 @@ describe('the status page shell', () => {
 
   // tangentswarm #634: the search box is in the top nav line, hidden until the Table view.
   it('has a search box in the nav line, hidden until the Table view', () => {
-    const nav = mount().querySelector('.views')!
+    const nav = mount().querySelector('header')!
     const box = nav.querySelector('input#table-search') as HTMLInputElement
     expect(box.type).toBe('search')
     expect(box.hidden).toBe(true)
@@ -154,37 +171,49 @@ describe('the status page shell', () => {
   it('keeps the Table summary to the number of rows shown and the active agents', () => {
     const main = src('./main.ts')
     expect(main).toContain('boardsStatusEl.textContent = `${t.shown} shown${paused}`')
-    expect(main).toContain('agentsActiveEl.textContent = agentsLine(data.capacity)')
+    expect(main).toContain('launchIndicator(last && last.launcher, last && last.capacity)')
     for (const gone of ['linked PRs', ' hidden`', 'columns ·', 'open issues ·', "'issue' : 'issues'"]) expect(main, gone).not.toContain(gone)
   })
 
-  // #663: line 1 is the usage strip; line 2 is the title, the view tabs, the server load and
-  // Log out at the far right, after the load.
-  it('puts Log out at the far right of the header, after the server load', () => {
+  // #962: the app bar is the title, the usage strip, the server time and Log out at the far right.
+  it('puts Log out at the far right of the app bar, after the server time', () => {
     const app = mount()
-    const header = app.querySelector('header')!
-    expect(app.firstElementChild!.tagName.toLowerCase()).toBe('usage-strip')
-    expect(header.querySelector('.views form.logout')).toBeNull()
-    const end = header.lastElementChild!
-    expect(end.className).toBe('head-end')
-    expect([...end.children].map((e) => e.tagName.toLowerCase() + (e.id ? `#${e.id}` : `.${e.className}`)))
-      .toEqual(['server-clock#uptime', 'form.logout'])
-    // tangentswarm #778: the header and the browser tab both say tangentswarm.
-    expect(header.firstElementChild!.querySelector('h1')!.textContent).toBe('tangentswarm')
+    const bar = app.querySelector('#app-bar')!
+    expect([...bar.children].map((e) => e.tagName.toLowerCase())).toEqual(['h1', 'usage-strip', 'server-clock', 'form'])
+    expect(app.querySelectorAll('form.logout')).toHaveLength(1)
+    // tangentswarm #778: the page and the browser tab both say tangentswarm.
+    expect(bar.querySelector('h1')!.textContent).toBe('tangentswarm')
     expect(src('../index.html')).toContain('<title>tangentswarm</title>')
     const css = src('./style.css')
-    expect(css).toMatch(/\.head-end\s*\{[^}]*margin-left:\s*auto/)
+    expect(css).toMatch(/\.app-bar \.uptime\s*\{[^}]*margin-left:\s*auto/)
     expect(css).not.toMatch(/\.uptime\s*\{[^}]*position:\s*absolute/)
   })
 
+  // #962: the active workers and the shown tickets are at the right end of the status line.
+  it('has one status line below the header, with the active and shown counts at the right', () => {
+    const line = mount().querySelector('header + #status-line')!
+    expect([...line.children].map((e) => e.id || e.className)).toEqual(['full-ci', 'launch-held', 'status-end'])
+    expect([...line.lastElementChild!.children].map((e) => e.id)).toEqual(['agents-active', 'boards-status'])
+    expect(src('./style.css')).toMatch(/\.status-end \{[^}]*margin-left: auto/)
+    expect(src('./main.ts')).toContain('boardsStatusEl.hidden = !boards')
+  })
+
+  // #962: only a phone lets the header wrap.
+  it('keeps the header on one row: it does not wrap, and the search box and merge status shrink', () => {
+    const css = src('./style.css')
+    expect(css.match(/^header \{[^}]*\}/m)![0]).not.toContain('wrap')
+    expect(css).toMatch(/^\.tv-search \{ flex: 0 1 /m)
+    expect(css).toMatch(/^\.mq-status \{ flex: 0 1 auto/m)
+  })
+
   // #663: the All tab, and the tools that the Table view moves into its head as one group.
-  it('names the all-boards tab All, and groups Swimlanes, the icon Reload and the status', () => {
+  it('names the all-boards tab All, and groups Swimlanes, the icon Reload and the help', () => {
     const main = src('./main.ts')
     expect(main).toContain("[ALL_PICK, 'All', 'Every board']")
     expect(main).not.toContain("'All boards'")
     const app = mount()
     const tools = app.querySelector('.boards-bar > #boards-tools')!
-    for (const id of ['swimlanes-wrap', 'boards-reload', 'boards-status', 'agents-active', 'table-help-wrap']) {
+    for (const id of ['swimlanes-wrap', 'boards-reload', 'table-help-wrap']) {
       expect(tools.querySelector(`#${id}`), id).not.toBeNull()
     }
     const reload = app.querySelector('#boards-reload') as HTMLButtonElement
@@ -239,13 +268,13 @@ describe('the Merge Queue button (#779)', () => {
     return app
   }
 
-  it('is on the top header line right after Events, with its status indicator next to it', () => {
-    const nav = mount().querySelector('header .title-row nav.views')!
+  it('is in the header right after Events, with its status indicator next to it', () => {
+    const nav = mount().querySelector('header')!
     const kids = Array.from(nav.children)
     const events = kids.findIndex((el) => el.id === 'events-toggle')
     expect(events).toBeGreaterThan(-1)
     expect(kids[events + 1].id).toBe('mq-open')
-    expect(kids[events + 1].textContent).toBe('Merge Queue')
+    expect(kids[events + 1].getAttribute('aria-label')).toBe('Merge Queue')
     expect(kids[events + 1].tagName).toBe('BUTTON')
     expect(kids[events + 2].id).toBe('mq-status')
   })

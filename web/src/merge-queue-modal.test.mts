@@ -198,7 +198,7 @@ describe('the modal', () => {
     app.innerHTML = SHELL_HTML
     expect(app.querySelector('#events-toggle')!.nextElementSibling!.id).toBe('mq-open')
     expect(app.querySelectorAll('#mqm-modal').length).toBe(1)
-    expect([...app.querySelectorAll('button')].filter((b) => b.textContent === 'Merge Queue').length).toBe(1)
+    expect([...app.querySelectorAll('button')].filter((b) => b.getAttribute('aria-label') === 'Merge Queue').length).toBe(1)
   })
 
   it('with no window of the place, the pane of the snapshot runner is shown', async () => {

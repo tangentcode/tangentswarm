@@ -1,5 +1,6 @@
 // The launcher status at the top of the page (tangentswarm #904): can the launcher start a worker
-// now, and which launches does it hold, and why.
+// now, and which launches does it hold, and why. It is one short text, "<N>/<M> active", in the
+// color of the headroom (#962); the tooltip has the numbers behind it.
 //
 // The data is `launcher` of the windows snapshot (tangentswarm/launchstatus.py):
 //   {headroom: {free, why, live, cap, queued, load, cpus, load_max} or null,
@@ -7,6 +8,7 @@
 //    error}
 // headroom or held is null when the server could not read it: the page says "unknown" then.
 // This file is plain data and strings, so it is tested in node.
+import { agentsLine, type Capacity } from './capacity.ts';
 import { fmtDayTime } from './display-tz.ts';
 
 export interface Headroom {
@@ -47,28 +49,38 @@ function esc(s: unknown): string {
   return String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-// The header indicator. null: an older server, or no snapshot yet: nothing is shown.
-export function launchIndicator(l: Launcher | null | undefined): LaunchIndicator | null {
-  if (!l || typeof l !== 'object') return null;
+// Why no worker can start, in one or two words. The tooltip has the full reason of the gate.
+function limitWord(h: Headroom): string {
+  if (num(h.live) && num(h.cap) && h.live + (h.queued || 0) >= h.cap) return 'full';
+  // launchstatus.short_why: a hold of the load starts so; "worker memory or 5-minute load" is the memory.
+  return /^(5-minute )?load /.test(h.why || '') ? 'load-limited' : 'no free start';
+}
+
+// The active workers and their cap (capacity.ts), in the color of the launcher headroom.
+// null: an older server, or no snapshot yet: nothing is shown.
+export function launchIndicator(l: Launcher | null | undefined, cap?: Capacity | null): LaunchIndicator | null {
+  const has = !!l && typeof l === 'object';
+  const active = agentsLine(cap);
+  if (!has) return active ? { text: active, cls: 'ls-unknown', title: 'the counted Claudes of the swarm and their cap' } : null;
   const h = l.headroom;
-  const known = !!h && num(h.free);
-  let text = 'launcher: unknown';
+  let text = active || (h && num(h.live) && num(h.cap) ? `${h.live}/${h.cap} active` : 'active: unknown');
   let cls: LaunchIndicator['cls'] = 'ls-unknown';
   const tip: string[] = [];
-  if (h && known) {
+  if (h && num(h.free)) {
     const free = h.free > 0;
-    text = free ? `launcher: ${h.free} free` : `launcher: none free${h.why ? `: ${h.why}` : ''}`;
+    if (!free) text += ` (${limitWord(h)})`;
     cls = free ? 'ls-ok' : 'ls-no';
     tip.push(free ? `The launcher can start ${h.free} more ${h.free === 1 ? 'worker' : 'workers'} now`
-      : 'The launcher cannot start a worker now');
+      : `The launcher cannot start a worker now${h.why ? `: ${h.why}` : ''}`);
     if (num(h.live) && num(h.cap)) tip.push(`${h.live} of ${h.cap} workers live`);
     if (h.queued) tip.push(`${h.queued} queued to start`);
     if (num(h.load) && num(h.load_max)) {
       tip.push(`load ${h.load.toFixed(1)}${num(h.cpus) ? ` on ${h.cpus} cores` : ''}, holds at ${h.load_max.toFixed(1)}`);
     }
+  } else {
+    text += ' (launcher: unknown)';
   }
   if (!Array.isArray(l.held)) text += ' (held launches: unknown)';
-  else if (l.held.length) text += ` (${l.held.length} held)`;
   if (l.error) tip.push(l.error);
   return { text, cls, title: tip.join('; ') };
 }

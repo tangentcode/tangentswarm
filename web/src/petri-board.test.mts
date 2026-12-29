@@ -221,12 +221,12 @@ describe('the stored toggle', () => {
 })
 
 describe('the Petri net toggle on the page', () => {
-  it('sits in the boards bar before Swimlanes, hidden until the Boards view, and falls back to the grid', () => {
+  it('sits in the boards bar before the icon toggles, hidden until the Boards view, and falls back to the grid', () => {
     const app = document.createElement('div')
     app.innerHTML = SHELL_HTML
     const wrap = app.querySelector('#view-boards .boards-bar #petri-wrap') as HTMLElement
     expect(wrap.hidden).toBe(true)
-    expect(wrap.nextElementSibling?.id).toBe('swimlanes-wrap')
+    expect(wrap.nextElementSibling?.id).toBe('show-interactive-wrap')   // the icon toggles (#962), Swimlanes the last
     expect((wrap.querySelector('input#petri') as HTMLInputElement).checked).toBe(false)
     const main = src('./main.ts')
     expect(main).toContain(`petriWrapEl.hidden = v !== 'boards'`)

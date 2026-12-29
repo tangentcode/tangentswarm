@@ -20,17 +20,32 @@ body {
   color: var(--fg);
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: flex-start;
-  gap: 8px 24px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--line);
-}
+/* #962: three rows at the top: the app bar, the header with the controls, and the status line. */
+.app-bar { display: flex; align-items: center; gap: 4px 18px; padding: 4px 18px; border-bottom: 1px solid var(--line); }
+.app-bar .usage-strip { flex: 1 1 auto; min-width: 0; }
+.app-bar .uptime { margin-left: auto; }
+/* One row: the search box and the Merge Queue text shrink first. A phone lets it wrap (below). */
+header { display: flex; align-items: center; gap: 6px; padding: 6px 18px; border-bottom: 1px solid var(--line); }
+header > * { flex: none; }
 h1 { font-size: 18px; margin: 0; }
-.meta { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; }
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* The icon buttons of the header, and the icon toggles of the Table (a checkbox in a label). */
+.hicon { display: block; flex: none; }
+.ibtn, .itoggle { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: none; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+.itoggle { position: relative; height: 22px; padding: 0 3px; }
+.ibtn:hover, .itoggle:hover { color: var(--fg); }
+.ibtn[aria-pressed="true"], .itoggle:has(input:checked) { color: var(--program); background: var(--head); border-color: var(--program); }
+.itoggle:has(input:focus-visible) { outline: 2px solid var(--fg); outline-offset: 1px; }
+.view-menu { position: relative; }
+.view-btn { color: var(--fg); padding: 0 8px; }
+.view-list { position: absolute; top: calc(100% + 4px); left: 0; z-index: 60; min-width: 100%; padding: 4px; background: var(--head); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.view-list button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 10px; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.view-list button:hover, .view-list button:focus-visible, .view-list button[aria-checked="true"] { color: var(--fg); background: var(--line); }
+/* The status line: the full CI and the held launches, then the active workers and the shown tickets. */
+.status-line { display: flex; align-items: baseline; gap: 2px 18px; padding: 4px 18px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.status-end { flex: none; margin-left: auto; text-align: right; white-space: nowrap; }
+#agents-active:not([hidden]) + #boards-status:not(:empty)::before { content: '\00b7  '; }
+.meta { padding: 8px 18px; display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; }
 .count { margin-right: 12px; }
 .capacity.cap-ok { color: var(--working); }
 .capacity.cap-no { color: var(--error); }
@@ -184,9 +199,8 @@ tr.row-parked td { opacity: 0.9; }
   font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-/* view tabs */
-.title-row { display: flex; align-items: baseline; gap: 18px; }
-.views, .board-tabs { display: flex; gap: 4px; }
+/* the board tabs, and small text buttons */
+.board-tabs { display: flex; gap: 4px; }
 .vtab {
   background: none; border: 1px solid var(--line); border-radius: 4px; color: var(--muted);
   padding: 2px 10px; font-size: 13px; cursor: pointer;
@@ -253,21 +267,19 @@ tr.row-parked td { opacity: 0.9; }
 .colrow { margin-top: 3px; }
 .badge.colbadge { background: none; color: var(--fg); border: 1px solid var(--muted); font-weight: 500; }
 
-/* server time and load, then Log out, at the far right of the header line (#663) */
-.head-end { margin-left: auto; display: flex; align-items: baseline; gap: 12px; }
-.head-end form.logout { display: inline; }
+/* the server time, in the app bar (#962) */
 .uptime { display: inline-block; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
 .uptime::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
 .uptime[link="live"]::before { background: #2da44e; }
 /* one load number and its past hour (#854, load-spark.ts); the dashed line is the start limit */
-.uptime .load b { font-weight: 600; color: var(--fg); }
-.uptime .load.over b { color: var(--error); }
-.load-spark { margin-left: 6px; vertical-align: -3px; }
+.load { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.load b { font-weight: 600; color: var(--fg); }
+.load.over b { color: var(--error); }
 .load-spark .ls-line { fill: none; stroke: var(--program); stroke-width: 1.2; stroke-linejoin: round; stroke-linecap: round; }
 .load-spark .ls-hold { stroke: var(--error); stroke-width: 1; stroke-dasharray: 3 2; opacity: 0.6; }
 
 /* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
-.usage-strip { display: block; padding: 3px 18px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.usage-strip { display: block; font-size: 11px; }
 /* The merged-PRs chart under the usage strip (#723, merged-chart.ts). */
 .merged-chart { display: block; position: relative; padding: 2px 18px; border-bottom: 1px solid var(--line); font-size: 11px; user-select: none; }
 .mc-row { display: flex; align-items: center; gap: 8px; min-height: 24px; }
@@ -319,7 +331,6 @@ tr.row-parked td { opacity: 0.9; }
 .udw { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(8em, 1fr) minmax(12em, 1.5fr); gap: 2px 10px; }
 
 /* ---- events panel (#508): a split view at the bottom, or the whole pop-up window ---- */
-.vtab#events-toggle { margin-left: 8px; }
 .events-dock {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 9;   /* under the pane modal (10) */
   height: var(--events-h, 42vh);
@@ -358,18 +369,23 @@ body.events-only .events-grip { display: none; }
    at z-index auto, under each of them, whatever the number of columns. */
 table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; isolation: isolate; }
 .tv-table th, .tv-table td { padding: 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.tv-table thead th { position: sticky; top: 0; z-index: 2; height: 100px; vertical-align: bottom; background: var(--head); text-align: left; }
+.tv-table thead th { position: sticky; top: 0; z-index: 2; height: 114px; vertical-align: bottom; background: var(--head); text-align: left; }
 .tv-table th.t { padding: 0 8px 4px; font-size: 13px; }
 .tv-table td.t { padding: 3px 8px; white-space: nowrap; }
-.tv-table td.id, .tv-table th.id { width: 1%; white-space: nowrap; }
+/* the ticket column (#962): the ID, the hourglass, the stopwatch and the worker icon. The grid has
+   fixed tracks after the ID, so the parts line up from row to row and with their sort heads. */
+.tv-table td.tk, .tv-table th.tk { width: 1%; white-space: nowrap; }
+.tkrow { display: grid; grid-template-columns: minmax(max-content, 1fr) 30px 30px 18px; column-gap: 4px; align-items: center; }
+.tv-table th.tk .id { padding-left: 14px; }   /* clear of the band of the last column, which leans over it */
+.tkrow > .cage, .tkrow > .age { text-align: center; font-family: ui-monospace, monospace; font-size: 12px; }
+.tkrow > .wk { text-align: center; line-height: 0; }
 .tv-table th.ttl, .tv-table td.ttl { width: 100%; }
 .tv-table td.ttl { white-space: normal; line-height: 1.3; overflow-wrap: anywhere; }
 /* inline-block: a row with many labels wraps between two pills (#871) */
 .tv-table td.ttl .lbl { display: inline-block; vertical-align: middle; max-width: 100%; overflow: hidden; text-overflow: ellipsis; margin-left: 4px; white-space: nowrap; }
-/* the stopwatch column (#664): about 3 characters wide; the age in its flow heat color */
-.tv-table th.age, .tv-table td.age, .tv-table th.cage, .tv-table td.cage { width: 3.2em; min-width: 3.2em; max-width: 3.2em; padding-left: 2px; padding-right: 2px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; }
-.tv-table td.age.clickable { cursor: pointer; }
-.tv-table td.age.clickable:hover { text-decoration: underline; }
+/* the two ages (#664, #812): about 3 characters wide, in the flow heat color */
+.tkrow > .age.clickable { cursor: pointer; }
+.tkrow > .age.clickable:hover { text-decoration: underline; }
 .age-fresh { color: #3fb950; }
 .age-warm { color: #e3c63b; }
 .age-slow { color: #f0883e; }
@@ -424,33 +440,42 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-timeline .tl-clear { font: inherit; background: none; border: 0; color: var(--fg); cursor: pointer; white-space: nowrap; }
 .tv-hist .hph { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; background: var(--ph, transparent); vertical-align: 0; }
 .tv-table th.col, .tv-table td.cell { width: 22px; min-width: 22px; max-width: 22px; }
+/* The background of a column head follows its tilted label (#962): a band from the foot of the
+   column, skewed by the angle of the label (90 - 50 degrees). The cell itself keeps the opaque
+   head color. The bands of the last columns lean over the empty top of the ticket column. */
 .tv-table th.col { position: sticky; overflow: visible; }
+.tv-table thead th.col::before {
+  content: ''; position: absolute; z-index: -1; left: 0; bottom: 0; width: 100%; height: 114px;
+  transform-origin: 0 100%; transform: skewX(-40deg);
+  background-color: var(--head); border-left: 1px solid var(--line);
+}
 .tv-table th.col .rot {
-  position: absolute; left: 9px; bottom: 3px; transform-origin: 0 100%; transform: rotate(-50deg);
-  white-space: nowrap; font-size: 11.5px; color: var(--fg); font-weight: 600;
+  /* left: the label (16px high, so 21px along the row) is in the middle of its own 22px band (#962) */
+  position: absolute; left: 24px; bottom: 3px; transform-origin: 0 100%; transform: rotate(-50deg);
+  white-space: nowrap; line-height: 16px; font-size: 11.5px; color: var(--fg); font-weight: 600;
 }
 .tv-table th.col.only .rot { color: var(--muted); font-weight: 500; }
 .tv-table td.cell.odd { background-color: rgba(255, 255, 255, 0.025); }
 /* The sticky head is opaque (#631): the odd band is --head with the same 2.5% white, as a solid
    color, so the rows do not show through while they scroll under it. */
-.tv-table thead th.col.odd { background-color: #1c1f27; }
+.tv-table thead th.col.odd::before { background-color: #1c1f27; }
 .tv-table th.col { cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }   /* a long press solos it (#696) */
 .tv-table th.col.off .rot { color: var(--muted); font-weight: 400; text-decoration: line-through; opacity: 0.6; }
-.tv-table th.col.solo { background-color: #2b3a55; box-shadow: inset 0 -3px 0 #6ea8fe; }
+.tv-table thead th.col.solo::before { background-color: #2b3a55; box-shadow: inset 0 -3px 0 #6ea8fe; }
 .tv-table th.col.solo .rot { color: #6ea8fe; font-weight: 700; }
 .tv-table tr.tv-solo td { color: #6ea8fe; }
 .tv-table .tv-unsolo { font: inherit; padding: 0 6px; cursor: pointer; }
-.tv-table th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-.tv-table th.sortable.on { color: var(--fg); }
-.tv-table th.sortable.on::after { content: " \25BE"; }
-.tv-table th.sortable.on.rev::after { content: " \25B4"; }
+.tv-table thead .sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+.tv-table thead .sortable.on { color: var(--fg); }
+.tv-table thead .sortable.on::after { content: " \25BE"; }
+.tv-table thead .sortable.on.rev::after { content: " \25B4"; }
 .tv-table tr.tv-hidden td { padding: 6px 8px; font-size: 12px; color: var(--muted); border-bottom: none; }
 .tv-table tr.done td.t { opacity: 0.7; }
 /* the Done window and Sort by menus: in the empty top-right corner of the head, above "Ticket" (#633) */
 .tv-controls { display: inline-flex; gap: 14px; align-items: center; white-space: nowrap; font-weight: 400; font-size: 12px; }
 /* #663: the head above ID and Ticket holds the board tabs (left, may wrap) and, at the right,
    the menus with the boards tools under them. main.ts moves the tabs and tools into the slots. */
-/* In the flow, not absolute (#719, Codex): the 100px of the head is only its least height, so
+/* In the flow, not absolute (#719, Codex): the 114px of the head is only its least height, so
    when the board tabs, the label pills or the tools wrap onto more lines, the head grows and
    they never cover "Ticket" or the first rows. */
 /* #731: the bar wraps. When the tabs and label pills do not fit beside the right controls, the
@@ -470,14 +495,14 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-labels .tv-lpill.solo { box-shadow: 0 0 0 1px #6ea8fe; }
 .tv-tabs-slot .board-tabs { gap: 3px; }
 .tv-tabs-slot .vtab { font-size: 12px; padding: 1px 7px; white-space: nowrap; }
-.tv-headright { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-left: auto; }
+.tv-headright { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 14px; margin-left: auto; }
 .tv-tools-slot .boards-tools { gap: 4px 10px; font-size: 12px; justify-content: flex-end; }
 .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
 /* #634: a search match that the filters normally hide */
 .tv-table tr.dim td { opacity: 0.4; filter: grayscale(1); }
 .tv-table tr.dim:hover td { opacity: 0.65; }
-.views .tv-search { margin-left: 8px; width: 16em; background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 8px; font-size: 13px; }
-.views .tv-search:focus { outline: none; border-color: var(--muted); }
+.tv-search { flex: 0 1 18em; min-width: 7em; margin-left: 4px; background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 8px; font-size: 13px; }
+.tv-search:focus { outline: none; border-color: var(--muted); }
 .tv-table td.cell { text-align: center; border-left: 1px solid rgba(38, 42, 51, 0.55); line-height: 0; padding: 3px 0; }
 .tv-table td.cell.dimcell { background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.05) 3px 4px); }
 .tv-table tr.tv-lane td { background: var(--head); padding: 2px 8px; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }
@@ -488,8 +513,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
    A soloed head keeps its own color; the hidden (off) head keeps its strike-out. */
 .tv-table td.cell.col-hover { background-color: #171b24; }
 .tv-table tr.row:hover td.cell.col-hover { background-color: #222838; }
-.tv-table thead th.col.col-hover:not(.solo) { background-color: #222838; }
-.tv-table th.col.col-hover .rot { background-color: #222838; border-radius: 3px; }
+.tv-table thead th.col.col-hover:not(.solo)::before { background-color: #222838; }
 .tv-table tr.clickable { cursor: pointer; }
 /* A mark's color comes from its column (#782, markTone in table-view.ts): the same for issues and
    PRs. A mark with no tone (Inbox, Backlog, Ready, ..., or a PR on no loaded board) is
@@ -564,27 +588,27 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 /* a thin X, 8px wide in the 12px box, with a line of about 1.4px (#917): never a status color */
 .wicon.w-none { border: 0; border-radius: 0; background: linear-gradient(45deg, transparent 42%, var(--muted) 46% 54%, transparent 58%) center / 8px 8px no-repeat, linear-gradient(-45deg, transparent 42%, var(--muted) 46% 54%, transparent 58%) center / 8px 8px no-repeat; }
 .wicon.w-unknown { border: 2px dashed var(--muted); }
-.tv-table td.wk, .tv-table th.wk { width: 1%; padding-left: 0; padding-right: 0; text-align: center; }
 .kref .wicon { margin-left: 2px; }
 /* the Merge Queue indicator next to its header button (#779): icon, what the runner does, age */
 .wicon.w-error { background: var(--error); }
-.mq-status { display: inline-flex; align-items: center; gap: 4px; margin-left: 2px; font-size: 12px; white-space: nowrap; cursor: pointer; }
-.mq-status .wicon { cursor: pointer; }
+.mq-status { flex: 0 1 auto; min-width: 5em; display: inline-flex; align-items: center; gap: 4px; margin-left: 2px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+.mq-status .wicon { flex: none; cursor: pointer; }
+.mq-status .mq-text { overflow: hidden; text-overflow: ellipsis; }
 .mq-status .mq-ok { color: var(--working); font-weight: 600; }
 .mq-status .mq-age { color: var(--muted); }
 .mq-status .mq-age.age-fresh { color: #3fb950; }
 .mq-status .mq-age.age-warm { color: #e3c63b; }
 .mq-status .mq-age.age-slow { color: #f0883e; }
 .mq-status .mq-age.age-stuck { color: #f85149; font-weight: 600; }
-/* the launcher (#904): the start headroom in the header, and the held launches below it */
-.launch-status { margin-left: 8px; font-size: 12px; color: var(--muted); }
+/* the launcher (#904) on the status line: the active workers in the color of the headroom, and the held launches */
+.launch-status { color: var(--muted); }
 .launch-status.ls-ok { color: var(--working); }
 .launch-status.ls-no { color: var(--error); }
-.launch-held { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 6em; overflow-y: auto; padding: 4px 18px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.launch-held { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 6em; overflow-y: auto; }
 .launch-held a { color: var(--fg); }
 .launch-held .lh-reason { color: var(--muted); }
-/* the last hourly full CI run of main (#918): its result in the header, its suites below on a click */
-.full-ci { margin-left: 8px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; }
+/* the last hourly full CI run of main (#918): its result on the status line, its suites below on a click */
+.full-ci { flex: 0 1 auto; padding: 0; text-align: left; border: 0; background: none; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; }
 .full-ci.fc-ok { color: var(--working); }
 .full-ci.fc-bad { color: var(--error); }
 .full-ci-detail { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 8em; overflow-y: auto; padding: 4px 18px; border-bottom: 1px solid var(--line); font-size: 12px; }
@@ -672,4 +696,8 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 @media (max-width: 700px) {
   .mqm-body { flex-direction: column; }
   .mqm-column { width: auto; max-width: none; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--line); }
+}
+@media (max-width: 700px) {
+  .app-bar, header, .status-line { flex-wrap: wrap; }
+  .app-bar .usage-strip { order: 1; flex-basis: 100%; }
 }
