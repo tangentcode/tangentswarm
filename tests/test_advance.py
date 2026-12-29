@@ -1480,3 +1480,50 @@ def test_a_kept_read_with_another_head_is_read_again(ar7):
     g.details[7] = codex_pr(head='c' * 40)
     details, cached = c.ar_details(ar7[board.AUTO_REVIEW])
     assert 7 not in cached and details[7]['headRefOid'] == 'c' * 40
+
+
+# -- tangentswarm #957: fewer gh process chains in a pass -------------------------------------------
+
+def hr_snapshot(monkeypatch, *cards):
+    """The board snapshot holds cards: (number, column, head)."""
+    from tangentswarm import boardcache
+    prs = [{'id': f'I{n}', 'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]},
+            'content': {'__typename': 'PullRequest', 'number': n, 'state': 'OPEN', 'headRefOid': head,
+                        'repository': {'nameWithOwner': A.REPO}}} for n, col, head in cards]
+    monkeypatch.setattr(boardcache, 'snapshot', lambda gql, *a, **k: {'prs': prs, 'issues': []})
+
+
+def test_the_minbot_check_reads_no_human_review_pr_in_full(monkeypatch):
+    """list_hr_prs was 10 gh calls for each Human Review PR on each check; the rows that
+    full_check judges use only the heads."""
+    hr_snapshot(monkeypatch, (9, board.HUMAN_REVIEW, 'b' * 40), (8, board.HUMAN_REVIEW, 'c' * 40),
+                (5, board.READY, 'd' * 40))
+    seen = []
+    g = Gate({})
+    g['list_hr_prs'] = lambda refresh=False: pytest.fail('a Human Review PR was read in full')
+    g['evaluate'] = lambda pr, hr_peers=None, scratch=None: (seen.append(hr_peers) or GOOD_ROWS, {})
+    assert A.Advance(g=g, dry_run=True, out=lambda s: None).full_check(7) is None
+    assert seen == [[{'number': 8, 'head': 'c' * 40}, {'number': 9, 'head': 'b' * 40}]]
+
+
+def test_the_heads_come_from_hr_gate_when_the_snapshot_cannot_be_read(monkeypatch):
+    from tangentswarm import boardcache
+
+    def broken(gql, *a, **k):
+        raise RuntimeError('HTTP 502')
+    monkeypatch.setattr(boardcache, 'snapshot', broken)
+    assert A.human_review_heads({'gql': None, 'list_hr_prs': lambda: ['full']}) == ['full']
+
+
+@pytest.mark.parametrize('conclusion, kind', [('success', None), ('startup_failure', 'startup')])
+def test_the_minbot_check_reads_the_workflow_runs_of_a_head_once(monkeypatch, conclusion, kind):
+    from tangentswarm import proc, startupfail
+    wf = [{'workflow_runs': [{'id': 1, 'check_suite_id': 5, 'workflow_id': 3, 'name': 'rs', 'event': 'pull_request',
+                              'head_sha': H, 'status': 'completed', 'conclusion': conclusion}]}]
+    calls = []
+    monkeypatch.setattr(proc, 'read_json', lambda *a, **k: calls.append(a[-1]) or (wf if 'actions/runs' in a[-1] else []))
+    monkeypatch.setattr(A, 'check_runs', REAL_CHECK_RUNS)
+    monkeypatch.setattr(startupfail, 'head_runs', lambda *a: pytest.fail('a second read of the workflow runs'))
+    got = A.minbot_check(codex_pr(), H, prs=[])
+    assert (got and got[0]) == kind
+    assert len([c for c in calls if 'actions/runs' in c]) == 1

@@ -441,6 +441,12 @@ def minbot_order(prs, active=None):
     return sorted(prs, key=lambda p: board.pick_key(p, active))
 
 
+class Runs(list):
+    """The check runs of a head, with the workflow runs of the same read (tangentswarm #957):
+    minbot_check needs both, and read the workflow runs two times."""
+    workflow_runs = None
+
+
 CI_BAD = ('failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale')
 
 
@@ -460,13 +466,14 @@ def check_runs(head, repo=None):
     pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
                            f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
                            who='swarm-advance', what=f"workflow runs of {head[:8]}")
-    wruns = {x.get('check_suite_id'): x for page in pages or []
-             for x in page.get('workflow_runs', []) if x.get('check_suite_id')}
+    out = Runs(runs)
+    out.workflow_runs = [w for page in pages or [] for w in page.get('workflow_runs') or []]
+    wruns = {x.get('check_suite_id'): x for x in out.workflow_runs if x.get('check_suite_id')}
     for c in runs:
         w = wruns.get((c.get('check_suite') or {}).get('id')) or {}
         # tangentswarm #429: the workflow run of the check, so a cancelled one can be rerun
         c['event'], c['run_id'], c['run_attempt'] = w.get('event'), w.get('id'), w.get('run_attempt')
-    return runs
+    return out
 
 
 DISPATCH = 'workflow_dispatch'
@@ -750,11 +757,14 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
         others = carried(int(n), prs)
         if others:
             return 'carries', carried_why(others)
-    ci = ci_problem((runs or check_runs)(head, repo or REPO))
+    got = (runs or check_runs)(head, repo or REPO)
+    ci = ci_problem(got)
     if ci:
         return 'ci', ci
     from . import startupfail
-    failed = startupfail.failed_to_start((wf_runs or startupfail.head_runs)(head, repo or REPO), head)
+    wf = getattr(got, 'workflow_runs', None) if wf_runs is None else None  # tangentswarm #957: read once
+    failed = startupfail.failed_to_start(
+        (wf_runs or startupfail.head_runs)(head, repo or REPO) if wf is None else wf, head)
     if failed:
         return 'startup', startupfail.why(failed)
     return None
@@ -1265,7 +1275,7 @@ class Advance:
         through the place, so there row 5 counts in full."""
         full = self.g['fetch'](n, refresh=True)
         with self.g['ScratchRepo']() as scratch:
-            rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](), scratch=scratch)
+            rows, _ = self.g['evaluate'](full, hr_peers=human_review_heads(self.g), scratch=scratch)
         bad = []
         for name, ok, why in rows:
             if not name.startswith(MINBOT_ROWS) or ok:
@@ -1788,6 +1798,22 @@ class Cascade(Advance):
         self.signal(cols)
         self.out(f"cascade: done in {int(self.clock() - t0)}s")
         return 0
+
+
+def human_review_heads(g):
+    """[{number, head}] of the open platform PRs in Human Review, from the board snapshot
+    (tangentswarm #957). full_check judges only MINBOT_ROWS, and those rows use no more of a
+    peer than its head. hr-gate's list_hr_prs read each peer in full: 10 gh process chains for
+    each PR in Human Review, on each check. (hr_fit, for the row 9 that full_check does not
+    judge, reads a peer itself when it needs the body.) list_hr_prs is the answer when the
+    snapshot cannot be read."""
+    from . import boardcache
+    try:
+        return sorted(({'number': c['number'], 'head': c['headRefOid']}
+                       for it, c in boardcache.open_prs(boardcache.snapshot(g['gql']))
+                       if boardcache.col(it) == board.HUMAN_REVIEW), key=lambda p: p['number'])
+    except Exception:
+        return g['list_hr_prs']()
 
 
 def hr_gate():

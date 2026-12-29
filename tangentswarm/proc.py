@@ -24,6 +24,10 @@ child it started. A `gh api --paginate` child that hit the 120 s limit while tco
   transient  True for a tooling error that is not an answer: a timeout, a truncated
              `gh api --paginate` reply ("unexpected end of JSON input", bad JSON), or a
              GitHub 5xx reply (HTTP 500/502/503/504, "Server Error"; tangentswarm #751).
+  commit     tangentswarm #957: a `gh api repos/<owner>/<repo>/commits/<full sha>` read never
+             changes, so one process asks GitHub once for each (in run_group, so sh() and a
+             hardened hr-gate have it too). Only a whole JSON answer that
+             names that sha is kept.
   read_json  a read-only gh call that returns parsed JSON; a transient error is tried again
              after each READ_BACKOFF delay. Only reads are retried: a write can have happened.
 """
@@ -75,9 +79,49 @@ def _reap(p):
         return None, None
 
 
-def run_group(args, *, input=None, timeout=None, check=False, capture_output=False, **kw):
+COMMIT_RE = re.compile(r'repos/[^/\s]+/[^/\s]+/commits/[0-9a-f]{40}')
+COMMITS_MAX = 500  # answers kept in one process (the daemon lives for days)
+_commits = {}      # API path (it names owner/repo and the full sha) -> stdout
+
+
+def _commit_path(args, kw):
+    """The API path when the call is a plain text read of one commit by its full sha, else None."""
+    argv = [str(a) for a in args] if isinstance(args, (list, tuple)) else []
+    if len(argv) == 3 and argv[:2] == ['gh', 'api'] and COMMIT_RE.fullmatch(argv[2]) \
+            and kw.get('capture_output') and kw.get('text') and kw.get('env') is None:
+        return argv[2]
+    return None
+
+
+def _is_commit(text, path):
+    """True when text is the whole JSON answer for the commit that path names. An exit code of 0
+    is not enough (Codex on PR #961): a kept truncated answer would defeat each retry."""
+    try:
+        d = json.loads(text or '')
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get('sha') == path.rsplit('/', 1)[1]
+
+
+def run_group(args, **kw):
     """subprocess.run, but the child gets its own process group, and on a timeout the whole
-    group is killed and the child is reaped before TimeoutExpired is raised."""
+    group is killed and the child is reaped before TimeoutExpired is raised. A read of one
+    commit that this process already made starts no child (tangentswarm #957)."""
+    path = _commit_path(args, kw)
+    if path is None:
+        return _run_group(args, **kw)
+    kept = _commits.get(path)  # one look: another thread may clear the dict
+    if kept is not None:
+        return subprocess.CompletedProcess(args, 0, kept, '')
+    r = _run_group(args, **kw)
+    if r.returncode == 0 and _is_commit(r.stdout, path):
+        if len(_commits) >= COMMITS_MAX:
+            _commits.clear()
+        _commits[path] = r.stdout
+    return r
+
+
+def _run_group(args, *, input=None, timeout=None, check=False, capture_output=False, **kw):
     if input is not None:
         kw['stdin'] = subprocess.PIPE
     if capture_output:
