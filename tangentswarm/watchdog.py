@@ -5,6 +5,9 @@ thread of the swarm-promoted daemon):
 
   - the pane watcher (tangentswarm.panewatch): capture, compare, classify, act
   - a new Needs Input card (any board) wakes swarmbot (item 4c; never MethBot: tangentswarm #19)
+  - a card in In Progress whose worker stopped by itself (a blocked action, a question, a wait,
+    or no reason) is resumed or moved to Needs Input or Blocked, and SwarmBot is told
+    (tangentswarm #928, tangentswarm.selfparked)
   - Merging holds PRs with no promote result for PROMOTE_GRACE: one alert (a swarmbot wake)
     with the Merging place's last note for each such PR and a suggested fix (item 4a;
     tangentswarm #443: the clock restarts at each place pass that checked the PR). tangentswarm
@@ -400,7 +403,7 @@ class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
                  sitting=None, autosit=None, runs=None, colsweep=None, slot_sweep=None, place_result=None,
-                 scope_sweep=None, schedule=None, now=None, place_left=None, recheck=None):
+                 scope_sweep=None, schedule=None, now=None, place_left=None, recheck=None, selfparked=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -421,6 +424,7 @@ class Watchdog:
         self.place_result = place_result  # tangentswarm #477: stagingplace.held, or a fake
         self.place_left = place_left  # tangentswarm #733: stagingplace.last_left, or a fake
         self.recheck = recheck  # tangentswarm #733: a board read again before an alert, or a fake
+        self.selfparked = selfparked  # tangentswarm #928: selfparked.run, or a fake
         self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
@@ -474,6 +478,7 @@ class Watchdog:
         snap = boardcache.snapshot(self.g['gql'], SNAP_AGE)
         self.step('panes', self.pane_pass, snap, now)
         self.step('needs-input', self.needs_input_pass, snap)
+        self.step('self-parked', self.selfparked_pass, snap, now)
         self.step('promote', self.promote_pass, snap, now)
         self.step('hung', self.hung_pass, now)
         self.step('test-slot', self.slot_pass, now)
@@ -532,6 +537,12 @@ class Watchdog:
         # tangentswarm #187: the owner bot gets the question with priority; Michal after 15 min
         return out + needsinput.route(self.st, cards, boardcache.REPO, read, escalate=self.alert,
                                       elsewhere=elsewhere)
+
+    def selfparked_pass(self, snap, now):
+        """tangentswarm #928: a card in In Progress whose worker stopped by itself: resume it, or
+        move the card to Needs Input or Blocked, and tell SwarmBot."""
+        from . import selfparked
+        return (self.selfparked or selfparked.run)(self.g, snap, now=now, dry=self.dry)
 
     def promote_pass(self, snap, now):
         from . import boardcache

@@ -333,6 +333,7 @@ tangentswarm/
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
   fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
+  selfparked.py    act on an In Progress card whose worker stopped by itself, and tell SwarmBot (#928)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
@@ -2231,6 +2232,37 @@ cp deploy/swarm-staging.slice ~/.config/systemd/user/ && systemctl --user daemon
 ```
 
 Without the slice file, systemd makes the slice with no limits on the first Merging job.
+
+### A worker that stopped by itself (tangentswarm #928)
+
+A card never sits in In Progress or Active with no live worker and no alert. Once a minute the
+watchdog (`tangentswarm.selfparked`) takes each open PR in In Progress, on every swarm board, that
+has no live Claude and no worker on its way for `SWARM_SELFPARK_GRACE` s (default 60). It reads the
+last turn of the parked session and does one thing:
+
+| The worker stopped | The swarm |
+| --- | --- |
+| after a blocked or denied action (auto mode, a permission rule) | posts the question on the PR, moves the card to Needs Input |
+| after `needs_input`, and its card did not move (Project 6) | moves the card to Needs Input |
+| with a question in its last text | posts the question, moves the card to Needs Input |
+| with a wait for an open issue or PR ("I wait for #12") | puts the `blocked` hold on it (`swarm-blocked hold`), the card goes to Blocked |
+| for any other reason, or its question was answered | resumes it, as the idle sweep does |
+
+SwarmBot gets one ping for each action. A ping that fails is sent again by the next pass. A PR head
+gets at most `SWARM_SELFPARK_MAX_TRIES` (2) resumes, `SWARM_SELFPARK_RETRY` s (600) apart. Then
+SwarmBot is told that a person must look, again every `SWARM_SELFPARK_REALERT` s (14400). An action
+that fails is tried again after `SWARM_SELFPARK_ERROR_WAIT` s (300), and SwarmBot is told after
+`SWARM_SELFPARK_MAX_FAILS` (3) failures.
+
+A PR with no parked session gets no worker from this pass: a person, or an agent that is not a
+Claude, can work on it. After `SWARM_SELFPARK_START_GRACE` s (600) SwarmBot is told, and the idle
+sweep starts a worker when the PR is idle for its longer time.
+
+The question names the tool, its description or file, and the reason. It never has the command,
+which can hold a secret. SwarmBot also gets the path of the saved screen.
+
+An issue in Active with no open PR and no launch in flight is told to SwarmBot too, on the boards
+whose issues the sanity check does not read. The state is `selfparked.json`, beside the watch state.
 
 ### Processes of a dead worker (tangentswarm #552)
 
