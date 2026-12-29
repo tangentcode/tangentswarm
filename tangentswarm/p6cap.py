@@ -121,11 +121,19 @@ def host_state():
                     load=list(os.getloadavg()), cpus=os.cpu_count() or 1)
 
 
-def host_room(h):
+def load_starts(load1, top, starting=0):
+    """How many starts fit between the 1-minute load and top, LOAD_PER_START each. starting: the
+    starts that the load does not show yet (startgate, tangentswarm #955); they take their part
+    first."""
+    return max(0, int((top - load1 - starting * LOAD_PER_START) // LOAD_PER_START)) if load1 < top else 0
+
+
+def host_room(h, starting=0):
     """(starts, why): how many worker starts the memory and the load of host state h admit now,
     and why none when 0. Memory: the host MemAvailable over launches.AVAIL_MIN and the worker
     slice headroom over launches.FLOOR, WORKER_MB for each start (launches.admits must also
-    pass). Load: the 1-minute load under LOAD_PER_CPU per core, LOAD_PER_START for each start."""
+    pass). Load: the 1-minute load under LOAD_PER_CPU per core, LOAD_PER_START for each start,
+    also for each of the starting starts that the load does not show yet (tangentswarm #955)."""
     from . import launches
     avail = h.get('avail')
     if avail is None:
@@ -145,21 +153,24 @@ def host_room(h):
                            f"+ {WORKER_MB} MB for a worker)")
             n_mem = min(n_mem, n_slice)
         if not launches.admits(h):  # the swarm-start-scoped rule (its 5-minute load) also holds
-            return 0, f"worker memory or 5-minute load holds starts ({launches.describe(h)}, load {h.get('load')})"
+            return 0, f"worker memory or 5-minute load holds starts ({launches.describe(h)})"
     cpus = h.get('cpus') or 1
     load = h.get('load') or [0.0]
     top = LOAD_PER_CPU * cpus
-    n_load = int((top - load[0]) // LOAD_PER_START) if load[0] < top else 0
+    n_load = load_starts(load[0], top, starting)
     if n_load <= 0:
-        return 0, f"load {load[0]:.1f} on {cpus} cores (holds at {top:.1f})"
+        extra = f" and {starting} start(s) that it does not show yet" if starting else ''
+        return 0, f"load {load[0]:.1f}{extra} on {cpus} cores (holds at {top:.1f})"
     return int(min(n_mem, n_load)), ''
 
 
-def headroom(live=None, queued=0, host=None):
+def headroom(live=None, queued=0, host=None, starting=None):
     """(starts, why): how many Project 6 workers may start now (tangentswarm #317, the one gate):
     the minimum of LIVE_TARGET - live workers - queued launches, and what the memory and the
     load of this host admit (host_room). why says, in plain words, what holds a start when
     starts is 0. live: the live worker count function; host: the host state function (tests).
+    starting: the starts that the load does not show yet; None: startgate.starting(), which also
+    counts the launch requests in the spool (tangentswarm #955).
     It fails closed: a count or a host state that cannot be read admits no start."""
     try:
         n = (live or live_workers)()
@@ -170,7 +181,10 @@ def headroom(live=None, queued=0, host=None):
         return 0, (f"{n} live Project 6 workers" + (f" and {queued} queued launches" if queued else "")
                    + f" (cap {LIVE_TARGET})")
     try:
-        room, why = host_room((host or host_state)())
+        if starting is None:
+            from . import startgate
+            starting = startgate.starting()
+        room, why = host_room((host or host_state)(), starting)
     except Exception as e:
         return 0, f"cannot read the host memory and load ({type(e).__name__}: {str(e)[:120]})"
     if room <= 0:
@@ -178,9 +192,21 @@ def headroom(live=None, queued=0, host=None):
     return min(free, room), ''
 
 
-def full(live=None, host=None):
+def full(live=None, host=None, claim=None):
     """Why one more Project 6 worker must not start now, or None: the cap or the memory and
     load gate (headroom). Call it under slot(), right before the start. live, host: the live
-    worker count and host state functions (tests)."""
-    n, why = headroom(live=live, host=host)
-    return why if n <= 0 else None
+    worker count and host state functions (tests).
+
+    claim: the startgate key of this start (tangentswarm #955). When the gate admits it, the
+    start is claimed in the same step, so a platform launch at the same time counts it. The
+    caller calls startgate.started(claim) when the worker runs, and startgate.release(claim) at
+    the end on every path."""
+    from . import startgate
+
+    def check(others):
+        n, why = headroom(live=live, host=host, starting=others)
+        return why if n <= 0 else None
+    try:
+        return startgate.admit(claim, check) if claim else check(len(startgate.load()))
+    except OSError as e:  # fail closed
+        return f"cannot read the recent starts ({type(e).__name__}: {str(e)[:120]})"

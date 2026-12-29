@@ -1139,14 +1139,28 @@ fences (also inside blockquotes) and the brief section.
 `swarm-start-scoped` exits 3 when the worker slice is short of memory and leaves an
 idle shell. `swarm-launch` runs it and returns `held`. There is no held-launch list
 (tangentswarm #40). The launcher checks live capacity (`slots.capacity()`: `MAX_CLAUDES`
-minus the Claudes running now and the launch and start requests in the spool, and 0
-while memory holds starts) before it makes a branch or a PR. A start that memory holds
-after the PR exists keeps the PR's unstarted record, and the cascade retries it. At
+minus the Claudes running now and the launch and start requests in the spool, and no more
+than the memory and the CPU load admit) before it makes a branch or a PR. A start that memory
+or load holds after the PR exists keeps the PR's unstarted record, and the cascade retries it. At
 daemon start, swarm-promoted moves each row of an old held list (`$SWARM_HELD`, or
 `~/var/swarm-held.json`) into an
 unstarted record. A row with no PR gets the open PR of its branch. A row it cannot
 move, or an unreadable file, stays and is reported at each daemon start; the file goes
 only when it is empty.
+
+The load is a count, not yes or no (tangentswarm #955, `launches.start_room`): each start needs
+`SWARM_P6_LOAD_PER_START` (default 1.0) of the room between the 1-minute load and
+`SWARM_LOAD_PER_CPU` (default 1.5) per CPU. The 5-minute load must be under that limit too. A
+start that the load does not show yet also takes its part. `tangentswarm.startgate` keeps those
+starts in `start-claims.json`, for the platform and Project 6 together:
+
+- a start is claimed in the same step as its check, under one lock, before the setup. The claim
+  ends when the start fails or is held, or when its process is gone.
+- a worker that started less than `SWARM_START_SETTLE` s ago (default 120) still counts.
+- the cascade, the Backlog pull and the status page also count the launch requests in the spool.
+
+The launcher checks the memory and the load again right before `swarm-start-scoped`. A hold
+names the rule that failed, for example `CPU load 7.10 over 6.0 (4 CPUs, 5-minute load)`.
 
 A worker start that fails wakes swarmbot (`kind: "exception"`, tangentswarm #868,
 `tangentswarm/startfail.py`). The wake names the repo, the PRs and the whole error. A
@@ -2478,7 +2492,8 @@ gate: the minimum of (cap - live workers - queued launches) and what the host ad
 - memory: host MemAvailable over 1.5 GB, and the `swarm-workers.slice` headroom over 700 MB
   (the `launches.admits` floors), with `SWARM_P6_WORKER_MB` (default 1500) for each start.
 - load: the 1-minute load under `SWARM_P6_LOAD_PER_CPU` (default 1.5) per core, with
-  `SWARM_P6_LOAD_PER_START` (default 1.0) for each start.
+  `SWARM_P6_LOAD_PER_START` (default 1.0) for each start, also for each start that the load does
+  not show yet (tangentswarm #955, `startgate`, see "swarm-launch").
 
 A held start logs the reason in plain words, for example `MemAvailable 1400 MB (needs 3036 MB:
 1536 MB floor + 1500 MB for a worker)` or `load 6.1 on 4 cores (holds at 6.0)`. An injected cap
@@ -3155,7 +3170,8 @@ The header shows the load average, the worker slice memory, the running Claudes 
 `SWARM_MAX_CLAUDES` (default 9; every running Claude counts, idle or not, on a ticket or not),
 and the start capacity. Starts are held while the worker memory is short
 or the 5-minute load average is over `SWARM_LOAD_PER_CPU` (default 1.5) per CPU
-(`launches.admits`). With `--once` or a pipe the screen prints once.
+(`launches.admits`), and the capacity is never more than the 1-minute load admits
+(`launches.start_room`). With `--once` or a pipe the screen prints once.
 `python -m tangentswarm.livestate --json` prints one sample as JSON (for the sanity check, #43).
 
 Install it, in one of these ways:

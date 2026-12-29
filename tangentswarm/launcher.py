@@ -389,7 +389,18 @@ class Launcher:
             return note
         if self.dry:
             return f"would start the worker: swarm-start-scoped {branch}, then send the brief line"
-        from . import launches, slots
+        from . import slots, startgate
+        k = startgate.key(REPO, issue or pr)
+        # tangentswarm #955: the memory and the load again, right before the start: the setup takes
+        # about a minute, and other starts were claimed or ran meanwhile
+        with slots.start_slot(k, also=[startgate.key(REPO, pr)]) as hold:
+            if hold:  # like a memory hold: the unstarted record stays
+                return f"worker held ({hold}): the cascade starts it when capacity frees"
+            return self.start_here(branch, pr, path, issue, k)
+
+    def start_here(self, branch, pr, path, issue, k):
+        """The local start of start(), with its claim k held (startgate)."""
+        from . import launches, slots, startgate
         what, detail = (self._launch or launches.launch)(branch, pr=pr, brief=str(path) if path else None)
         if what == 'held':  # no held list (#40): the unstarted record stays, and the cascade retries it
             return (f"worker held (memory): the cascade starts it when memory frees "
@@ -403,6 +414,7 @@ class Launcher:
         if cmd not in ('claude', 'node'):
             raise RuntimeError(f"no claude runs in {pane or 'the window'} after the start (it runs {cmd or 'nothing'})")
         from . import startfail, workeragent
+        startgate.started(k)  # tangentswarm #955: it counts until the load shows it
         workeragent.log_start(pr, REPO, 'claude', source='launcher')  # the worker runs from now
         startfail.started(REPO, pr)  # tangentswarm #868: the next failure wakes swarmbot again
         if detail.get('brief_error'):
@@ -432,7 +444,7 @@ class Launcher:
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
         Backlog, which is the queue: tangentswarm #40). cloud: the worker is a Cursor cloud
         agent (tangentswarm #188), which needs no tcode capacity."""
-        from . import blockers, covered, slots
+        from . import blockers, covered, slots, startgate
         if not self.dry:  # tangentswarm #189: a fresh read right before anything is made
             blockers.check(REPO, n)  # raises blockers.Blocked: nothing made, it stays in Backlog
             covered.check(REPO, n)  # tangentswarm #517, #651: raises covered.Covered; the card goes to Needs Input
@@ -440,6 +452,16 @@ class Launcher:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
                 raise Deferred(f"no capacity for issue #{n}: {why}; it stays in Backlog")
+            # tangentswarm #955: claim the start before the setup, so a launch at the same time counts it
+            with slots.start_slot(startgate.key(REPO, n)) as hold:
+                if hold:
+                    raise Deferred(f"no capacity for issue #{n}: {hold}; it stays in Backlog")
+                return self.make(n, title)
+        return self.make(n, title, cloud=cloud)
+
+    def make(self, n, title, cloud=False):
+        """The steps of launch(), after its checks."""
+        from . import slots
         agent = self.agent(n)  # an agent label the launcher cannot serve makes nothing
         if cloud:  # tangentswarm #188: the worker of a cloud launch is a Cursor cloud agent
             agent = workeragent.CURSOR

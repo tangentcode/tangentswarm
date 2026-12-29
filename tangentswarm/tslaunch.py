@@ -95,7 +95,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, runners, stacked, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, runners, stacked, startgate, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -1044,6 +1044,7 @@ class TSLauncher:
                                f"(it runs {ran or 'nothing'})"
                                + (f"; brief: {out['brief_error'][:200]}" if out.get('brief_error') else ''))
         workeragent.log_start(pr, self.repo, self.agent, source='tslaunch')  # the worker runs from now
+        startgate.started(self.start_key())  # tangentswarm #955: it counts until the load shows it
         line = f"started {self.agent.capitalize()} in {window} ({out.get('pane')}, scope {out.get('unit')})"
         if out.get('brief_error'):
             # tangentswarm #549: kept, so the run again of this launch (incomplete, the idle
@@ -1179,10 +1180,13 @@ class TSLauncher:
         # tangentswarm #285: the cap check and the start under one lock, so two launches
         # (or a launch and a resume) cannot both see a free slot and both start
         with (self._slot or p6cap.slot)() as got:
-            full = self.gate() if got else "another worker start holds the cap lock"
-            if full:
-                self.held(full)
-            self.make(node)
+            try:
+                full = self.gate() if got else "another worker start holds the cap lock"
+                if full:
+                    self.held(full)
+                self.make(node)
+            finally:  # tangentswarm #955: the claim of gate(), when no worker started
+                startgate.release(self.start_key())
         drop_held(self.repo, self.n)  # it ran: an older held record of it must not start it again
 
     def rate_held(self, err):
@@ -1210,7 +1214,11 @@ class TSLauncher:
         """Why the worker must not start now, or None (tangentswarm #317): an injected cap only
         adds a hold; the gate (cap, memory, load: p6cap.full) always runs, so no caller (the force
         launcher too) bypasses it. Call it under the cap lock."""
-        return (self._cap and self._cap()) or p6cap.full()
+        return (self._cap and self._cap()) or p6cap.full(claim=self.start_key())
+
+    def start_key(self):
+        """tangentswarm #955: the startgate key of this launch, the same as its spool request's."""
+        return startgate.key(self.repo, self.n)
 
     def keep(self, why, **kw):
         """Write this launch's held record: the one place that does it (the cap hold, the rate
@@ -1471,10 +1479,13 @@ class TSPRLauncher(TSLauncher):
             raise Deferred(f"memory or CPU admission holds the start ({why}); PR {self.repo}#{self.n} "
                            "stays in In Progress, and its start waits in the held queue")
         with (self._slot or p6cap.slot)() as got:
-            full = self.gate() if got else "another worker start holds the cap lock"
-            if full:
-                self.held(full)
-            self.make_on(branch)
+            try:
+                full = self.gate() if got else "another worker start holds the cap lock"
+                if full:
+                    self.held(full)
+                self.make_on(branch)
+            finally:  # tangentswarm #955: the claim of gate(), when no worker started
+                startgate.release(self.start_key())
         drop_held(self.repo, self.n)
 
     def make_on(self, branch):

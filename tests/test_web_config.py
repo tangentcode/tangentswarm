@@ -238,7 +238,7 @@ def test_dump_boards_prints_the_repo_prefixes(tmp_path):
 # ---- the start capacity in the windows snapshot (tangentswarm #553) --------------------------
 def _host(ds, claudes, load=0.0, working=None):
     from tangentswarm import slots
-    return dict(load=[load, load, load], cpus=4, mem=None, mem_error='no cgroup', claudes=claudes,
+    return dict(load=[load, load, load], cpus=64, mem=None, mem_error='no cgroup', claudes=claudes,
                 claudes_working=working, max_claudes=slots.MAX_CLAUDES)
 
 

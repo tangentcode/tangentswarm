@@ -489,21 +489,51 @@ def worker_memory():
     return launches.memory()
 
 
-def capacity(spool=None, mem=None, mine=0):
-    """(free Claude starts, why none): MAX_CLAUDES minus claude_load(), and 0 while the
-    worker memory does not admit a start (read live). mine: requests of the caller's own
-    that claude_load() already counts (a launch checking its own capacity)."""
-    from . import launches
+def _start_state(mem=None):
+    """The host state of the start gate: worker_memory(), or only the CPU load when the memory
+    cannot be read (the load and the Claude count still cap)."""
     try:
-        m = (mem or worker_memory)()
-        if m is not None and not launches.admits(m):
-            return 0, f"worker memory holds starts ({launches.describe(m)})"
+        return (mem or worker_memory)()
     except Exception:
-        pass  # memory unreadable: the Claude count still caps
+        return dict(load=list(os.getloadavg()), cpus=os.cpu_count() or 1)
+
+
+def capacity(spool=None, mem=None, mine=0):
+    """(free Claude starts, why none): MAX_CLAUDES minus claude_load(), and no more than the
+    worker memory and the CPU load admit (launches.start_room, read live). tangentswarm #955:
+    the starts that the load does not show yet (startgate.starting) take their part of the load.
+    mine: requests of the caller's own that claude_load() already counts (a launch checking its
+    own capacity). Such a caller takes its part of the load with start_slot, so the other
+    starts are counted there and not here."""
+    from . import launches, startgate
+    m, room = _start_state(mem), None
+    if m is not None:
+        try:
+            starting = 0 if mine else startgate.starting(spool)
+        except OSError as e:  # fail closed, like the Project 6 gate
+            return 0, f"cannot read the recent starts ({type(e).__name__}: {str(e)[:120]})"
+        room, why = launches.start_room(m, starting)
+        if room == 0:
+            return 0, why
     load = claude_load(spool) - mine
     if load >= MAX_CLAUDES:
         return 0, f"{load} Claudes run or start (cap {MAX_CLAUDES})"
-    return MAX_CLAUDES - load, ''
+    free = MAX_CLAUDES - load
+    return (free if room is None else min(free, room)), ''
+
+
+def start_slot(k, also=()):
+    """tangentswarm #955: the start gate of one platform worker (startgate.slot): the memory and
+    the load, read now, with the claimed and recent starts of the others counted. A context
+    manager that yields why the start is held, or None when it is claimed. MAX_CLAUDES is not
+    checked here: capacity() did that, and claude_load() counts a worker that runs while its
+    request is still in the spool twice."""
+    from . import launches, startgate
+
+    def check(others):
+        m = _start_state()
+        return None if m is None else launches.start_room(m, others)[1]
+    return startgate.slot(k, check, also)
 
 
 def prune_named(taken, path=None, now=None):

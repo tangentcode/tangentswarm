@@ -117,17 +117,59 @@ def cpu_admits(m):
     return not load or load[1] < load_max(m.get('cpus'))
 
 
-def admits(m):
+def memory_admits(m):
+    """The slice headroom and the host MemAvailable allow a start (True when m has no memory)."""
+    if m.get('current') is None:
+        return True
     room = headroom(m)
-    return (room is None or room >= FLOOR) and m['avail'] > AVAIL_MIN and cpu_admits(m)
+    return (room is None or room >= FLOOR) and m['avail'] > AVAIL_MIN
+
+
+def admits(m):
+    return memory_admits(m) and cpu_admits(m)
+
+
+def hold_why(m):
+    """Why admits(m) is False, or ''. It names the rule that failed (tangentswarm #955: a CPU hold
+    was logged as "worker memory holds starts" for 40 minutes)."""
+    why = []
+    if not cpu_admits(m):
+        cpus = m.get('cpus') or 1
+        why.append(f"CPU load {m['load'][1]:.2f} over {load_max(cpus):.1f} ({cpus} CPUs, 5-minute load)")
+    if not memory_admits(m):
+        why.append(f"worker memory holds starts ({describe(m)})")
+    return '; '.join(why)
+
+
+def start_room(m, starting=0):
+    """(starts, why): how many platform starts the host state m admits now, and why none when 0
+    (tangentswarm #955). admits(m) must pass. Then each start needs p6cap.LOAD_PER_START of the
+    room between the 1-minute load and load_max; starting (the starts that the load does not
+    show yet, startgate) takes its part first. starts is None (no limit) when m has no load."""
+    from . import p6cap
+    why = hold_why(m)
+    if why:
+        return 0, why
+    if not m.get('load'):
+        return None, ''
+    cpus, load1 = m.get('cpus') or 1, m['load'][0]
+    n = p6cap.load_starts(load1, load_max(cpus), starting)
+    if n > 0:
+        return n, ''
+    extra = f" and {starting} start(s) that it does not show yet" if starting else ''
+    return 0, (f"CPU load {load1:.2f} (1-minute){extra}: no room for a start under "
+               f"{load_max(cpus):.1f} ({cpus} CPUs)")
 
 
 def describe(m):
     def mb(v):
         return 'none' if v is None else f"{v // MB} MB"
     cache = f" (and {mb(m['cache'])} of reclaimable cache)" if m.get('cache') else ''
+    load = m.get('load')
+    cpu = (f"; CPU load {load[0]:.2f} (1-minute), {load[1]:.2f} (5-minute) on {m.get('cpus') or 1} CPUs "
+           f"(holds at {load_max(m.get('cpus')):.1f})" if load else '')
     return (f"{SLICE} uses {mb(m['current'])}{cache} of MemoryHigh {mb(m['high'])} (MemoryMax {mb(m['max'])}), "
-            f"headroom {mb(headroom(m))}; host MemAvailable {mb(m['avail'])}")
+            f"headroom {mb(headroom(m))}; host MemAvailable {mb(m['avail'])}{cpu}")
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +426,15 @@ def main(argv=None):
             ap.error('BRANCH is required')
         if a.brief and not Path(a.brief).is_file():
             ap.error(f'{a.brief} is not a file')
-        what, out = launch(a.branch, a.window, a.pr, a.brief and str(Path(a.brief).resolve()))
+        from . import slots, startgate
+        k = startgate.key(PLATFORM, a.pr) if a.pr else str(worktree_of(a.branch))
+        with slots.start_slot(k) as hold:  # tangentswarm #955: a start by hand uses the same gate
+            if hold:
+                what, out = 'held', dict(held=True, branch=a.branch, why=hold)
+            else:
+                what, out = launch(a.branch, a.window, a.pr, a.brief and str(Path(a.brief).resolve()))
+                if what == 'launched':
+                    startgate.started(k)
         print(json.dumps(dict(what=what, **out)))
         return {'launched': 0, 'held': HELD}.get(what, 1)
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
