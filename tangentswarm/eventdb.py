@@ -24,10 +24,13 @@ Rows: stage 'received' for every inbound request, written before the server repl
 (rejects and duplicates too); stage 'handled' when the worker thread has run the actions;
 stage 'replay' for `swarm-webhook replay`. done is a JSON list of tags (see tags()) and
 notes is the executor's own lines.
+
+Indexes on the received time (tangentswarm #965): see TIME_INDEXES and build_indexes().
 """
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -42,6 +45,18 @@ SOURCE = os.environ.get('SWARM_EVENT_SOURCE', '')  # this process's default sour
 ET = ZoneInfo('America/New_York')
 KEEP_HEADERS = ('X-GitHub-Event', 'X-GitHub-Delivery', 'X-GitHub-Hook-ID', 'X-GitHub-Hook-Installation-Target-ID',
                 'X-GitHub-Hook-Installation-Target-Type', 'X-Hub-Signature-256', 'Content-Type', 'User-Agent')
+
+# tangentswarm #965: the indexes for a read by time. ev_received: the last 14 days of the touched
+# map (web/server/issue_events.py). ev_recovery: unhandled(), once a minute; a query uses it only
+# when its WHERE has the same three terms. Every service opens this DB at its start, so an open
+# builds them only in a small DB. In a big one swarm-webhook builds them (build_indexes).
+TIME_INDEXES = {
+    'ev_received': 'ON events(received, id)',
+    'ev_recovery': "ON events(received, id) WHERE stage='received' AND sig_ok=1 AND reason IS NULL",
+}
+SMALL_DB = 20_000           # rows: up to this many, an open builds TIME_INDEXES (some ms)
+INDEX_MAX_LOCK = 5.0        # s: the longest time that the build of one index may block the writers
+INDEX_MIN_FREE = 1 << 30    # bytes: no build with less free disk than this
 
 # (regex on an executor line, tag). The first match wins; a line with no match gets no tag.
 TAGS = [
@@ -131,6 +146,9 @@ class EventStore:
             self._db.execute("CREATE INDEX IF NOT EXISTS ev_delivery ON events(delivery)")
             self._db.execute("CREATE INDEX IF NOT EXISTS ev_lane ON events(lane, id)")
             self._db.execute("CREATE INDEX IF NOT EXISTS ev_pr ON events(pr, id)")
+            if self._db.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0] <= SMALL_DB:
+                for name, on in TIME_INDEXES.items():
+                    self._db.execute(f"CREATE INDEX IF NOT EXISTS {name} {on}")
             for verb in ('UPDATE', 'DELETE'):
                 self._db.execute(f"CREATE TRIGGER IF NOT EXISTS events_no_{verb.lower()} BEFORE {verb} ON events "
                                  "BEGIN SELECT RAISE(ABORT, 'events is append-only'); END")
@@ -268,6 +286,61 @@ class _init_lock:
     def __exit__(self, *exc):
         if self.path:
             self.f.close()  # closing the fd releases the flock
+
+
+def missing_indexes(db):
+    """The names of TIME_INDEXES that the DB does not have yet."""
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    return [n for n in TIME_INDEXES if n not in have]
+
+
+def build_indexes(path=None, max_lock=None, min_free=None):
+    """Build the missing TIME_INDEXES of an existing DB (tangentswarm #965). Returns
+    [(name, seconds)] of the built ones, [] when none is missing, None when another process
+    builds them now. Raises when a build fails; that index is then not there, and the next call
+    tries it again.
+
+    CREATE INDEX blocks every writer of the DB. So: one process at a time, one transaction per
+    index, and a build that takes more than max_lock s is stopped and rolled back. A plain read of
+    the same columns runs first and blocks nobody: it gets the pages into memory."""
+    import fcntl
+    path = str(path or PATH)
+    max_lock = INDEX_MAX_LOCK if max_lock is None else max_lock
+    min_free = INDEX_MIN_FREE if min_free is None else min_free
+    if not os.path.exists(path):
+        return []
+    with open(path + '.index.lock', 'a') as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        db = sqlite3.connect(path, timeout=30, isolation_level=None)
+        try:
+            todo, built = missing_indexes(db), []
+            if not todo:
+                return []
+            free = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
+            if free < min_free:
+                raise OSError(f'{free >> 20} MB of disk free, {min_free >> 20} MB needed')
+            db.execute("SELECT sum(received > 0 AND stage='received' AND sig_ok=1 AND reason IS NULL) "
+                       "FROM events NOT INDEXED").fetchone()
+            for name in todo:
+                db.execute("BEGIN IMMEDIATE")
+                t0 = time.monotonic()
+                db.set_progress_handler(lambda: time.monotonic() - t0 > max_lock, 10_000)
+                try:
+                    db.execute(f"CREATE INDEX IF NOT EXISTS {name} {TIME_INDEXES[name]}")
+                    db.set_progress_handler(None, 0)
+                    db.execute("COMMIT")
+                except BaseException:
+                    db.set_progress_handler(None, 0)
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    raise
+                built.append((name, round(time.monotonic() - t0, 2)))
+            return built
+        finally:
+            db.close()
 
 
 def migrate(old, new):

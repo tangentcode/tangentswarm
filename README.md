@@ -3161,6 +3161,14 @@ The old `webhook-events.sqlite` is renamed to it once. Each row has a `source` a
 
 Rows are written with `eventdb.log_event()`, which never raises.
 
+Two indexes serve the reads by time (#965, `eventdb.TIME_INDEXES`): `ev_received` for the
+touched map of the status page, and the partial index `ev_recovery` for the recovery pass of
+swarm-webhook. A new or small DB gets them when it is opened. In a big DB only swarm-webhook
+builds them, in its first recovery pass after a start (`webhook.index_events`): one index per
+transaction, stopped and rolled back after `INDEX_MAX_LOCK` s, and not with less than
+`INDEX_MIN_FREE` bytes of free disk. A failed build is logged and tried again after an hour. All
+reads work without the indexes; they are only slower.
+
 `swarm-events` is the console viewer of that log. `--source mcp,stop-hook` shows only those
 sources. It opens the DB read-only and shows today's events (ET), one row per event: time,
 status (handled, queued, failed), event (an action row starts with its source), PR, actor and the outcome in plain words ("moved #513 to Done; cascade"). Skipped events, log-only
