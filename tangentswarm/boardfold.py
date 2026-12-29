@@ -62,6 +62,8 @@ def ops_for(event, p, b):
         if action == 'reopened':
             return [dict(who, op='issue-back')]
         put = {'title': node.get('title') or ''} if action == 'edited' else None
+        if put and 'body' in (p.get('changes') or {}):  # tangentswarm #982: is it a plan now?
+            put['body'] = node.get('body') or ''
     elif action == 'closed':
         return [dict(who, op='pr-gone')]
     elif action == 'reopened':

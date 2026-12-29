@@ -31,7 +31,8 @@ unstarted record names the agent.
 
 An issue with an open blocker (GitHub's native "Blocked by", blockers.py, tangentswarm #189)
 makes nothing: launch() reads its blockers right before the first step and raises
-blockers.Blocked; the issue stays in Backlog until its blockers close.
+blockers.Blocked; the issue stays in Backlog until its blockers close. A plan issue that only
+groups child issues makes nothing either (umbrella.py, tangentswarm #982).
 
 Each step is idempotent, so a failed launch can run again. The issue counts as named
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
@@ -444,8 +445,9 @@ class Launcher:
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
         Backlog, which is the queue: tangentswarm #40). cloud: the worker is a Cursor cloud
         agent (tangentswarm #188), which needs no tcode capacity."""
-        from . import blockers, covered, slots, startgate
+        from . import blockers, covered, slots, startgate, umbrella
         if not self.dry:  # tangentswarm #189: a fresh read right before anything is made
+            umbrella.check(REPO, n)  # tangentswarm #982: raises umbrella.Plan (a Blocked): no worker, no PR
             blockers.check(REPO, n)  # raises blockers.Blocked: nothing made, it stays in Backlog
             covered.check(REPO, n)  # tangentswarm #517, #651: raises covered.Covered; the card goes to Needs Input
         if not self.dry and not cloud:

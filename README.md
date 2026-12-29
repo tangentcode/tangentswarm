@@ -2104,6 +2104,18 @@ cannot be read, nothing is pulled in that pass; another board that cannot be rea
 skipped with one line. Slow-track tickets still come after all others. The board number is
 `methodology_board` in config.toml, a number or `"owner/number"` (not set: no board goes first).
 
+### Plan issues (tangentswarm #982)
+
+A plan (umbrella) issue only groups child issues, so it never gets a worker or a PR.
+`umbrella.is_plan` takes an issue for a plan when its body has a `Child issues` section
+(or `Child tickets`, `Sub-issues`, `Sub-tickets`) with a list item that starts with an issue
+reference, or when it has native sub-issues and its body has no text of its own.
+
+- Both Backlog pickers leave a plan out, and both launchers read the issue again and refuse it.
+- The hourly sweep and the move of an approved issue from Active to Backlog leave a plan where
+  it is. The sweep prints one line for it.
+- To let the swarm start such an issue, take the child list out of its body, or rename the section.
+
 ### Slow-track (tangentswarm #218)
 
 The `slow-track` label is the opposite of `fast-track`. It keeps low-priority work in

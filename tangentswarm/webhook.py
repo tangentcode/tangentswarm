@@ -3286,7 +3286,8 @@ class Executor:
         issues, and the hourly sweep (watchdog.issue_sweep) stays the backstop. So an open issue
         that no open PR closes goes to Backlog now. The issue and its card are read fresh right
         before the move: a closed issue, an open closing PR, or a card that left Active since (a
-        newer move, a replay of this event) is left alone. A failed read raises: nothing moves,
+        newer move, a replay of this event) is left alone. A plan issue that only groups child issues
+        stays in Active too (tangentswarm #982). A failed read raises: nothing moves,
         and the sweep or a replay decides again."""
         n = self.pr_of(a.args['node'])
         if not n or getattr(self, 'node_kind', None) != 'Issue':
@@ -3304,6 +3305,11 @@ class Executor:
         if prs or len(refs.get('nodes') or []) < (refs.get('totalCount') or 0):
             return self.note(f"{self.repo}#{n}: open PR {', '.join(prs) or '(more than one read shows)'} "
                              f"closes it: left in {board.ACTIVE}")
+        from . import umbrella
+        try:
+            umbrella.check(self.repo, n)
+        except umbrella.Plan as e:
+            return self.note(f"{e}: left in {board.ACTIVE}")
         item, col = self.card_direct(n)
         if not item or col != board.ACTIVE:
             return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved")

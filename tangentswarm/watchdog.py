@@ -24,7 +24,8 @@ thread of the swarm-promoted daemon):
 Every CODEX_EVERY s: a PR in Auto Review whose "@codex review" got no Codex answer for
 CODEX_SILENT s, or got a usage-limit answer, is a Codex outage: ONE alert per outage (item 3).
 An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBot POST.
-Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog; a Done
+Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog, but a plan
+issue that only groups child issues stays (tangentswarm #982, umbrella.py); a Done
 PR that is not merged into main leaves Done (open or merged elsewhere: In Progress; closed
 without a merge: Canceled). The column sweep (tangentswarm.colsweep, #265) puts every board's
 cards that sit in a wrong column (an issue in Parked or Done, a PR in Discuss) in a valid one. A merged PR is on main when its merge commit is on main, never
@@ -756,9 +757,17 @@ class Watchdog:
         return (self.runs or runalerts.sweep)()
 
     def sweep_pass(self, snap, now):
-        from . import boardcache, slots
+        from . import boardcache, slots, umbrella
         out = []
         for n, item, col in issue_sweep(snap, launching_issues(slots.load(), now)):
+            try:  # tangentswarm #982: read now, right before the move; Backlog is the launch queue
+                umbrella.check(REPO, n)
+            except umbrella.Plan as e:
+                out.append(f"#{n} stays in {col}: {e}")
+                continue
+            except Exception as e:  # unknown: the next sweep reads it again
+                out.append(f"#{n} stays in {col}: not read ({type(e).__name__}: {str(e)[:160]})")
+                continue
             out.append(self.sweep_move(n, item, col, board.BACKLOG, 'an issue card with no PR'))
         for it, c in boardcache.open_prs(snap):
             if boardcache.col(it) == board.DONE:

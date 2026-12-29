@@ -1282,7 +1282,7 @@ live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one 
 # one board item with its issue: the same fields in the board read and in a one-item read (#902)
 ISSUE_FIELDS = """ updatedAt isArchived
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
-  content{__typename ...on Issue{number state title updatedAt repository{nameWithOwner}
+  content{__typename ...on Issue{number state title updatedAt body subIssuesSummary{total} repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}}}"""
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:issue is:open"){pageInfo{hasNextPage endCursor} nodes{id
@@ -1325,6 +1325,7 @@ def backlog_issues(gql, b, org=None, slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
+    A plan issue (umbrella.is_plan) is never pulled (tangentswarm #982).
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     return _backlog_rows(_issue_recs(gql, b, org), b, slow)
@@ -1343,13 +1344,14 @@ def _issue_recs(gql, b, org=None):
 
 
 def _backlog_rows(recs, b, slow):
+    from . import umbrella  # tangentswarm #982: a plan issue never gets a worker
     out = []
     for it in recs.values():
         c = it.get('content') or {}
         repo = (c.get('repository') or {}).get('nameWithOwner')
         if it.get('isArchived') or c.get('__typename') != 'Issue' or c.get('state') != 'OPEN' or repo not in b.repos:
             continue
-        if board.column(it.get('fieldValueByName')) != board.BACKLOG:
+        if board.column(it.get('fieldValueByName')) != board.BACKLOG or umbrella.is_plan(c):
             continue
         names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
         due, ms = board.soonest_due([c.get('milestone') or {}])
