@@ -97,7 +97,8 @@ def load(path=None):
             'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
             'stuck': dict(d.get('stuck') or {}),
             'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {}),
-            'cursor_hold': dict(d.get('cursor_hold') or {})}  # tangentswarm #708
+            'cursor_hold': dict(d.get('cursor_hold') or {}),  # tangentswarm #708
+            'refused': dict(d.get('refused') or {})}  # tangentswarm #994: start_refused
 
 
 def save(d, path=None):
@@ -425,10 +426,33 @@ def unstarted_retry(pr, path=None):
             d['unstarted'][str(pr)]['queued'] = 0
 
 
-def launch_done(n, path=None):
-    """The launch of issue n ended (its draft PR exists, or it failed and may be tried again)."""
+def launch_done(n, path=None, refused=None):
+    """The launch of issue n ended (its draft PR exists, or it failed and may be tried again).
+    refused: why a capacity gate refused it (tangentswarm #994, start_refused). Both go in one
+    write: a signal pass that sees the record also sees the issue as free to pick."""
     with update(path) as d:
         d['launching'].pop(str(n), None)
+        if refused:
+            d['refused'][REPO] = dict(at=time.time(), why=str(refused)[:300])
+
+
+def start_refused(why, path=None, now=None):
+    """tangentswarm #994: a capacity gate (the load, the memory or the Claude cap) refused a
+    new-work start of REPO while a slot was free and Backlog had work. No event comes when the
+    capacity is back, so the record makes swarm-promoted run the cascade then
+    (promoted.waiters_due). Keyed by owner/repo."""
+    with update(path) as d:
+        d['refused'][REPO] = dict(at=time.time() if now is None else now, why=str(why)[:300])
+
+
+def start_not_refused(seen, path=None):
+    """The signal pass that read the record `seen` refused no start: drop it. A record that a
+    launch wrote after that read stays (tangentswarm #994)."""
+    if not seen:
+        return
+    with update(path) as d:
+        if d['refused'].get(REPO) == seen:
+            d['refused'].pop(REPO)
 
 
 def live_claudes(sessions=None, pids=None):

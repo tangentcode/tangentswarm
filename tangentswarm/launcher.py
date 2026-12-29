@@ -631,7 +631,8 @@ def execute(req):
         say(f"launch #{n}: {e}; it stays in Backlog")
         return {'ok': True, 'issue': n, 'blocked': str(e)}
     except Deferred as e:
-        slots.launch_done(n)  # the picker may name it again when capacity is free
+        # the picker may name it again when capacity is free; #994: the daemon looks for that
+        slots.launch_done(n, refused=str(e))
         from .stophook import say
         say(f"launch #{n}: {e}")
         return {'ok': True, 'issue': n, 'deferred': str(e)}

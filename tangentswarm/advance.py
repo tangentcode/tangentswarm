@@ -1643,6 +1643,8 @@ class Cascade(Advance):
         cap = self.retry_starts(unstarted, cap)  # launched PRs with no Claude first
         busy = len(k['new']) + len(unstarted) + len(flying)
         blocked, covered_by, backlog = [], [], len(issues)
+        waiting = backlog  # the issues that may start, before their blockers are read
+        unread, missed = False, len(self.missed)  # tangentswarm #994: such a pass drops no refused record
         room = slots.start_plan(busy, issues, ready, READY_TARGET)[0]
         from . import cursor_workers
         local = min(room, max(cap, 0))  # the issues the tcode slots can take now
@@ -1659,7 +1661,9 @@ class Cascade(Advance):
             issues = covered.uncovered(issues, lambda i: slots.REPO, out=covered_by.append, tell=not self.dry)
             for line in covered_by:
                 self.out(f"signal: {line}")
+            unread = any(' read (' in x for x in covered_by)  # "not read (", "could not be read ("
             covered_by = [x for x in covered_by if ' skipped: ' in x]
+            waiting = len(issues)
 
             def enough(kept):
                 return len(kept) >= local and \
@@ -1667,6 +1671,7 @@ class Cascade(Advance):
             issues = blockers.unblocked(issues, lambda i: slots.REPO, out=blocked.append, enough=enough)
             for line in blocked:
                 self.out(f"signal: {line}")
+            unread = unread or any(' read (' in x for x in blocked)
             blocked = [x for x in blocked if ' skipped: ' in x]
         n, target = slots.start_plan(busy, issues, ready, READY_TARGET)
         facts = (f"new={len(k['new'])}/{target} rework={len(k['rework'])}/{slots.REWORK_SLOTS} "
@@ -1681,6 +1686,11 @@ class Cascade(Advance):
         from . import cursor_workers
         # Codex on #195: look past the issues that need a local worker, then cap at the free slots
         cloud = cursor_workers.cloud_picks(issues[n:], st)[:want - n] if want > n else []
+        # tangentswarm #994: the free slots that only the capacity keeps empty. The blocker scan
+        # stops at `local` issues: fewer than that means that no other issue can start.
+        short = min(room, waiting) - n - len(cloud) if cap < room and len(issues) >= local else 0
+        if short > 0:  # before the launches: one that is refused later writes the newer record
+            self.keep_refusal(lambda: slots.start_refused(why_none or 'cap used'))
         if want and not n and not cloud:
             self.out(f"signal: {want} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
                      f"({facts})")
@@ -1694,12 +1704,25 @@ class Cascade(Advance):
             self.out(f"START_CURSOR n={len(cloud)} issues={','.join('#' + str(i['number']) for i in cloud)}: "
                      f"fast-track with no {localcfg.HOST} slot ({why_none or 'cap used'}); {facts}")
             self.launch(cloud, cloud=True)
+        if short <= 0 and not unread and len(self.missed) == missed:  # nothing refused, all queued
+            self.keep_refusal(lambda: slots.start_not_refused(st['refused'].get(slots.REPO)))
         if n or cloud:
             return
         if not issues:
             self.out(f"signal: no Backlog issue without a PR ({facts}): no START_CLAUDE")
         else:
             self.out(f"signal: the new-work slots are full ({facts}): no START_CLAUDE")
+
+    def keep_refusal(self, write):
+        """tangentswarm #994: write or drop the record that a capacity gate refused a new-work
+        start. With the record, swarm-promoted runs this step again when there is capacity, with
+        no event. A failed write does not stop the launches."""
+        if self.dry:
+            return
+        try:
+            write()
+        except OSError as e:
+            self.miss(f"signal: the refused start is not recorded: {type(e).__name__}: {str(e)[:160]}")
 
     def retry_starts(self, unstarted, cap):
         """Queue a worker start for each launched PR whose worktree has no Claude (in pick order,

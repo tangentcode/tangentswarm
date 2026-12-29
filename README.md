@@ -1508,6 +1508,12 @@ leftover Merging head, and no Merging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   revive queue or the held worker starts in `slots.json` are not empty (#709). Only the cascade
   runs them, so with no webhook event they waited for hours. The check reads local files
   only. The request goes through the gate queue and the rerun flag, like every other cascade.
+- The same timer retries a new-work start that a capacity gate (CPU load, worker memory or the
+  Claude cap) refused while a slot was free and Backlog had work (#994). The signal step, or the
+  launch that was refused, writes a `refused` record in `slots.json`, keyed by owner/repo. The
+  cascade is queued once the capacity admits a start again, and the next signal step with no
+  refusal drops the record. The boards without staging that the swarm runs need no record: their
+  Backlog pull runs every `SWARM_P6_PULL_EVERY` s (300) in any case.
 - A cascade request waits for a fixed window of `SWARM_CASCADE_DEBOUNCE` s (20, always 10 to
   30), so a burst of events makes one cascade (#967). A later event never moves the end of the
   window. An event during a cascade makes one more cascade, after its own window.
