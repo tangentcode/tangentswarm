@@ -18,9 +18,12 @@ A short answer ("Option 1", "Waive them") is read with the question that it answ
 """
 import re
 
+_PAGE = "pageInfo{hasPreviousPage startCursor} nodes{author{__typename login} body createdAt}"
 SHOTS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
- pullRequest(number:$n){comments(last:100){nodes{author{__typename login} body createdAt}}
-  closingIssuesReferences(first:10){nodes{number comments(last:100){nodes{author{__typename login} body createdAt}}}}}}}"""
+ pullRequest(number:$n){id comments(last:100){%s}
+  closingIssuesReferences(first:50){nodes{id number repository{nameWithOwner} comments(last:100){%s}}}}}}""" % (_PAGE, _PAGE)
+OLDER_Q = """query($id:ID!,$before:String!){node(id:$id){
+ ...on PullRequest{comments(last:100,before:$before){%s}} ...on Issue{comments(last:100,before:$before){%s}}}}""" % (_PAGE, _PAGE)
 
 WAIVED, REQUIRED = 'waived', 'required'
 
@@ -35,9 +38,15 @@ _NO_RE = re.compile(
     rf"|\bno\s+(?:screenshot\s+)?waiver\b"
     rf"|\bwaiver\s+(?:{_BE}\s+|has\s+been\s+)?(?:now\s+)?(?:not\b|revoked|withdrawn|cancell?ed|denied|rejected|refused|over\b)"
     rf"|\b(?:revoke|withdraw|cancel|deny|reject|refuse)\s+{_FEW}waiver\b"
-    rf"|^\W*(?:(?:please|now|instead|yes|no)[\s,]+)*(?:add|attach|post|take|include|provide)\s+{_FEW}screen\s?shots?\b"
     rf"|(?<!not )(?<!n't )(?<!never )\b(?:needs?|requires?)\s+{_FEW}screen\s?shots?\b"
     rf"|\bscreen\s?shots?\s+(?:are|is)\s+(?:still\s+|now\s+)?(?:needed|required)\b", re.I)
+# A request for screenshots, at the start of any clause: "..., please add screenshots", "and add a
+# screenshot of the menu", "you must post screenshots", "can you add screenshots?".
+_ADD_RE = re.compile(
+    rf"(?:^\W*|[,:(\u2013\u2014]\s*|\s-+\s+|\b(?:and|then|so|or|please|instead|now)\s+|\b(?P<ask>(?:can|could|will|would)\s+you\s+)"
+    rf"|\b(?:you|the\s+worker)\s+(?:must|should|have\s+to|has\s+to)\s+|\bi(?:['\u2019]d|\s+would)?\s+(?:want|like)\s+(?:you\s+)?to\s+)"
+    rf"(?:(?:please|now|instead|then|still|also|yes|no|just)[\s,]+)*"
+    rf"(?:add|attach|post|take|include|provide|upload|capture|show|see)\s+{_FEW}screen\s?shots?\b", re.I)
 _YES_RE = re.compile(
     rf"\b{_SHOTS}(?:\s+(?:for|on|of)\s+{_FEW}(?:#\d+|pr|head))?\s*:?\s*(?:{_BE}\s+|has\s+been\s+|have\s+been\s+|can\s+be\s+)?"
     rf"(?:now\s+|also\s+|still\s+|all\s+)?waived\b"
@@ -60,8 +69,15 @@ _ONLY_IF_RE = re.compile(r"^(?:\s+(?:for|on)\s+(?:this|the)\s+pr)?\W*(?:but\s+)?
 _ONE_HEAD_RE = re.compile(r"\b(?:this|the\s+current)\s+(?:head|push|commit)\s+only\b"
                           r"|\bonly\s+(?:for|on)\s+(?:this|the\s+current)\s+(?:head|push|commit)\b", re.I)
 _STANDING_RE = re.compile(r"\b(?:any|every|all|each)\s+(?:\w+\s+)?prs?\b(?!\s+head)|\bprs\s+with", re.I)  # a rule, not this PR
-_FOR_RE = re.compile(r"\b(?:for\s+(?:pr\s+|pull\s+request\s+)?|on\s+(?:pr|pull\s+request)\s+)(?:[\w.-]+/[\w.-]+)?#(\d+)", re.I)
-_SPLIT_RE = re.compile(r"(?<=[.!?;])[*_`)\"']*\s+|\n(?=\s*(?:\n|[-*+#|]|\d+[.)]|[A-Z]))")
+_REF = (r"(?:https://github\.com/(?P<u>[\w.-]+/[\w.-]+)/(?:pull|issues)/(?P<un>\d+)"
+        r"|(?<![\w/.-])(?P<q>[\w.-]+(?:/[\w.-]+)?)?#(?P<qn>\d+))\b")
+_REF_RE = re.compile(_REF, re.I)
+_FOR_RE = re.compile(r"\b(?:for\s+(?:pr\s+|pull\s+request\s+)?|on\s+(?:pr|pull\s+request)\s+)" + _REF, re.I)
+# The first line of the swarm's question comment (questioncard.body, bot_body) names its PR.
+_ASKED_ON_RE = re.compile(r"\bworker(?:\s+is\s+blocked)?\s+on\s+" + _REF + r"\*\*", re.I)
+# "but" starts a clause that is judged on its own, except a limit ("but only if ...").
+_SPLIT_RE = re.compile(r"(?<=[.!?;])[*_`)\"']*\s+|\n(?=\s*(?:\n|[-*+#|]|\d+[.)]|[A-Z]))"
+                       r"|[\s,]+(?=(?:but|however|though|although)\b(?!\s+(?:only|not|if|unless|until|provided|when|once|as\s+long)\b))")
 _FENCE_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1|\Z)", re.S | re.M)
 _ANSWER_HEAD_RE = re.compile(r"^\W*[^:\n]{0,120}\b(?:answer|decision|said|wrote)\b[^:\n]{0,80}:", re.I)
 _PICK_RE = re.compile(r"^\W*(?:(?:go\s+with|pick|choose)\s+)?(?:option\s+)?([1-9]|[a-d])(?=\s*(?:[.,:;)!(*\u2013\u2014-]|$))", re.I | re.M)
@@ -70,8 +86,33 @@ _BARE_WAIVER_RE = re.compile(r"(?<!screenshot )\bwaiver\b", re.I)
 _BARE_WAIVED_RE = re.compile(r"^(\W*(?:yes\W+)?)waived\b(?!\s*:)", re.I)
 
 
-def decision(text, n, answering=False):
-    """WAIVED, REQUIRED or None: what text says about the screenshots of PR n. answering: text
+def _is_pr(m, repo, n):
+    """True when the PR reference m (_REF) is PR n of repo. PR numbers repeat across repos
+    (AGENTS.md class 4): "owner/repo#5", "repo#5" and a URL name the repo; "#5" is this repo's."""
+    named = (m.group('u') or m.group('q') or '').lower()
+    full = (repo or '').lower()
+    return int(m.group('un') or m.group('qn')) == int(n) and named in ('', full, full.rsplit('/', 1)[-1])
+
+
+def _sure(s, m):
+    return not (_UNSURE_RE.search(s[:m.start()]) or _ONLY_IF_RE.match(s[m.end():]))
+
+
+def _asks_for_shots(s):
+    """True when clause s asks for screenshots or refuses the waiver."""
+    if not s.endswith('?') and any(_sure(s, m) for m in _NO_RE.finditer(s)):
+        return True
+    for m in _ADD_RE.finditer(s):
+        if s.endswith('?') and not m.group('ask'):
+            continue
+        # "do not build the app and take screenshots": the negation governs the whole list
+        if _sure(s, m) and not re.search(_NOT + r'[^,;:]*$', s[:m.start()], re.I):
+            return True
+    return False
+
+
+def decision(text, n, answering=False, repo=''):
+    """WAIVED, REQUIRED or None: what text says about the screenshots of PR n of repo. answering: text
     answers a question about the screenshots, so "waive them" and "no screenshots needed" count
     too. When it says both, REQUIRED wins: a missed UI change costs more than one more question."""
     text = '\n'.join(l for l in _FENCE_RE.sub('', text or '').splitlines() if not l.lstrip().startswith('>'))
@@ -82,19 +123,13 @@ def decision(text, n, answering=False):
             s = _THEM_RE.sub(r'\1 the screenshots', s)
             if not re.search(r'screen\s?shot', s, re.I):
                 s = _BARE_WAIVED_RE.sub(r'\1screenshots waived', _BARE_WAIVER_RE.sub('screenshot waiver', s))
-        if s.endswith('?') or _ONE_HEAD_RE.search(s):
+        named = list(_FOR_RE.finditer(s))
+        if _ONE_HEAD_RE.search(s) or (named and not any(_is_pr(m, repo, n) for m in named)):
             continue
-        no = _NO_RE.search(s)
-        yes = _YES_RE.search(s) or (_ANSWER_YES_RE.search(s) if answering else None)
-        m = no or yes
-        if not m or _UNSURE_RE.search(s[:m.start()]) or _ONLY_IF_RE.match(s[m.end():]):
-            continue
-        named = {int(x) for x in _FOR_RE.findall(s)}
-        if named and int(n) not in named:
-            continue
-        if no:
+        if _asks_for_shots(s):
             return REQUIRED
-        if not _STANDING_RE.search(s):
+        yes = _YES_RE.search(s) or (_ANSWER_YES_RE.search(s) if answering else None)
+        if yes and not s.endswith('?') and _sure(s, yes) and not _STANDING_RE.search(s):
             found = WAIVED
     return found
 
@@ -117,10 +152,18 @@ def _said(c, repo):
     return michal_said(c) or is_owner_bot(c.get('author') or c.get('user'), repo)
 
 
-def _thread(comments, repo, n, issue=False):
-    """[(time, decision, login)] of one comment thread. issue: the thread of an issue that the
-    PR closes. More than one PR can close it, so there only the answer to a question of PR n
-    counts, or a sentence that names PR n."""
+def _names_pr(text, repo, n, issue_repo):
+    """True when text on an issue of issue_repo names PR n of repo. A plain "#5" there is a PR of
+    the issue's repo, or of the main repo (questioncard.body writes its PRs with no repo)."""
+    from . import localcfg
+    plain = repo.lower() in ((issue_repo or repo).lower(), localcfg.MAIN_REPO.lower())
+    return any(_is_pr(m, repo, n) and (plain or m.group('u') or m.group('q')) for m in _REF_RE.finditer(text or ''))
+
+
+def _thread(comments, repo, n, issue=None):
+    """[(time, decision, login)] of one comment thread. issue: the repo of the issue that the
+    PR closes, when this is its thread. More than one PR can close it, so there only the answer
+    to a question of PR n counts, or a comment that names PR n."""
     from .stophook import QUESTION_MARK
     out, question = [], ''
     for c in sorted(comments or [], key=lambda c: c.get('createdAt') or ''):
@@ -130,14 +173,15 @@ def _thread(comments, repo, n, issue=False):
             continue
         if not _said(c, repo):
             continue
-        mine = re.search(rf'#{int(n)}\b', question)
-        if issue and not mine and not re.search(rf'#{int(n)}\b', body):
+        head = _ASKED_ON_RE.search(question)  # its first line; other PRs can stand in its text
+        mine = not issue or _names_pr(head.group(0) if head else question, repo, n, issue)
+        if not mine and not _names_pr(body, repo, n, issue):
             continue
-        about = bool(re.search(r'screen\s?shot', question, re.I)) and (mine or not issue)
-        d = decision(body, n, answering=about)
+        about = bool(re.search(r'screen\s?shot', question, re.I)) and mine
+        d = decision(body, n, about, repo)
         if d is None and about:
             pick = _PICK_RE.match(_ANSWER_HEAD_RE.sub('', body, count=1).lstrip())
-            d = decision(_option(question, pick.group(1)), n, answering=True) if pick else None
+            d = decision(_option(question, pick.group(1)), n, True, repo) if pick else None
         if d:
             out.append((c.get('createdAt') or '', d, ((c.get('author') or c.get('user') or {}).get('login') or '?')))
     return out
@@ -147,8 +191,26 @@ def _nodes(x):
     return (x or {}).get('nodes') or []
 
 
+def _all_comments(item, gql):
+    """item (the PR or an issue of a SHOTS_Q read) with every comment: the older pages are
+    followed back to the first one. The comment is the only record of a waiver, so a cut read
+    would lose it. A page that fails, or has no new cursor, raises."""
+    seen, c = set(), item.get('comments') or {}
+    nodes, page = list(_nodes(c)), c.get('pageInfo') or {}
+    while page.get('hasPreviousPage'):
+        cur = page.get('startCursor')
+        if not cur or cur in seen:
+            raise RuntimeError('the older comments of the screenshot waiver read have no new cursor')
+        seen.add(cur)
+        c = ((gql(OLDER_Q, id=item['id'], before=cur) or {}).get('node') or {}).get('comments')
+        if c is None:
+            raise RuntimeError('no older comments in the screenshot waiver read')
+        nodes, page = list(_nodes(c)) + nodes, c.get('pageInfo') or {}
+    return nodes
+
+
 def read(repo, n, gql):
-    """A fresh read of the comments of PR n and of the issues it closes. A failed read raises."""
+    """A fresh read of PR n and of the issues it closes. A failed read raises."""
     owner, name = repo.split('/')
     d = gql(SHOTS_Q, owner=owner, name=name, n=int(n))
     pr = ((d or {}).get('repository') or {}).get('pullRequest')
@@ -159,19 +221,20 @@ def read(repo, n, gql):
 
 def waiver(repo, n, pr=None, gql=None):
     """Who waived the screenshots of PR n of repo and when, as text, or None. pr: a gate read
-    that has the PR's comments. The issues are read (one query) only when the PR closes one. A
+    that has all of the PR's comments. The issues are read (one query) only when the PR closes one. A
     failed read raises: the pass stops and the next one tries again, so a read error never sends
     the screenshot job again."""
     from . import gatechecks
     comments, issues = _nodes((pr or {}).get('comments')), []
     if pr is None or _nodes(pr.get('closingIssuesReferences')):
-        fresh = read(repo, n, gql or gatechecks._gql)
+        gql = gql or gatechecks._gql
+        fresh = read(repo, n, gql)
         issues = _nodes(fresh.get('closingIssuesReferences'))
         if pr is None:
-            comments = _nodes(fresh.get('comments'))
+            comments = _all_comments(fresh, gql)
     said = _thread(comments, repo, n)
     for i in issues:
-        said += _thread(_nodes(i.get('comments')), repo, n, issue=True)
+        said += _thread(_all_comments(i, gql), repo, n, issue=(i.get('repository') or {}).get('nameWithOwner') or repo)
     if not said:
         return None
     at, d, who = max(said, key=lambda x: (x[0], x[1] == REQUIRED))

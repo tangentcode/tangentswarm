@@ -63,15 +63,24 @@ def hr_gate_rows(pr, repo=PLATFORM):
     'Screenshot waiver granted.',
     'Screenshots are waived, even if the gate asks again.',
     'Screenshots: waived per the standing rule of #834.',
+    'Screenshots are waived, so do not build the app and take screenshots.',
+    'Screenshots are waived for tangentcode/platform#5.', 'Screenshots are waived for platform#5.',
+    'Screenshots are waived for https://github.com/tangentcode/platform/pull/5.',
 ])
 def test_a_waiver(text):
-    assert W.decision(text, 5) == W.WAIVED
+    assert W.decision(text, 5, repo=PLATFORM) == W.WAIVED
 
 
 @pytest.mark.parametrize('text', [
     'Do not waive the screenshots.', "Answer: I won't waive the screenshots.",
     'The screenshots are not waived.', 'Screenshots are no longer waived.',
     'The screenshot waiver is withdrawn.', 'Please add screenshots of the new panel.',
+    'Screenshots are waived for this PR, but please add screenshots of the new panel.',  # Codex on PR #940
+    'Screenshots are waived for this PR, please add screenshots of the new panel.',
+    'Screenshots are waived for the API and add a screenshot of the menu.',
+    'Screenshots were waived - now post screenshots.', 'Screenshots were waived, but you must add screenshots.',
+    'Screenshots were waived, but this PR needs screenshots.', 'The code is fine, but I want to see screenshots.',
+    'Screenshots were waived, but the waiver is withdrawn.', 'Can you add screenshots?',
     'This PR needs screenshots now.', 'Screenshots are waived for the API. Please add a screenshot of the menu.',
 ])
 def test_a_refusal_or_a_later_request(text):
@@ -84,10 +93,16 @@ def test_a_refusal_or_a_later_request(text):
     '> screenshots are waived\nI will look at this.', '```\nscreenshots are waived\n```',
     'Michal waives screenshots for any PR with no UI changes.', 'Always waive the screenshots for any PR with no UI.',
     'Screenshots are waived for PR #6.', 'Screenshots are waived for this head only.',
+    'Screenshots are waived, but only if no style changed.', 'Screenshots are waived, but only for this head.',
+    'Screenshots are waived for this PR, but if the panel changes, add screenshots.',
+    'Should I add screenshots?', 'If the panel changes, add screenshots.', 'Do not add screenshots yet.',
+    'Screenshots are waived for other/repo#5.', 'Screenshots are waived for tangentswarm#5.',  # Codex on PR #940
+    'Screenshots are waived for other/platform#5.', 'Please add screenshots for other/repo#5.',
+    'Screenshots are waived for https://github.com/other/repo/pull/5.',
     'No screenshots needed.', 'Waive them.', 'The license check is waived; I saw the screenshots.',
 ])
 def test_no_decision(text):
-    assert W.decision(text, 5) is None
+    assert W.decision(text, 5, repo=PLATFORM) is None
 
 
 @pytest.mark.parametrize('text, want', [
@@ -143,6 +158,54 @@ def test_an_answer_on_the_linked_issue_counts_for_the_pr_that_asked_only():
     assert calls == [dict(owner='tangentcode', name='platform', n=5)]
     assert W.waiver(PLATFORM, 6, pr_read(n=6, issues=[83]), gql=gql) is None  # the issue's other PR
     assert W.waiver(PLATFORM, 6, pr_read(n=6, issues=[83]), gql=issue_gql(said(ANSWER, at='2'))) is None
+
+
+def issue_waiver(repo, issue_repo, *comments):
+    gql = lambda q, **v: {'repository': {'pullRequest': {'closingIssuesReferences': {'nodes': [
+        {'number': 83, 'repository': {'nameWithOwner': issue_repo}, 'comments': {'nodes': list(comments)}}]}}}}
+    return bool(W.waiver(repo, 5, pr_read(issues=[83]), gql=gql))
+
+
+def test_an_issue_answer_counts_for_the_repo_of_the_pr_that_asked():
+    """Class 4: PR #5 of two repos can close the same issue."""
+    answer = said('Option 1.', STORM, '2')
+    asked = said(ASK, STORM, '1')
+    swarm = said(ASK.replace('worker on #5', f'worker on {SWARM}#5'), STORM, '1')
+    assert issue_waiver(PLATFORM, PLATFORM, asked, answer) and issue_waiver(PLATFORM, SWARM, asked, answer)
+    assert issue_waiver(SWARM, PLATFORM, swarm, answer) and not issue_waiver(PLATFORM, PLATFORM, swarm, answer)
+    assert not issue_waiver(SWARM, PLATFORM, asked, answer)
+    # a question of PR #6 whose text names #5 is not a question of PR #5
+    other = said(ASK.replace('worker on #5', 'worker on #6'), STORM, '1')
+    assert not issue_waiver(PLATFORM, PLATFORM, other, answer)
+
+
+def paged(kind, pages, broken=False):
+    """A gql fake with the comments of the PR or of its issue in pages, the newest page last."""
+    def conn(i):
+        return {'nodes': pages[i], 'pageInfo': {'hasPreviousPage': i > 0, 'startCursor': f'c{i}'}}
+
+    def gql(q, **v):
+        if q == W.OLDER_Q:
+            assert v['id'] == kind
+            return {'node': {'comments': conn(int(v['before'][1:]) - (0 if broken else 1))}}
+        empty = {'nodes': [], 'pageInfo': {'hasPreviousPage': False}}
+        last = conn(len(pages) - 1)
+        return {'repository': {'pullRequest': {
+            'id': 'PR', 'comments': last if kind == 'PR' else empty, 'closingIssuesReferences': {'nodes': [
+                {'id': 'ISSUE', 'number': 83, 'comments': last if kind == 'ISSUE' else empty}]}}}}
+    return gql
+
+
+@pytest.mark.parametrize('kind', ['PR', 'ISSUE'])
+def test_a_waiver_on_an_older_comment_page_is_found(kind):
+    """Codex on PR #940: 100 newer comments hid the waiver. The question is one page older still."""
+    chat = [said(f'note {i}', OTHER, f'2026-12-29T03:{i:02}:00Z') for i in range(3)]
+    pages = [[said(ASK, STORM, '2026-12-29T00:20:15Z')], [said('Option 1.')], chat[:2], chat[2:]]
+    assert W.waiver(PLATFORM, 5, gql=paged(kind, pages))
+    pages[2] = [said('Please add screenshots.', STORM, '2026-12-29T03:00:00Z')]
+    assert W.waiver(PLATFORM, 5, gql=paged(kind, pages)) is None
+    with pytest.raises(RuntimeError):
+        W.waiver(PLATFORM, 5, gql=paged(kind, pages, broken=True))  # a repeated cursor never loops
 
 
 def test_a_failed_issue_read_stops_the_pass_and_is_not_no_waiver():
