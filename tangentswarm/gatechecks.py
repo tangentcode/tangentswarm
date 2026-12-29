@@ -184,12 +184,20 @@ UI_DATA_RE = re.compile(r'(site|profile|theme|palette|colou?r|style|menu|layout|
 # vc-api.mts, rs-cache.mts, WebAudioCache.mts.
 NO_UI_MODULE_RE = re.compile(r'(^|/)(([^/]+[-.])?(protocol|api|cache)|[^/]*[a-z0-9](Protocol|Api|Cache))\.(mts|cts|ts|mjs|cjs|js)$')
 
+# tangentswarm #938 (platform #1380): the file system client modules of web/js/fs/. That folder
+# also holds UI (ui-file-list.mts, vc-status-view.mts, the dialog of save-conflict.mts, the labels
+# of fs-ext-*.mts), and a path cannot show which is which. So each module here was read by hand:
+# no element on the page, no rendering, no labels. A new file there counts until it is named here.
+NO_UI_FS_PATHS = frozenset(f'web/js/fs/{name}.mts' for name in (
+    'WebDavFs', 'direct-upload', 'ElectronFs', 'IFs', 'IFileSystem', 'anim-clerk', 'autosave-pref',
+    'draft-file', 'mn-live', 'outline-file-ops', 'outline-format', 'remote-fs', 'save-as'))
+
 
 def is_no_ui(path):
     """True when the path alone shows that a file under web/ or app/ has no visible UI
-    (tangentswarm #834): a test-only file, a doc, script or build file, a data file, or a
-    protocol, server client or cache module."""
-    if is_test_only(path) or NO_UI_EXT_RE.search(path) or NO_UI_MODULE_RE.search(path):
+    (tangentswarm #834): a test-only file, a doc, script or build file, a data file, a
+    protocol, server client or cache module, or a named file system client (NO_UI_FS_PATHS)."""
+    if is_test_only(path) or path in NO_UI_FS_PATHS or NO_UI_EXT_RE.search(path) or NO_UI_MODULE_RE.search(path):
         return True
     return bool(DATA_RE.search(path) and not UI_DATA_RE.search(path))
 

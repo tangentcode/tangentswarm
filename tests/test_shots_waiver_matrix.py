@@ -22,7 +22,7 @@ MINBOT = {'login': 'tangentcode-minbot[bot]'}                      # as hr-gate'
 MINBOT_GQL = {'__typename': 'Bot', 'login': 'tangentcode-minbot'}
 STORM, OTHER = {'login': 'tangentstorm'}, {'login': 'someone'}
 NEW = 'b' * 40
-FILES = ['web/js/fs/WebDavFs.mts', 'web/js/fs/direct-upload.mts']  # platform #1380
+FILES = ['web/tc/Xoxo.mts']  # a general module: its path cannot show that a change is not visible
 ANSWER = ('Answer from minbot: screenshots are waived for this PR (no visible UI change; standing no-UI '
           'waiver rule tangentswarm#834). Use the tests as evidence.')
 ASK = (f'{QUESTION_MARK}\n\n**Question from the worker on #5** (the card is in Needs Input).\n\n'
