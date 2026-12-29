@@ -46,7 +46,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, settledq, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
@@ -79,7 +79,7 @@ class HeadMoved(Exception):
     read. The whole snapshot is of an old head: it is thrown away, never joined or kept."""
 
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
- closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
+ closingIssuesReferences(first:3){nodes{number repository{nameWithOwner} comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{__typename login} body createdAt updatedAt} pageInfo{hasPreviousPage startCursor}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
@@ -254,14 +254,15 @@ def fill_pages(gql, repo, n, pr):
     the whole snapshot is old (its receipt, reviews and comments are of the old head), so the
     caller reads the PR again (read_whole). A GraphQL rate limit is raised (the caller queues
     the run). Other errors are never raised. tangentswarm #946: a Start-only PR with no changed
-    file gets every comment too, since its no-code waiver (nocode.waived) is only a comment."""
+    file gets every comment too, since its no-code waiver (nocode.waived) is only a comment.
+    tangentswarm #976: a PR held by a Needs Input question gets the facts of settledq too."""
     if not isinstance(pr, dict) or not pr:
         return pr
     for key in ('reviews', 'reviewThreads'):
         pr = _fill(gql, repo, n, pr, key)
     if empty_diff(pr) and start_only(pr):  # tangentswarm #946: a no-code waiver can be an old comment
         pr = _fill(gql, repo, n, pr, 'comments')
-    return pr
+    return settledq.add(gql, repo, n, pr)  # tangentswarm #976: only for a PR that a question holds
 
 
 def _fill(gql, repo, n, pr, key):
@@ -354,13 +355,17 @@ def open_question(pr, repo=None):
     tangentswarm #156: the question is on the PR too, so an answer there answers the issue's
     question as well, but only an answer after that issue question (answered_on_pr).
     tangentswarm #450: repo (default: the PR's own repository, else platform) picks the board
-    owner bot whose answer counts too."""
+    owner bot whose answer counts too.
+    tangentswarm #976: a move of the card out of Needs Input after the question, or an answer on a
+    linked tangentswarm ticket, answers it too (settledq.why, from the facts of fill_pages)."""
     from .stophook import QUESTION_MARK
+    repo = repo or (pr.get('repository') or {}).get('nameWithOwner') or REPO
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
         return f'the PR body has an open question for {localcfg.HUMAN}'
     for i in ((pr.get('closingIssuesReferences') or {}).get('nodes') or []):
         last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
-        if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt'), repo):
+        if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt'), repo) \
+                and not settledq.why(pr, i, repo):
             return f"issue #{i.get('number')} has an unanswered question for {localcfg.HUMAN}"
     return None
 
