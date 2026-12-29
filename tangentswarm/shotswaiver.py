@@ -18,6 +18,8 @@ A short answer ("Option 1", "Waive them") is read with the question that it answ
 """
 import re
 
+from . import localcfg
+
 _PAGE = "pageInfo{hasPreviousPage startCursor} nodes{author{__typename login} body createdAt}"
 SHOTS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  pullRequest(number:$n){id comments(last:100){%s}
@@ -79,6 +81,22 @@ _ASKED_ON_RE = re.compile(r"\bworker(?:\s+is\s+blocked)?\s+on\s+" + _REF + r"\*\
 _SPLIT_RE = re.compile(r"(?<=[.!?;])[*_`)\"']*\s+|\n(?=\s*(?:\n|[-*+#|]|\d+[.)]|[A-Z]))"
                        r"|[\s,]+(?=(?:but|however|though|although)\b(?!\s+(?:only|not|if|unless|until|provided|when|once|as\s+long)\b))")
 _FENCE_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1|\Z)", re.S | re.M)
+# Words that the author repeats or takes back are not the author's decision (Codex on PR #940):
+# blockquotes, fenced code, HTML comments, strikethrough, inline quotations and code phrases.
+_QUOTED_RE = re.compile(r"<!--.*?-->|<(blockquote|q|del|s)\b[^>]*>.*?</\1>|~~.+?~~|``?[^`\n]*\s[^`\n]*``?"
+                        r"|\"[^\"]*\"|\u201c[^\u201d]*\u201d|(?<!\w)'[^'\n]+'(?!\w)|(?<!\w)\u2018[^\u2018\n]+?\u2019(?!\w)", re.S | re.I)
+_REPORT = (r"(?:says?|said|writes?|wrote|claim(?:s|ed)?|thinks?|thought|believe[sd]?|assume[sd]?|report(?:s|ed)?|"
+           r"suggest(?:s|ed)?|propose[sd]?|recommend(?:s|ed)?|state[sd]?|told|heard|read)")
+_REPORT_RE = re.compile(rf"\b{_REPORT}\b", re.I)
+# "I said", "Michal (Dec 22) wrote": the author's own words, or a relay of Michal's.
+_OWN_RE = re.compile(rf"(?:\b(?:i|we)|\b{localcfg.HUMAN_RE}\b\W*(?:\([^)]*\))?)\W*(?:(?:have|has|had|already|just)\s+)*$", re.I)
+_REPORT_END_RE = re.compile(rf"\b{_REPORT}(?:\s+so)?\W*$", re.I)
+_ACCORDING_RE = re.compile(rf"\baccording\s+to\s+(?!{localcfg.HUMAN_RE}\b)", re.I)
+_DISCLAIM_RE = re.compile(
+    rf"{_NOT}\s+(?:yet\s+|actually\s+)?(?:approved?|agreed?(?:\s+(?:to|with))?|accept(?:ed)?|confirm(?:ed)?|decided?|grant(?:ed)?|allow(?:ed)?|sa(?:y|id))"
+    rf"\s+(?:that|this|it|so|them)\b"
+    rf"|\b(?:that|this|it)\s*(?:is|was|['\u2019]s)\s+(?:wrong|false|incorrect|a\s+mistake|not\s+(?:true|right|correct|approved|my\s+decision|a\s+decision))\b"
+    rf"|\b(?:that|this|it)\s+(?:isn|wasn)['\u2019]t\s+(?:true|right|correct|approved|my\s+decision|a\s+decision)\b", re.I)
 _ANSWER_HEAD_RE = re.compile(r"^\W*[^:\n]{0,120}\b(?:answer|decision|said|wrote)\b[^:\n]{0,80}:", re.I)
 _PICK_RE = re.compile(r"^\W*(?:(?:go\s+with|pick|choose)\s+)?(?:option\s+)?([1-9]|[a-d])(?=\s*(?:[.,:;)!(*\u2013\u2014-]|$))", re.I | re.M)
 _THEM_RE = re.compile(r"\b(waiv(?:e|ing))\s+(?:them|it|this|that|these|those)\b", re.I)
@@ -92,6 +110,19 @@ def _is_pr(m, repo, n):
     named = (m.group('u') or m.group('q') or '').lower()
     full = (repo or '').lower()
     return int(m.group('un') or m.group('qn')) == int(n) and named in ('', full, full.rsplit('/', 1)[-1])
+
+
+def own_words(text):
+    """text without the words that its author only repeats (_QUOTED_RE, blockquotes, code)."""
+    text = '\n'.join(l for l in _FENCE_RE.sub('', text or '').splitlines() if not l.lstrip().startswith('>'))
+    return _QUOTED_RE.sub(' [quoted] ', text)
+
+
+def _reported(s, end):
+    """True when somebody else says the words of clause s that end at end: "the worker wrote that
+    ...", "..., the worker says", "according to the worker, ..."."""
+    said = list(_REPORT_RE.finditer(s[:end])) + list(_REPORT_END_RE.finditer(s, end))
+    return bool(_ACCORDING_RE.search(s) or any(not _OWN_RE.search(s[:m.start()]) for m in said))
 
 
 def _sure(s, m):
@@ -114,9 +145,8 @@ def _asks_for_shots(s):
 def decision(text, n, answering=False, repo=''):
     """WAIVED, REQUIRED or None: what text says about the screenshots of PR n of repo. answering: text
     answers a question about the screenshots, so "waive them" and "no screenshots needed" count
-    too. When it says both, REQUIRED wins: a missed UI change costs more than one more question."""
-    text = '\n'.join(l for l in _FENCE_RE.sub('', text or '').splitlines() if not l.lstrip().startswith('>'))
-    found = None
+    too. Words that the author repeats, reports or takes back never waive. When it says both, REQUIRED wins: a missed UI change costs more than one more question."""
+    text, found = own_words(text), None
     for s in _SPLIT_RE.split(text):
         s = ' '.join(re.sub(r'[*_`]+', '', s).split())
         if answering:
@@ -129,9 +159,21 @@ def decision(text, n, answering=False, repo=''):
         if _asks_for_shots(s):
             return REQUIRED
         yes = _YES_RE.search(s) or (_ANSWER_YES_RE.search(s) if answering else None)
-        if yes and not s.endswith('?') and _sure(s, yes) and not _STANDING_RE.search(s):
+        if yes and not s.endswith('?') and _sure(s, yes) and not _STANDING_RE.search(s) \
+                and not _reported(s, yes.end()) and not re.search('["\u201c\u201d]', s):  # a quote with no end
             found = WAIVED
-    return found
+    return None if _DISCLAIM_RE.search(text) else found
+
+
+def _pick(body):
+    """The option that a short answer picks ("Option 1."), or None. A quoted, reported or
+    disclaimed option is no pick."""
+    text = own_words(body).strip()
+    head = _ANSWER_HEAD_RE.match(text)
+    if _DISCLAIM_RE.search(text) or (head and _reported(head.group(0), head.end())):
+        return None
+    m = _PICK_RE.match(text[head.end():].lstrip() if head else text)
+    return m.group(1) if m else None
 
 
 def _option(question, pick):
@@ -155,7 +197,6 @@ def _said(c, repo):
 def _names_pr(text, repo, n, issue_repo):
     """True when text on an issue of issue_repo names PR n of repo. A plain "#5" there is a PR of
     the issue's repo, or of the main repo (questioncard.body writes its PRs with no repo)."""
-    from . import localcfg
     plain = repo.lower() in ((issue_repo or repo).lower(), localcfg.MAIN_REPO.lower())
     return any(_is_pr(m, repo, n) and (plain or m.group('u') or m.group('q')) for m in _REF_RE.finditer(text or ''))
 
@@ -180,8 +221,8 @@ def _thread(comments, repo, n, issue=None):
         about = bool(re.search(r'screen\s?shot', question, re.I)) and mine
         d = decision(body, n, about, repo)
         if d is None and about:
-            pick = _PICK_RE.match(_ANSWER_HEAD_RE.sub('', body, count=1).lstrip())
-            d = decision(_option(question, pick.group(1)), n, True, repo) if pick else None
+            pick = _pick(body)
+            d = decision(_option(question, pick), n, True, repo) if pick else None
         if d:
             out.append((c.get('createdAt') or '', d, ((c.get('author') or c.get('user') or {}).get('login') or '?')))
     return out

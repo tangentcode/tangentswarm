@@ -64,6 +64,10 @@ def hr_gate_rows(pr, repo=PLATFORM):
     'Screenshots are waived, even if the gate asks again.',
     'Screenshots: waived per the standing rule of #834.',
     'Screenshots are waived, so do not build the app and take screenshots.',
+    'I said it already: the screenshots are waived.', 'Michal (Dec 22, 2026) said: screenshots are waived.',
+    'The gate says "this PR needs screenshots", but the screenshots are waived.',
+    "The worker's question is clear, and the users' view doesn't change. Screenshots are waived.",
+    'Screenshots are waived (only `web/js/fs/WebDavFs.mts` changes).',
     'Screenshots are waived for tangentcode/platform#5.', 'Screenshots are waived for platform#5.',
     'Screenshots are waived for https://github.com/tangentcode/platform/pull/5.',
 ])
@@ -99,6 +103,14 @@ def test_a_refusal_or_a_later_request(text):
     'Screenshots are waived for other/repo#5.', 'Screenshots are waived for tangentswarm#5.',  # Codex on PR #940
     'Screenshots are waived for other/platform#5.', 'Please add screenshots for other/repo#5.',
     'Screenshots are waived for https://github.com/other/repo/pull/5.',
+    'The worker wrote "screenshots are waived", but I have not approved that.',  # Codex on PR #940
+    'The worker wrote "screenshots are waived".', 'The worker wrote \u201cscreenshots are waived\u201d.',
+    "The worker wrote 'screenshots are waived'.", 'The note `screenshots are waived` is in the PR body.',
+    'The worker wrote "Done. Screenshots are waived. Go on."', 'The worker wrote "screenshots are waived.',
+    '~~Screenshots are waived.~~', '<blockquote>Screenshots are waived.</blockquote>', '<!-- screenshots are waived -->',
+    'The worker says that the screenshots are waived.', 'The PR body claims the screenshots are waived.',
+    'Screenshots are waived, the worker says.', 'According to the worker, screenshots are waived.',
+    'Screenshots are waived? That is wrong.', 'Screenshots are waived in the PR body. I did not approve that.',
     'No screenshots needed.', 'Waive them.', 'The license check is waived; I saw the screenshots.',
 ])
 def test_no_decision(text):
@@ -109,6 +121,8 @@ def test_no_decision(text):
     ('Answer from minbot: option 1.', True), ('1', True), ('Option 1 - go on.', True), ('Waive them.', True),
     ('Yes, waived.', True), ('No screenshots needed.', True), ("You don't need screenshots.", True),
     ('Answer from minbot (the board owner bot, through the swarm API):\n\n1. Use the tests.', True),
+    ('> 1. Waive the screenshots.\n\nI will look later.', False), ('"Option 1"', False), ('The worker wrote: option 1.', False),
+    ('Option 1. No, I have not approved that.', False), ('The worker said to waive them.', False),
     ('Option 2', False), ('Do not waive them.', False), ('Option 3', False), ('Yes', False), ('1 more thing', False),
 ])
 def test_a_short_answer_is_read_with_its_question(text, want):
