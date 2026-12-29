@@ -188,3 +188,80 @@ def test_the_tests_that_leaked_now_pass_and_leave_the_real_home_empty(tmp_path, 
     out = r.stdout + r.stderr
     assert r.returncode == 0, out[-3000:]
     assert files_under(home) == []
+
+
+# -- tangentswarm #952: no test run reads the real config.toml -----------------------------------
+
+READS_CONFIG = (
+    "import os\n"
+    "from pathlib import Path\n"
+    "from tangentswarm import config\n"
+    "REAL = Path(os.environ['REAL_CONFIG_952'])\n"
+    "def read():\n"
+    "    os.environ['TANGENTSWARM_CONFIG'] = str(REAL)\n"
+    "    try:\n"
+    "        return config.load()\n"
+    "    except PermissionError:\n"
+    "        return None\n"
+    "    finally:\n"
+    "        os.environ['TANGENTSWARM_CONFIG'] = str(config.EXAMPLE)\n")
+
+
+def child_with_config(tmp_path, where):
+    """A child env whose real config is in the home, or where a variable of the caller says."""
+    home, env = child_env(tmp_path)
+    env.pop('XDG_CONFIG_HOME', None)
+    other = tmp_path / 'other'
+    real = {'home': home / '.config' / 'tangentswarm' / 'config.toml',
+            'XDG_CONFIG_HOME': other / 'tangentswarm' / 'config.toml',
+            'TANGENTSWARM_CONFIG_DIR': other / 'config.toml',
+            'TANGENTSWARM_CONFIG': other / 'mine.toml'}[where]
+    real.parent.mkdir(parents=True)
+    real.write_text('[staging_tests]\nfull_only = ["from-the-real-config"]\n')
+    if where != 'home':
+        env[where] = str(real if where == 'TANGENTSWARM_CONFIG' else other)
+    env['REAL_CONFIG_952'] = str(real)
+    return real, env
+
+
+@pytest.mark.parametrize('where', ['home', 'XDG_CONFIG_HOME', 'TANGENTSWARM_CONFIG_DIR', 'TANGENTSWARM_CONFIG'])
+def test_a_test_that_reads_the_real_config_is_failed(tmp_path, where):
+    """Also when the code under test catches the error of the refused open."""
+    real, env = child_with_config(tmp_path, where)
+    f = innerpytest.write(tmp_path, READS_CONFIG + "def test_reads():\n    assert read() is None\n")
+    r = run_child(innerpytest.argv(f), env, f.parent)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out
+    assert 'tangentswarm #952: this test run opened the real config.toml' in out and str(real) in out
+
+
+def test_a_read_of_the_real_config_at_import_fails_the_run(tmp_path):
+    """Modules read the config when they are imported, before any test runs."""
+    real, env = child_with_config(tmp_path, 'home')
+    f = innerpytest.write(tmp_path, READS_CONFIG + "GOT = read()\ndef test_ok():\n    assert GOT is None\n")
+    r = run_child(innerpytest.argv(f), env, f.parent)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out
+    assert 'tangentswarm #952' in out and str(real) in out
+
+
+def test_a_run_next_to_a_real_config_uses_the_example(tmp_path):
+    _, env = child_with_config(tmp_path, 'home')
+    f = innerpytest.write(tmp_path, (
+        "from tangentswarm import config\n"
+        "def test_example():\n"
+        "    assert config.path() == config.EXAMPLE\n"
+        "    assert 'from-the-real-config' not in str(config.load())\n"))
+    r = run_child(innerpytest.argv(f), env, f.parent)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_this_run_guards_the_real_config_and_not_the_example():
+    """The deploy's test run too: the guard is on in this process, for the real home."""
+    import conftest
+    from tangentswarm import config
+    want = os.path.realpath(os.path.join(conftest.REAL_HOME, '.config', 'tangentswarm', 'config.toml'))
+    assert want in liveguard.DENY_READ
+    assert os.path.realpath(config.EXAMPLE) not in liveguard.DENY_READ
+    assert liveguard.real_configs('/h', {'TANGENTSWARM_CONFIG': str(config.EXAMPLE)}, str(CHECKOUT)) == [
+        '/h/.config/tangentswarm/config.toml']
