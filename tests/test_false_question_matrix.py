@@ -231,9 +231,109 @@ def test_a_card_that_moves_during_the_tell_is_not_moved(r):  # class 1
     assert not freed and r.ops.moves == []
 
 
-def test_an_answer_that_was_relayed_already_wins(r):  # class 5
+def test_a_claim_of_another_relay_is_respected_and_looked_at_again(r):  # classes 3 and 5, Codex on PR #923
+    """The other relay can still fail and give the claim back: then the card is released."""
     r.ops.claims.add(1342)
     assert r.run()[0] == set() and r.ops.told == r.ops.moves == []
+    r.ops.claims.clear()
+    r.t += FQ.RETRY
+    assert r.run()[0] == {1342}
+
+
+@pytest.mark.parametrize('fails', ['tell', 'move'])
+def test_an_overlapping_pass_does_not_end_the_retries_of_the_first(r, fails):  # class 2, Codex on PR #923
+    def second(n):
+        r.ops.on_tell = lambda n: None
+        assert r.run() == (set(), [])
+        if fails == 'tell':
+            raise RuntimeError('the pane is gone')
+    r.ops.on_tell, r.ops.move_ok = second, fails != 'move'
+    assert r.run()[0] == set() and r.ops.moves == []
+    r.ops.move_ok = True
+    r.t += FQ.RETRY
+    assert r.run()[0] == {1342} and r.ops.moves == [1342]
+
+
+@pytest.mark.parametrize('when', ['during the tell', 'after a failed move'])
+def test_a_newer_real_question_keeps_the_card(r, when):  # class 1, Codex on PR #923
+    def ask(n=None):
+        r.q = dict(r.q, id='C2', at=r.t, text=body(1342, 'Red or blue?', how='reported with report_status'))
+    if when == 'during the tell':
+        r.ops.on_tell = ask
+        r.run()
+    else:
+        r.ops.move_ok = False
+        r.run()
+        r.ops.move_ok = True
+        ask()
+    for _ in range(2):
+        r.t += FQ.RETRY
+        assert r.run()[0] == set()
+    assert r.ops.moves == [] and r.ops.claims == set()  # the claim is free: its answer reaches the worker
+
+
+def test_a_comment_during_the_tell_reaches_the_worker(r):
+    """Our claim keeps the webhook from relaying it, so the worker is told to read it, once."""
+    def answer(n):
+        r.ops.on_tell = lambda n: None
+        r.q = dict(r.q, answered=True)
+    r.ops.on_tell, r.ops.move_ok = answer, False
+    r.run()
+    r.ops.move_ok = True
+    r.t += FQ.RETRY
+    assert r.run()[0] == {1342}
+    assert [t for _, t in r.ops.told] == [FQ.GO_ON.format(n=1342), FQ.READ_IT.format(n=1342)]
+
+
+@pytest.mark.parametrize('later', ['handoff', 'tell'])
+def test_a_handoff_and_a_fallback_that_both_fail_are_tried_again(r, later):  # class 3, Codex on PR #923
+    r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
+    freed, lines = r.run()
+    assert freed == {1342} and 'tried again' in lines[0] and 'told the worker' not in lines[0]
+    assert r.run({}, elsewhere=[1342]) == (set(), [])  # the card left Needs Input; not before RETRY
+    r.t += FQ.RETRY
+    r.run({}, elsewhere=[1342])                        # it fails again: still owed
+    r.ops.handoff_ok, r.ops.takes = later == 'handoff', True
+    r.t += FQ.RETRY
+    r.run({}, elsewhere=[1342])
+    r.t += FQ.RETRY
+    r.run({}, elsewhere=[1342])
+    assert (len(r.ops.handoffs), len(r.ops.told)) == ((1, 0) if later == 'handoff' else (0, 1))
+    assert r.ops.moves == [1342]
+
+
+def test_an_owed_handoff_is_dropped_when_the_card_moves_on(r):  # class 1
+    r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
+    r.run()
+    r.ops.cols[1342], r.ops.handoff_ok = board.AUTO_REVIEW, True
+    r.t += FQ.RETRY
+    r.run({}, elsewhere=[1342])
+    assert r.ops.handoffs == [] and 'pending' not in json.loads(FQ.state_path().read_text())[f'{P}#1342']
+
+
+@pytest.mark.parametrize('col, handoffs', [(IP, 1), (board.BLOCKED, 0)])
+def test_a_done_worker_whose_card_is_moved_by_hand_is_not_lost(r, col, handoffs):  # classes 1 and 6
+    """The hand move finds our claim, so the webhook relays nothing: the handoff is still owed."""
+    r.ops.window = 'w'
+    reads = []
+
+    def read(n):
+        reads.append(n)
+        if len(reads) == 2:
+            r.ops.cols[1342] = col
+        return r.q
+    FQ.release_pass({}, {1342: 'T'}, P, read, now=lambda: r.t, ops=r.ops)
+    assert r.ops.moves == [] and len(r.ops.handoffs) == handoffs
+    assert (1342 in r.ops.claims) == (col == IP)
+
+
+def test_an_owed_handoff_is_kept_by_repo(r):  # class 4
+    r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
+    r.run()
+    r.ops.handoff_ok = True
+    r.t += FQ.RETRY
+    FQ.release_pass({}, {}, 'tangentcode/other', lambda n: None, now=lambda: r.t, ops=r.ops)
+    assert r.ops.handoffs == []
 
 
 def test_a_failed_tell_gives_the_claim_back_and_is_tried_again(r):  # classes 3 and 6

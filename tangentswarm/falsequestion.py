@@ -15,10 +15,14 @@ question that was asked on purpose (report_status, needs_input, a Codex round li
 worker) names how it was asked in its first line, and stays. So does a text that was cut: when
 it is not clear, the text asks.
 
-The order: claim the answer (webhook.claim_answer, so no other relay resumes the worker too),
-tell the worker, note that in STATE_FILE, move the card. A failed tell gives the claim back. A
-failed move is tried again without a second tell. A failure is tried again after RETRY s, and
-the normal routing (the owner bot, then Michal) goes on in the meantime.
+One pass runs at a time (a lock beside STATE_FILE). The order: claim the answer
+(webhook.claim_answer, so no other relay resumes the worker too), tell the worker, note that,
+read the question and the card again, move the card. For a worker that reported done, the
+handoff can run only after the move, so it is noted as 'pending' first and stays noted until the
+handoff is queued or the worker is told, also when the card has left Needs Input. A claim that
+someone else holds proves nothing (that relay can still fail), so it is tried again. Our own
+claim is given back when a newer question replaces the status report. Each failure is tried
+again after RETRY s, and the normal routing (the owner bot, then Michal) goes on meanwhile.
 """
 import contextlib
 import fcntl
@@ -37,6 +41,9 @@ QUOTE_RE = re.compile(r'^\*\*The question:\*\*\n\n((?:>[^\n]*(?:\n|\Z))+)', re.M
 GO_ON = ("Coordinator: #{n}: the swarm took your last status report for a question and moved the card to Needs "
          "Input. That was an error: the report asks nothing. The card goes back to In Progress. Go on with your "
          "work. When it is complete, commit and push, then call handoff. A wait for the test slot is not a question.")
+
+READ_IT = ("Coordinator: #{n}: a comment came on the PR (or its issue) while the swarm moved your card back to In "
+           "Progress. Read the new comments before you go on.")
 
 
 def _detector():
@@ -96,8 +103,25 @@ def _state(path):
 
 
 def _note(path, k, **kw):
+    """Change record k; a None value removes its key."""
     with _state(path) as d:
-        d.setdefault(k, {}).update(kw)
+        rec = d.setdefault(k, {})
+        rec.update(kw)
+        for key in [x for x, v in rec.items() if v is None]:
+            del rec[key]
+
+
+@contextlib.contextmanager
+def _alone(path):
+    """True while no other pass runs (two watchers can run at once), else False."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.pass.lock'), 'a') as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 def _routed(k):
@@ -171,17 +195,34 @@ def release_pass(g, cards, repo, read, elsewhere=(), now=None, path=None, ops=No
     now = now or needsinput.clock
     path = path or state_path()
     ops = ops or Ops(g, repo)
+    with _alone(path) as mine:
+        return _pass(cards, repo, read, elsewhere, now, path, ops) if mine else (set(), [])
+
+
+def _pass(cards, repo, read, elsewhere, now, path, ops):
     gone = {f'{repo}#{int(n)}' for n in elsewhere} - {f'{repo}#{int(n)}' for n in cards}
     with _state(path) as d:
-        for k in gone & set(d):  # it left: only the released question is kept, a return is a new entry
-            if d[k].get('released'):
-                d[k] = {'released': d[k]['released']}
+        for k in gone & set(d):  # it left: a return is a new entry
+            keep = {x: d[k][x] for x in ('released', 'pending', 'pending_at') if x in d[k]}
+            if keep:
+                d[k] = keep
             else:
                 del d[k]
         for n in cards:
             d.setdefault(f'{repo}#{int(n)}', {}).setdefault('since', now())
         recs = json.loads(json.dumps(d))
     out, freed = [], set()
+    for k in sorted(recs):  # the deliveries that an earlier pass still owes, wherever the card is
+        if k.rsplit('#', 1)[0] == repo and recs[k].get('pending') and now() >= (recs[k].get('pending_at') or 0):
+            try:
+                line = _deliver(int(k.rsplit('#', 1)[1]), k, recs[k]['pending'], ops, now, path)
+            except Exception as e:
+                _note(path, k, pending_at=now() + RETRY)
+                line = f"{k}: the late handoff failed: {type(e).__name__}: {str(e)[:160]}"
+            if line:
+                out.append(line)
+    with _state(path) as d:
+        recs = json.loads(json.dumps(d))
     for n in sorted(cards):
         k = f'{repo}#{int(n)}'
         try:
@@ -196,6 +237,30 @@ def release_pass(g, cards, repo, read, elsewhere=(), now=None, path=None, ops=No
     return freed, out
 
 
+def _deliver(n, k, pending, ops, now, path):
+    """Queue the handoff that card n is owed, else tell its worker to go on. The debt is dropped
+    only when one of them went through, or when the card is not in In Progress (its new column
+    decides). In Needs Input the move is still to do (_one). Returns the log line or None."""
+    _, col = ops.card(n)
+    if col == board.NEEDS_INPUT:
+        return None
+    if col != board.IN_PROGRESS:
+        ops.unclaim(n)
+        _note(path, k, pending=None, pending_at=None)
+        return f"{k}: the card is in {col or 'no column'} now: no handoff"
+    try:
+        ops.hand_off(n, pending['window'])
+        did = 'its worker reported done: queued the handoff'
+    except Exception as ex:
+        ok, said = ops.tell(n, GO_ON.format(n=n))
+        if not ok:
+            raise RuntimeError(f"the handoff was not queued ({str(ex)[:120]}) and no worker could take the "
+                               f"text ({said})") from ex
+        did = f"the handoff was not queued ({str(ex)[:120]}): told the worker to go on"
+    _note(path, k, pending=None, pending_at=None, released=pending['id'])
+    return f"{k}: {did}"
+
+
 def _one(n, k, rec, read, ops, now, path):
     """(log line or None, released) for one card."""
     from . import needsinput
@@ -204,46 +269,78 @@ def _one(n, k, rec, read, ops, now, path):
     e = _routed(k)
     since = min(rec['since'], e['since']) if e.get('since') and not e.get('gone') else rec['since']
     q = read(n)
+    told = rec.get('told')
+    if told and q and q['id'] != told:  # a newer question came after a failed move
+        _superseded(n, k, ops, path)
+        told = None
     stale = q and (q['id'] == rec.get('released') or (q['at'] and q['at'] < since - needsinput.OLD_QUESTION))
     if not q or stale:  # the card moves before its question is posted: wait for it
         if now() - since >= needsinput.escalate_after():
             _note(path, k, checked=DETECTOR)
         return None, False
-    why = None if q.get('answered') or q.get('kind') != 'PullRequest' else status_report(q['text'], n)
+    # once the worker is told, a comment is no reason to stop: _one still owes it the move
+    answered = q.get('answered') and not told
+    why = None if answered or q.get('kind') != 'PullRequest' else status_report(q['text'], n)
     if not why or ops.cloud(n):
         _note(path, k, checked=DETECTOR)
         return None, False
     item, col = ops.card(n)  # read right before the act: the snapshot can be old
     if not item or col != board.NEEDS_INPUT:
         return f"{k}: its question asks nothing, but the card is in {col or 'no column'} now: not moved", False
-    window = ops.done_window(n, q['at'])
-    if rec.get('told') != q['id']:
-        if not ops.claim(n):
-            _note(path, k, checked=DETECTOR)
-            return f"{k}: its question asks nothing, but an answer was relayed already: left alone", False
+    pending = rec.get('pending')
+    if not told:
+        window = ops.done_window(n, q['at'])
+        if not ops.claim(n):  # an answer relay holds it, and that relay can still fail
+            _note(path, k, retry_at=now() + RETRY)
+            return f"{k}: its question asks nothing, but an answer relay has the claim: looks again later", False
         try:
-            if not window:
+            if window:
+                pending = {'id': q['id'], 'window': window}
+            else:
+                pending = None
                 ok, said = ops.tell(n, GO_ON.format(n=n))
                 if not ok:
                     raise RuntimeError(f"no worker could take it ({said})")
         except BaseException:
             ops.unclaim(n)
             raise
-        _note(path, k, told=q['id'])
-        item, col = ops.card(n)  # the tell can take a while
-        if not item or col != board.NEEDS_INPUT:
-            return f"{k}: the worker goes on; the card is in {col or 'no column'} now: not moved", False
+        _note(path, k, told=q['id'], pending=pending)
+    # the tell can take a while: the question first, then the column, right before the move
+    last = read(n)
+    if not last or last['id'] != q['id']:
+        _superseded(n, k, ops, path)
+        return f"{k}: a newer question came: the card stays in {board.NEEDS_INPUT}", False
+    if last.get('answered') and not rec.get('read_it'):  # our claim kept the webhook from relaying it
+        ok, said = ops.tell(n, READ_IT.format(n=n))
+        if not ok:
+            raise RuntimeError(f"the new comment did not reach the worker ({said})")
+        _note(path, k, read_it=True)
+    item, col = ops.card(n)
+    if not item or col != board.NEEDS_INPUT:
+        line = f"{k}: the card is in {col or 'no column'} now: not moved"
+        return line + (f"; {_owed(n, k, pending, ops, now, path)}" if pending else '; the worker goes on'), False
     if ops.move(n, item) is False:
-        _note(path, k, checked=DETECTOR)
-        return f"{k}: the worker goes on, but the card was not moved (archived)", False
-    _note(path, k, released=q['id'])
-    did = 'told the worker to go on'
-    if window:
-        try:
-            ops.hand_off(n, window)
-            did = 'its worker reported done: queued the handoff'
-        except Exception as ex:
-            ops.tell(n, GO_ON.format(n=n))
-            did = f"the handoff was not queued ({str(ex)[:120]}): told the worker to go on"
+        if pending:
+            ops.unclaim(n)
+        _note(path, k, checked=DETECTOR, pending=None)
+        return f"{k}: its question asks nothing, but the card was not moved (archived)", False
+    _note(path, k, released=q['id'], told=None, read_it=None)
+    did = _owed(n, k, pending, ops, now, path) if pending else 'told the worker to go on'
     return (f"{k}: its Needs Input question is not a question ({why}): moved the card to {board.IN_PROGRESS}; "
             f"{did}"), True
+
+
+def _superseded(n, k, ops, path):
+    """A newer question replaced the status report: its answer must reach the worker, so our claim
+    goes back, and nothing more is owed for the old text."""
+    ops.unclaim(n)
+    _note(path, k, told=None, pending=None, pending_at=None, read_it=None)
+
+
+def _owed(n, k, pending, ops, now, path):
+    """_deliver right after the move. A failure stays noted, and a later pass tries it again."""
+    try:
+        return _deliver(n, k, pending, ops, now, path) or 'the handoff waits for the move'
+    except Exception as e:
+        _note(path, k, pending_at=now() + RETRY)
+        return f"the handoff failed, and is tried again: {type(e).__name__}: {str(e)[:160]}"
