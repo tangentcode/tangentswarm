@@ -26,7 +26,9 @@ When main moved since, the suite runs again.
             again under it: two merges can never both use a result of the same main. The wait for
             the lock and the read of main take time, so the caller then reads the card and the PR
             again, and checks every merge blocker, right before the merge.
-  start     one run in its own transient user unit. One suite runs at a time.
+  start     one run in its own transient user unit. One suite runs at a time. It runs with a Python
+            that has pytest (deploy.suite_python), not with the Python of the caller (#985). No such
+            Python, or a suite that cannot start, is an 'error' of the host and never a 'fail'.
   run       the run. Each start has its own id, and a runner whose id is not in the record any more
             was replaced: it changes nothing. At its end it queues the board's Ready sweep, which merges the PR, sends it
             back with the log, or starts the next PR's run. The periodic sweep is the fallback.
@@ -58,6 +60,7 @@ KEEP = 14 * 24 * 3600  # s a record is kept
 UNIT_PREFIX = 'merge-suite-tangentswarm-'  # not swarm*: swarm-unit-check does not check it
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 BROKEN = ('timeout', 'error')  # no result of the PR: the run hung, broke or died
+NO_PYTHON = 'no Python with pytest on this host (set [swarm] python in config.toml)'
 
 
 def applies(repo):
@@ -249,10 +252,11 @@ def start(repo, n, head, main, run=None, now=None):
     env.update(PYTHONPATH=live, PATH=os.environ.get('PATH', '/usr/bin:/bin'), SWARM_FLOW_LIVE=live,
                SWARM_DEPLOY_STATE=str(deploy.state_dir()))
     unit = f"{UNIT_PREFIX}{int(n)}-{head[:12]}-{int(now)}"
-    rc, out = (run or deploy.run_cmd)(
+    python = deploy.suite_python()
+    rc, out = (1, NO_PYTHON) if not python else (run or deploy.run_cmd)(
         ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}', f'--working-directory={live}',
          *(f'--setenv={k}={v}' for k, v in sorted(env.items())),
-         sys.executable, '-m', 'tangentswarm.mergesuite', 'run', '--repo', repo, '--pr', str(int(n)), '--head', head,
+         python, '-m', 'tangentswarm.mergesuite', 'run', '--repo', repo, '--pr', str(int(n)), '--head', head,
          '--run', rec['run']],
         timeout=60)
     if rc:
@@ -319,9 +323,13 @@ def _run(repo, n, head, d, run_id=None):
                'at': time.time(), 'run': run_id,
                'tries': int(old.get('tries') or 1) if old.get('head') == head else 1}
         recs[_key(repo, n)] = rec
-    d = d or deploy.Deploy(head, n, scratch=deploy.state_dir() / 'merge-suite-test')
     out = ''
     try:
+        if d is None:
+            python = deploy.suite_python()  # a run by hand can have any Python too
+            if not python:
+                raise deploy.NotStarted(NO_PYTHON)
+            d = deploy.Deploy(head, n, python=python, scratch=deploy.state_dir() / 'merge-suite-test')
         commit, rec['main'], out = merged_commit(d, n, head)
         _save(repo, n, rec)  # the main that is tested now, not the one at the start
         if commit is None:

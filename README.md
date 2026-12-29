@@ -1907,6 +1907,10 @@ report or `MERGE-READY`.
   suite runs again. Then it reads the card and every merge blocker again, right before the merge.
 - Fail: the PR goes back to In Progress with the end of the log. When the deploy says that `main`
   itself fails, the PR only waits.
+- The suite runs with a Python that has pytest, whichever process asks for it (#985):
+  `$TANGENTSWARM_PYTHON`, else `[swarm] python` in `config.toml` (default
+  `~/.venvs/swarm-tmux/bin/python`), else the Python of the caller. When none has pytest, or the
+  suite cannot start, the result is `error` (the host), not `fail` (the PR).
 - A run that hangs, breaks or dies is started again, `SWARM_MERGE_SUITE_TRIES` (2) times. Then the
   board's bot gets one exception, and a new run starts every `SWARM_MERGE_SUITE_RETRY` s (1800).
 - Cost (the deploy units of 2026-12-29): about 7 CPU minutes on one core, and 0.9 GB at the peak.

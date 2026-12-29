@@ -32,6 +32,8 @@ name = "tcode"
 # repo named tangentswarm). live_checkout: the checkout that the services run from.
 # repo = "tangentcode/tangentswarm"
 # live_checkout = "~/ver/tangentswarm.flow-live"
+# python: the Python of the services, with pytest. The test suite before a merge runs with it.
+# python = "~/.venvs/swarm-tmux/bin/python"
 
 [minbot]
 # The GitHub App of minbot: its login without "[bot]". Not set: no account is minbot. The files

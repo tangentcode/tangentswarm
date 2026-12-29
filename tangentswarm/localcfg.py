@@ -79,6 +79,12 @@ def live_checkout():
     return path('swarm', 'live_checkout', default=worktrees() / 'tangentswarm.flow-live')
 
 
+def swarm_python():
+    """[swarm] python: the Python of the services' venv. It has the test packages too. Read at
+    call time. The links are kept: a resolved link of a venv is the Python with no packages."""
+    return path('swarm', 'python', default=Path.home() / '.venvs' / 'swarm-tmux' / 'bin' / 'python')
+
+
 def _all_repos():
     out = list(config.get('project', 'repos', default=[]) or [])
     for b in config.get('boards', default=[]) or []:

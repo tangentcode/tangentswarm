@@ -60,6 +60,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -209,6 +210,30 @@ def run_cmd(argv, cwd=None, env=None, timeout=300, watch=None):
     except OSError as e:
         return 127, f"{type(e).__name__}: {e}"
     return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-2000:]
+
+
+class NotStarted(RuntimeError):
+    """The test suite did not start for a reason of the host: no test ran (tangentswarm #985)."""
+
+
+NO_PYTEST = re.compile(r'\S+: No module named pytest\b.*')  # the whole output of `python -m pytest` then
+
+
+def not_started(rc, out):
+    """True when a test command ended before pytest ran: no such program (run_watched's 127), or
+    a Python with no pytest. The whole output must say so: a test can print the same line."""
+    return rc == 127 or (rc == 1 and NO_PYTEST.fullmatch(out.strip()) is not None)
+
+
+def suite_python():
+    """A Python that has pytest, whichever process asks (tangentswarm #985: a Ready sweep ran as
+    /usr/bin/python3, which has none), or None. $TANGENTSWARM_PYTHON, then the services' Python
+    ([swarm] python), then the Python of this process."""
+    for py in dict.fromkeys((os.environ.get('TANGENTSWARM_PYTHON'), str(localcfg.swarm_python()), sys.executable)):
+        # no PYTHONPATH of the caller: the suite does not get it
+        if py and run_cmd([py, '-c', 'import pytest'], cwd='/', env=dict(test_env(), PYTHONPATH=''), timeout=30)[0] == 0:
+            return py
+    return None
 
 
 def tagged(tag, proc=Path('/proc')):
@@ -415,7 +440,7 @@ class Deploy:
         """(passed, output, hung, child) of the full suite on target, in a scratch worktree. hung
         is None, or the node id of the test that ran when the run timed out ('' when unknown).
         child: hung is the one failed test, failed by a child process past its own timeout
-        (child_timeout, tangentswarm #604)."""
+        (child_timeout, tangentswarm #604). Raises NotStarted when no test could run."""
         tree = self.scratch / target[:12]
         current = self.scratch / f"{target[:12]}.current"
         report = self.scratch / f"{target[:12]}.junit.xml"
@@ -432,6 +457,8 @@ class Deploy:
                                  f"--junitxml={report}"],
                                 cwd=str(tree), env=env, timeout=TEST_TIMEOUT,
                                 watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
+            if not_started(rc, out):
+                raise NotStarted(f"the test suite did not start with {self.python}: {out[-300:]}")
             hung = (current_test(current)[0] or '') if rc == 124 else None
             child = None if rc in (0, 124) else child_timeout(report, tree)
             return rc == 0, out, hung if child is None else child, child is not None

@@ -106,6 +106,19 @@ def test_a_failing_merge_stays_undeployed_and_is_reported_once(tmp_path):
         .startswith('no deploy')
 
 
+def test_a_suite_that_cannot_start_is_an_error_and_the_sha_is_tried_again(tmp_path):
+    """tangentswarm #985: a Python with no pytest is a fault of the host, not of main."""
+    f = Fake()
+
+    def run(argv, **kw):
+        out = f(argv, **kw)
+        return (1, '/usr/bin/python3: No module named pytest') if argv[1:3] == ['-m', 'pytest'] else out
+    row, reports = deploy(run, tmp_path=tmp_path)
+    assert row['result'] == 'error' and row['tests'] is None and 'No module named pytest' in row['detail']
+    assert f.git('checkout') == [] and f.did('systemctl') == [] and len(reports) == 1
+    assert any(c[:2] == ['worktree', 'remove'] for c in f.git('worktree')) and not D.tried(MERGED)
+
+
 def test_a_failing_unit_check_rolls_back_restarts_again_and_reports_the_sha(tmp_path):
     f = Fake(check=(False, True))
     row, reports = deploy(f, tmp_path=tmp_path)
