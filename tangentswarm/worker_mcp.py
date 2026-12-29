@@ -152,6 +152,10 @@ def p6_done(wt, repo, sh=None, merge=None):
         return dict(out, ready=True, log=f"{repo}#{n} at {head[:8]}: {res.get('why')}",
                     next='The PR is ready and Codex is asked. End your turn now and run nothing after it: the '
                          'swarm parks you, and Codex findings wake you with the text.')
+    if res.get('waiting'):  # tangentswarm #977: only the deploy's test suite is left
+        return dict(out, waiting=True, log=f"{repo}#{n} at {head[:8]} is in Ready: {res.get('why')}",
+                    next='End your turn now and run nothing after it: the swarm merges the PR when the suite '
+                         'passes. If the suite fails, the PR comes back to you with the log.')
     return dict(out, why=f"{repo}#{n} not merged at {head[:8]}: {res.get('why')}"
                 + ('; the owner bot has the exception' if res.get('methbot') else ''))
 

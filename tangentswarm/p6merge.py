@@ -41,6 +41,10 @@ tangentswarm #516), so a PR with more than 100 threads is checked as any other.
 A read that may be cut off fails closed: a thread page that cannot be read or more than 100
 CI checks is a reason (so are more than 100 changed files with no matrix test among them), and a Codex
 summary or worker reply that is not in the read is not clean.
+tangentswarm #977: a tangentswarm PR that passes all of them also needs the deploy's test suite to
+pass on its head merged onto the main of now (mergesuite). When there is no result yet, the run
+starts and the PR goes to Ready (to_ready): the Ready sweep merges it when the suite passes, or
+sends it back to its worker with the log. A failed suite is a reason.
 A PR that is already MERGED at the head into main gets the cleanup with no merge; one
 merged into another base is a reason.
 
@@ -506,12 +510,19 @@ class P6Merge:
             if elsewhere:
                 self.note(f"{self.repo}#{self.n} was already merged at {self.head[:8]}: cleanup only")
             else:
-                try:
-                    self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
-                             '--match-head-commit', self.head])
-                except Exception as e:
-                    return self.refuse([f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}"])
-                why = self.confirm_merged()
+                from . import mergesuite
+                kind, why, _ = mergesuite.problem(self.repo, self.n, self.head)  # tangentswarm #977
+                if kind:
+                    return self.to_ready(why) if kind == 'wait' else self.refuse([why])
+                with mergesuite.merging(self.repo, self.n, self.head) as moved:  # until main has the merge
+                    if moved:
+                        return self.to_ready(moved)
+                    try:
+                        self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
+                                 '--match-head-commit', self.head])
+                    except Exception as e:
+                        return self.refuse([f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}"])
+                    why = self.confirm_merged()
                 if why:  # Codex on PR #90: a merge queue only queues it; no cleanup until GitHub merged it
                     return self.refuse([why])
                 self.note(f"merged {self.repo}#{self.n} at {self.head[:8]}")
@@ -732,6 +743,33 @@ class P6Merge:
         return {'merged': False, 'ready': False, 'pr': self.n, 'repo': self.repo, 'head': self.head,
                 'notes': self.notes, 'why': f"it waits for review ({text}), but the hold stopped: {stop}"
                 + ''.join(f"; {x}" for x in self.notes) + '; you are not parked: call handoff again when it is fixed'}
+
+    def to_ready(self, why):
+        """tangentswarm #977: every check passes, and only the deploy's test suite has no result
+        yet. The PR goes to Ready with its staged record, as the MinBot pass does it; from there
+        the Ready sweep reads the result, and merges the PR or sends it back. The card is read
+        fresh right before the move. A card in another column (Human Review, Needs Input, ...) is
+        there on purpose: it is not moved, and the reason goes out as an exception."""
+        from . import eventdb, readymerge, readywake
+        b = board.for_repo(self.repo)
+        try:
+            card = board.pr_card(self.gql, self.repo, self.n, b)
+            if not card or not card['item'] or card['state'] != 'OPEN' or card['head'] != self.head:
+                return self.refuse([why, 'its card, or the PR at this head, was not found: not moved to Ready'])
+            if card['col'] in self.HOLD_COLS:
+                # the record first: the move wakes the sweep, and a Ready PR with no record is a question
+                readymerge.note_staged(self.repo, self.n, self.head, board.READY)
+                board.move_card({}, card['item'], board.READY, self.sh, n=self.n, b=b, repo=self.repo, frm=card['col'])
+                self.note(f"PR #{self.n} card {card['col']} -> {board.READY}")
+                self.note(readywake.wake(b.number, self.repo, self.n, self.head))
+            elif card['col'] != board.READY:
+                return self.refuse([why, f"its card is in {card['col']}: not moved to Ready"])
+        except Exception as e:
+            return self.refuse([why, f"not moved to Ready: {type(e).__name__}: {str(e)[:160]}"])
+        eventdb.log_event('p6-merge', source='p6merge', action='waiting', pr=self.n, repo=self.repo,
+                          notes=[why] + self.notes, detail={'head': self.head, 'trigger': self.trigger})
+        return {'merged': False, 'waiting': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
+                'notes': self.notes, 'why': why}
 
     def request_park(self, pr):
         """Queue the park of this PR's worker (the spool op 'park', as swarm-webhook does when a
