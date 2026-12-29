@@ -16,7 +16,7 @@
 // This file is plain data and strings, so it is tested in node.
 import { fmtStamp } from './display-tz.ts';
 import { statusTone } from './status-tone.ts';
-import { fmtAge, heatOf } from './table-view.ts';
+import { fmtAge, fmtAgo, heatOf } from './table-view.ts';
 
 export interface MergeQueue {
   state?: string;
@@ -62,7 +62,7 @@ export function indicator(mq: MergeQueue | null | undefined, now: number): Indic
   const heat = ms === null || mq.state === 'empty' ? '' : heatOf(ms);
   const stepAge = ms === null ? '' : fmtAge(ms);
   const age = entered !== null ? fmtAge(Math.max(0, now - entered)) : stepAge;
-  const when = since === null ? '' : `; changed ${stepAge} ago (${fmtStamp(since)})`;
+  const when = since === null || ms === null ? '' : `; changed ${fmtAgo(ms)} (${fmtStamp(since)})`;
   const inMerging = entered === null ? '' : `; in Merging ${age} (since ${fmtStamp(entered)})`;
   const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inMerging}${when}`;
   return { icon, text: mq.text || mq.state, age, heat, title };

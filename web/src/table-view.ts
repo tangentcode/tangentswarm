@@ -754,7 +754,7 @@ export function whyTip(st: WhyState | undefined, column: string): string {
   return '';
 }
 const whenHtml = (at: number, now: number): string =>
-  (at > 0 ? `<span class="pwhen" title="${esc(fmtStamp(at * 1000))}">${esc(fmtAge(now - at * 1000))} ago</span>` : '');
+  (at > 0 ? `<span class="pwhen" title="${esc(fmtStamp(at * 1000))}">${esc(fmtAgo(now - at * 1000))}</span>` : '');
 const linkHtml = (url: string | undefined, text: string): string => {
   const href = safeUrl(url || '');
   return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text);
@@ -882,12 +882,19 @@ export function lastTouch(r: Row, touched: Touched | null | undefined): number {
   return t;
 }
 
-// A short age, at most 3 characters: <1m, 12m, 5h, 3d, 99d. A time in the future is <1m.
+// A short age, at most 3 characters: <1m, 12m, 5h, 3d, 98d, then old from 99 days (#932). A time
+// in the future is <1m. It is only a label: a sort uses the real time (sortRows), never this text.
+const OLD_DAYS = 99;
 export function fmtAge(ms: number): string {
+  return ms >= OLD_DAYS * DAY_MS ? 'old' : exactAge(ms);
+}
+// The age in words for a tooltip or a line of text: the real number of days, also for an old one.
+export const fmtAgo = (ms: number): string => `${exactAge(ms)} ago`;
+function exactAge(ms: number): string {
   if (!(ms >= MIN_MS)) return '<1m';
   if (ms < HOUR_MS) return `${Math.floor(ms / MIN_MS)}m`;
   if (ms < DAY_MS) return `${Math.floor(ms / HOUR_MS)}h`;
-  return `${Math.min(99, Math.floor(ms / DAY_MS))}d`;
+  return `${Math.floor(ms / DAY_MS)}d`;
 }
 
 // The flow heat of an age: the steps of the spectrum from fresh to stuck.
@@ -912,11 +919,11 @@ export function ageCell(r: Row, touched: Touched | null | undefined, now: number
   if (r.session) {   // no ticket, so no events to open
     if (!t) return '<td class="t age age-none" title="last activity not known">-</td>';
     const idle = Math.max(0, now - t);
-    return `<td class="t age age-${heatOf(idle)}" title="${esc(`last activity ${fmtAge(idle)} ago (${fmtStamp(t)})`)}">${fmtAge(idle)}</td>`;
+    return `<td class="t age age-${heatOf(idle)}" title="${esc(`last activity ${fmtAgo(idle)} (${fmtStamp(t)})`)}">${fmtAge(idle)}</td>`;
   }
   if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
   const age = Math.max(0, now - t);
-  const tip = `last real touch ${fmtAge(age)} ago (${fmtStamp(t)}): click for its events`;
+  const tip = `last real touch ${fmtAgo(age)} (${fmtStamp(t)}): click for its events`;
   return `<td class="t age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</td>`;
 }
 
@@ -928,7 +935,7 @@ export function createdCell(r: Row, now: number): string {
   const c = Number(r.session ? r.session.started : r.created);
   if (!(Number.isFinite(c) && c > 0)) return `<td class="t cage age-none" title="${r.session ? 'start' : 'creation'} time not known">-</td>`;
   const age = Math.max(0, now - c);
-  const tip = `${r.session ? 'agent started' : 'created'} ${fmtAge(age)} ago (${fmtStamp(c)})`;
+  const tip = `${r.session ? 'agent started' : 'created'} ${fmtAgo(age)} (${fmtStamp(c)})`;
   return `<td class="t cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</td>`;
 }
 
@@ -985,7 +992,7 @@ export function historyHtml(r: Row, state: 'loading' | { error: string } | HistE
       : !evs.length ? '<div class="muted">No events in this part of the time.</div>'
       : `<ul>${evs.map((e) => {
         const t = (Number(e.t) || 0) * 1000;
-        const when = t ? `${fmtAge(Math.max(0, now - t))} ago` : '';
+        const when = t ? fmtAgo(Math.max(0, now - t)) : '';
         const sp = t ? spanAt(spans, t) : null;
         const sq = sp ? `<span class="hph ph-${sp.phase}" title="${esc(PHASE_NAME[sp.phase])}"></span>` : '<span class="hph"></span>';
         const href = safeUrl(String(e.url || ''));

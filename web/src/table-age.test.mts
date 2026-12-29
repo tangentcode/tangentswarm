@@ -3,7 +3,7 @@
 // in a flow heat color) and the event history popup of a row.
 import {describe, expect, it} from 'vitest'
 import {fmtStamp} from './display-tz.ts'
-import {AGE_TIP, CREATED_TIP, HEAT, ageCell, buildTable, clickSort, createdCell, DEFAULT_OPTS, sortRows, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
+import {AGE_TIP, CREATED_TIP, HEAT, ageCell, buildTable, clickSort, createdCell, DEFAULT_OPTS, sortRows, fmtAge, fmtAgo, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const MIN = 60000
@@ -26,12 +26,47 @@ describe('fmtAge', () => {
     const cases: [number, string][] = [
       [0, '<1m'], [59 * 1000, '<1m'], [MIN, '1m'], [12 * MIN + 30000, '12m'], [59 * MIN, '59m'],
       [HOUR, '1h'], [5 * HOUR + 59 * MIN, '5h'], [23 * HOUR, '23h'], [DAY, '1d'], [3 * DAY + HOUR, '3d'],
-      [99 * DAY, '99d'], [400 * DAY, '99d'], [-5000, '<1m'], [NaN, '<1m'],
+      [98 * DAY, '98d'], [99 * DAY - 1, '98d'], [99 * DAY, 'old'], [400 * DAY, 'old'], [Infinity, 'old'], [-5000, '<1m'], [NaN, '<1m'],
     ]
     for (const [ms, want] of cases) {
       expect(fmtAge(ms), String(ms)).toBe(want)
       expect(fmtAge(ms).length).toBeLessThanOrEqual(3)
     }
+  })
+})
+
+describe('fmtAgo', () => {
+  it('gives the real number of days, also when the label is old (#932)', () => {
+    const cases: [number, string][] = [[-5000, '<1m ago'], [5 * HOUR, '5h ago'], [98 * DAY, '98d ago'], [99 * DAY, '99d ago'], [400 * DAY, '400d ago']]
+    for (const [ms, want] of cases) expect(fmtAgo(ms), String(ms)).toBe(want)
+  })
+})
+
+// tangentswarm #932: the label is old from 99 days, and the sorts use the real times.
+describe('rows of 99 days and older', () => {
+  const ago = (ms: number) => new Date(NOW - ms).toISOString()
+  // The ID order (1, 2, 3, 4) is not the age order, so a tie on the label gives a wrong order.
+  const ages: Record<number, number> = {1: 200 * DAY, 2: 400 * DAY, 3: 100 * DAY, 4: 3 * DAY}
+  const cards = Object.entries(ages).map(([n, ms]) => issue(R, Number(n), 'Backlog', {created: ago(ms)}))
+  const touched = Object.fromEntries(Object.entries(ages).map(([n, ms]) => [`${R}#${n}`, s(NOW - ms)]))
+  const nums = (sort: 'created' | 'age', rev: boolean) =>
+    buildTable([board(cards)], 'all', false, {now: NOW, sort, rev, touched}).groups.flatMap((g) => g.rows.map((r) => r.number))
+
+  it('shows old in both age cells, with the real age in the tooltip', () => {
+    const r = rowOf(cards, 2)
+    expect(createdCell(r, NOW)).toMatch(/^<td class="t cage age-stuck" title="created 400d ago \([^"]*">old<\/td>$/)
+    expect(ageCell(r, touched, NOW)).toMatch(/title="last real touch 400d ago \([^"]*">old<\/td>$/)
+  })
+
+  it('shows the real age of an old event in the history', () => {
+    const h = historyHtml(rowOf(cards, 2), [{ref: `${R}#2`, t: s(NOW - 400 * DAY), what: 'opened', touch: true}], NOW)
+    expect(h).toContain('400d ago')
+    expect(h).not.toContain('old ago')
+  })
+
+  it.each(['created', 'age'] as const)('sorts by %s with the real time, in both directions', (sort) => {
+    expect(nums(sort, false)).toEqual([4, 3, 1, 2])
+    expect(nums(sort, true)).toEqual([2, 1, 3, 4])
   })
 })
 

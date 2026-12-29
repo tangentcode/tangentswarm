@@ -194,6 +194,8 @@ move an issue card.
     muted check mark, and a row with no known creation time shows `-`. The tooltip gives the
     age and the creation time. A click on its head sorts by Created (newest first), and a
     second click reverses the order. The cells update in place with the stopwatch cells.
+  - Both age columns show `old` from 99 days (#932). The tooltip still gives the real number of
+    days. The sorts use the real times, not the text, so two `old` rows sort by their true age.
   - A click on a stopwatch cell opens the event history of the row: the events of the issue
     and its linked PRs (and the Status moves of their board items), newest first, from
     `/status/api/issue-events?refs=owner/repo#n,item:<node id>,...`
