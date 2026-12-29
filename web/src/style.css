@@ -154,7 +154,26 @@ tr.row-parked td { opacity: 0.9; }
 .tmsg.user { border-left-color: var(--program); background: rgba(88, 166, 255, 0.06); }
 .tmsg.assistant { border-left-color: var(--working); }
 .tmeta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
-.ttext { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* the Markdown of a message (#949, markdown.ts) */
+.ttext { overflow-wrap: anywhere; }
+.ttext > :first-child { margin-top: 0; }
+.ttext > :last-child { margin-bottom: 0; }
+.ttext :is(p, ul, ol, blockquote, pre, .mdtable) { margin: 6px 0; }
+.ttext :is(h1, h2, h3, h4, h5, h6) { margin: 12px 0 4px; font-size: 14px; }
+.ttext h1 { font-size: 18px; }
+.ttext h2 { font-size: 16px; }
+.ttext :is(ul, ol) { padding-left: 24px; }
+.ttext li > :is(ul, ol, p) { margin: 2px 0; }
+.ttext a { color: var(--program); }
+.ttext blockquote { padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
+.ttext hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.ttext code { font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--head); padding: 1px 4px; border-radius: 3px; }
+.ttext pre { padding: 6px 8px; overflow-x: auto; background: #0b0d10; color: #e6e6e6; border: 1px solid var(--line); }
+.ttext pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
+.mdtable { overflow-x: auto; }
+.mdtable table { width: auto; }
+.mdtable :is(th, td) { position: static; padding: 3px 8px; border: 1px solid var(--line); overflow-wrap: normal; }
+.mdplain { white-space: pre-wrap; }
 .ttool { margin: 2px 0 2px 13px; font-size: 12px; }
 .ttool summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tname { color: var(--idle); font-weight: 600; }
