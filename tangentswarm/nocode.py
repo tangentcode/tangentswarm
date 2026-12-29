@@ -87,11 +87,11 @@ def waived(d, repo):
     """The login that gave the no-code waiver of PR read d of repo, or None. The newest decision of
     Michal or of the board's owner bot counts. advance.fill_pages gives a Start-only PR all of its
     comments; when an older page could not be read, a waiver on it is not seen, and the PR is held."""
-    from .shotswaiver import _said
+    from .shotswaiver import is_said
     by = None
     for c in sorted((d.get('comments') or {}).get('nodes') or [], key=lambda c: c.get('createdAt') or ''):
         given = waiver_decision(c.get('body') or '', repo, d.get('number') or 0)
-        if given is not None and _said(c, repo):
+        if given is not None and is_said(c, repo):
             by = ((c.get('author') or {}).get('login') or '?') if given else None
     return by
 

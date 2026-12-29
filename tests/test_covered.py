@@ -109,7 +109,8 @@ def pick(gh, p, *numbers, repo=PTW, **kw):
 
 def test_links_gives_each_closing_link_same_repo_and_cross_repo():
     got = C.links([pr(116, 'Does #78.', [closes(918), closes(5, TS)]), pr(117, '', [closes(918)])], PTW)
-    assert got == {'closes': {f'{PTW}#918': [f'{PTW}#116', f'{PTW}#117'], f'{TS}#5': [f'{PTW}#116']}}
+    assert got == {'closes': {f'{PTW}#918': [f'{PTW}#116', f'{PTW}#117'], f'{TS}#5': [f'{PTW}#116']},
+                   'shared': {f'{PTW}#918': [f'{PTW}#116'], f'{TS}#5': [f'{PTW}#116']}}  # #988: 116 closes two
 
 
 def test_a_mention_in_a_pr_body_or_another_issue_is_no_coverage(tmp_path):

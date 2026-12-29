@@ -2142,6 +2142,28 @@ reference, or when it has native sub-issues and its body has no text of its own.
   it is. The sweep prints one line for it.
 - To let the swarm start such an issue, take the child list out of its body, or rename the section.
 
+### One PR for several issues (tangentswarm #988)
+
+A PR in a flow column belongs to one Active issue. It may close more than one
+(`tangentswarm/combined.py`) when:
+
+- the issues are linked as parent and child, and the PR closes both. A native sub-issue counts,
+  and so does an item in the `Child issues` section of the parent. Siblings count only when the
+  PR closes their parent too; or
+- the human or the board owner bot writes a line on the PR that names every issue:
+  `Combined scope approved: #1415, #1416`. An issue that is added later needs a new line.
+  `Combined scope not approved` ends the approval. The newest line wins.
+
+Any other PR with two Active issues goes to Needs Input, and the question shows the line to write.
+A closing link closes the issue at the merge. So close a parent only when the PR completes it, and
+write `Part of #N` when other child issues stay open.
+
+Each issue that an open PR closes is taken by that PR:
+
+- The pickers and the launchers start no second worker for it. It waits with no question.
+- The sanity check accepts all of the issues in Active.
+- The hourly sweep reads the open PRs again before it moves an issue from Active to Backlog.
+
 ### Slow-track (tangentswarm #218)
 
 The `slow-track` label is the opposite of `fast-track`. It keeps low-priority work in

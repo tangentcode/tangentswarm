@@ -184,7 +184,7 @@ def _option(question, pick):
     return found[-1] if len(found) == 1 else ''  # two lists of options: not clear which one
 
 
-def _said(c, repo):
+def is_said(c, repo):
     """True when comment c is the words of Michal or of the owner bot of repo's board."""
     from .stophook import QUESTION_MARK
     from .webhook import is_owner_bot, michal_said, ours, worker_status
@@ -212,7 +212,7 @@ def _thread(comments, repo, n, issue=None):
         if QUESTION_MARK in body:
             question = body
             continue
-        if not _said(c, repo):
+        if not is_said(c, repo):
             continue
         head = _ASKED_ON_RE.search(question)  # its first line; other PRs can stand in its text
         mine = not issue or _names_pr(head.group(0) if head else question, repo, n, issue)
@@ -232,7 +232,7 @@ def _nodes(x):
     return (x or {}).get('nodes') or []
 
 
-def _all_comments(item, gql):
+def all_comments(item, gql):
     """item (the PR or an issue of a SHOTS_Q read) with every comment: the older pages are
     followed back to the first one. The comment is the only record of a waiver, so a cut read
     would lose it. A page that fails, or has no new cursor, raises."""
@@ -272,10 +272,10 @@ def waiver(repo, n, pr=None, gql=None):
         fresh = read(repo, n, gql)
         issues = _nodes(fresh.get('closingIssuesReferences'))
         if pr is None:
-            comments = _all_comments(fresh, gql)
+            comments = all_comments(fresh, gql)
     said = _thread(comments, repo, n)
     for i in issues:
-        said += _thread(_all_comments(i, gql), repo, n, issue=(i.get('repository') or {}).get('nameWithOwner') or repo)
+        said += _thread(all_comments(i, gql), repo, n, issue=(i.get('repository') or {}).get('nameWithOwner') or repo)
     if not said:
         return None
     at, d, who = max(said, key=lambda x: (x[0], x[1] == REQUIRED))

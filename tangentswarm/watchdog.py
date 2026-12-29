@@ -757,13 +757,23 @@ class Watchdog:
         return (self.runs or runalerts.sweep)()
 
     def sweep_pass(self, snap, now):
-        from . import boardcache, closeanswer, kept, slots, umbrella
+        from . import boardcache, closeanswer, covered, kept, slots, umbrella
         # tangentswarm #981: an issue that waits for the PR that keeps its work stays in Active. Read
         # before end_holds: snap is older than its moves, so an issue that it moved is left out too
         waits = {n for repo, n in kept.held() if repo == REPO}
         out = self.end_holds()
         hold = launching_issues(slots.load(), now) | waits
+        links = None  # tangentswarm #988: the open PRs, read once, and only when an issue would move
         for n, item, col in issue_sweep(snap, hold):
+            try:  # the snapshot can be old, and it holds only the first few issues that a PR closes
+                links = links or covered.repo_links(REPO, max_age=0)
+                by = links['closes'].get(covered.key(REPO, n))
+            except Exception as e:  # unknown: the next sweep reads it again
+                out.append(f"#{n} stays in {col}: the open PRs were not read ({type(e).__name__}: {str(e)[:160]})")
+                continue
+            if by:
+                out.append(f"#{n} stays in {col}: open PR {', '.join(by)} closes it")
+                continue
             try:  # tangentswarm #982: read now, right before the move; Backlog is the launch queue
                 umbrella.check(REPO, n)
                 # tangentswarm #987: its close event may be lost, or later than this sweep

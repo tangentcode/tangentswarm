@@ -7,7 +7,9 @@ reports a PR that does not (flow-pr-active-count). This module fixes it:
                Deferred one, then the issue the launch record or the branch name names, then
                the lowest number). The PR is flagged: one comment names the kept issue and
                the extra ones and asks Michal to split the PR or drop the extra closing links,
-               and the PR goes to Needs Input (a draft).
+               and the PR goes to Needs Input (a draft). Not when the PR is combined
+               (combined.py, tangentswarm #988): its Active issues are linked as parent and
+               child, or Michal or the owner bot approved the combined scope on the PR.
   zero, refiled  every issue the PR closes is closed, and one of them was refiled (marked as
                a duplicate of an issue, or a comment says "refiled as #N", "moved to #N",
                "replaced by #N", "superseded by #N" or "duplicate of #N"). When the new issue
@@ -67,7 +69,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import board, noissue
+from . import board, combined, localcfg, noissue
 
 DEFERRED = 'Deferred'  # tangentswarm #82: an issue in Deferred still owns its PR
 OWNER_COLS = (board.ACTIVE, DEFERRED)
@@ -93,9 +95,10 @@ TIMELINE = ('timelineItems(last:40,itemTypes:[MARKED_AS_DUPLICATE_EVENT,ISSUE_CO
             '...on MarkedAsDuplicateEvent{canonical{__typename ...on Issue{number repository{nameWithOwner}}}} '
             '...on IssueComment{body}}}')
 PR_Q = f"""query($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$n){{
- number state isDraft author{{__typename login}} headRefName title body {CARDS}
- comments(last:60){{nodes{{body}}}}
- closingIssuesReferences(first:20){{nodes{{number state stateReason repository{{nameWithOwner}}
+ id number state isDraft author{{__typename login}} headRefName title body {CARDS}
+ comments(last:60){{pageInfo{{hasPreviousPage startCursor}} nodes{{author{{__typename login}} body createdAt}}}}
+ closingIssuesReferences(first:20){{nodes{{number state stateReason body repository{{nameWithOwner}}
+  parent{{number repository{{nameWithOwner}}}}
   labels(first:20){{nodes{{name}}}} {CARDS}
   {TIMELINE}}}}}}}}}}}"""
 # tangentswarm #407: closedByPullRequestsReferences lists the open PRs that close the issue. A
@@ -231,14 +234,22 @@ def branch_issue(branch):
     return None
 
 
+def approval_of(gql, pr, repo):
+    """The approval reader of judge for PR node pr: combined.approved over every comment of the
+    PR (the older pages are read too, so an approval on a long PR is not lost)."""
+    from . import shotswaiver
+    return lambda: combined.approved(shotswaiver.all_comments(pr, gql), repo)
+
+
 # -- the verdict --------------------------------------------------------------------------------
 
-def judge(pr, b, repo, launched=None, issue_reader=None):
+def judge(pr, b, repo, launched=None, issue_reader=None, approval=None):
     """The verdict for PR pr (read_pr's node) on board b: a dict with 'kind' in ok, skip, two,
     retarget, fixes, reopen, file, needs_input, and 'why'. two: keep, extra (issue numbers); retarget:
     old, new, item, col; fixes: new, item, col; needs_input: 'ask' when the comment needs its own
     question. launched: the issue the launch record names.
-    issue_reader(repo, n) -> issue node (read_issue)."""
+    issue_reader(repo, n) -> issue node (read_issue). approval() -> the issue numbers of an approved
+    combined scope (approval_of)."""
     item, col = card(pr, b)
     if (pr or {}).get('state') != 'OPEN':
         return dict(kind='skip', why='not open')
@@ -256,6 +267,9 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
     if len(owners) == 1:
         return dict(kind='ok', why=f"one Active issue #{owners[0][0]['number']}")
     if len(owners) > 1:
+        whole = combined.why([i for i, _ in owners], closes, repo, approval)  # tangentswarm #988
+        if whole:
+            return dict(kind='ok', why=whole)
         named = launched or branch_issue(pr.get('headRefName'))
         keep = min(owners, key=lambda t: (t[1] != board.ACTIVE, t[0]['number'] != named, t[0]['number']))[0]['number']
         extra = sorted(i['number'] for i, _ in owners if i['number'] != keep)
@@ -471,7 +485,7 @@ class Fixer:
             if not pr:
                 return dict(kind='skip', why='not found', did=[])
             v = judge(pr, self.b, self.repo, launched,
-                      lambda r, k: read_issue(self.g['gql'], r, k))
+                      lambda r, k: read_issue(self.g['gql'], r, k), approval_of(self.g['gql'], pr, self.repo))
             v['did'] = []
             if v['kind'] in ('ok', 'skip'):
                 return v
@@ -512,7 +526,10 @@ class Fixer:
         self.comment(n, pr, v, f"This PR closes {len(v['extra']) + 1} Active issues: #{v['keep']} and {extra}. "
                                f"A PR in a flow column belongs to exactly one Active issue (tangentswarm #264). "
                                f"Keep #{v['keep']}. Split the PR, or drop the closing link of {extra} "
-                               f"(write \"Part of\" for it), then move the card back to In Progress.",
+                               f"(write \"Part of\" for it), then move the card back to In Progress. "
+                               f"To keep them in one PR (tangentswarm #988), link them as parent and sub-issue, "
+                               f"or {localcfg.HUMAN} or the board owner bot writes this line here: "
+                               f"\"{combined.approval_line([v['keep']] + v['extra'])}\".",
                      question=True)
 
     def do_needs_input(self, n, pr, v):
