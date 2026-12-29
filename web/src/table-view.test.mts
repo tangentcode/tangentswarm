@@ -202,12 +202,18 @@ describe('the table HTML', () => {
     return {t, html: tableHtml(t)}
   }
 
-  it('puts the matrix columns first, with rotated labels, then the ID, the hourglass, the stopwatch, the worker icon and title', () => {
+  it('puts the matrix columns first, with rotated labels, then one ticket column (#962) with the ID, the hourglass, the stopwatch and the worker icon, then the title', () => {
     const {t, html: h} = html([P4, P6])
-    const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*)|<span class="wicon (w-working)" data-tone="active"><\/span>)<\/th>/g)].map((m) => m[2] ?? m[3] ?? m[4])
-    // '\u23f1': the stopwatch column (#664); the worker icon column (#639) has a working icon as its sort head (#717)
-    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID', '\u23f3', '\u23f1', 'w-working'])   // '\u23f3': the hourglass column (#812)
-    expect(h).toMatch(/<th class="t wk sortable" [^>]*><span class="wicon w-working" data-tone="active"><\/span><\/th><th class="t ttl">/)
+    const heads = [...h.matchAll(/<th class="col[^"]*"[^>]*><div class="rot">([^<]*)<\/div><\/th>/g)].map((m) => m[1])
+    expect(heads).toEqual(t.columns.map((c) => colLabel(t, c)))
+    expect(h.match(/<th /g)).toHaveLength(t.columns.length + 2)
+    // each part of the ticket column keeps its own sort head
+    const head = h.match(/<th class="t tk"><div class="tkrow">(.*?)<\/div><\/th><th class="t ttl">/)![1]
+    expect([...head.matchAll(/data-sort="(\w+)" title="[^"]*">(.*?)<\/span>(?=<span class="(?:cage|age|wk) |$)/g)].map((m) => [m[1], m[2]]))
+      .toEqual([['id', 'ID'], ['created', '\u23f3'], ['age', '\u23f1'], ['worker', '<span class="wicon w-working" data-tone="active"></span>']])
+    const rows = h.split('<tr class="row').slice(1)
+    expect(rows.length).toBeGreaterThan(0)
+    for (const r of rows) expect(r).toMatch(/<td class="t tk"><div class="tkrow"><span class="id mono">.*?<span class="cage .*?<span class="age .*?<span class="wk">.*?<\/div><\/td><td class="t ttl">/)
     expect(h).toMatch(/<th class="t ttl"><div class="tv-headbar">.*<div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
@@ -332,8 +338,8 @@ describe('the sort of the rows (#631)', () => {
 
   it('marks the sorted head in the HTML, and the reversed order', () => {
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'id', rev: true}))
-    expect(h).toMatch(/<th class="t id sortable on rev" data-sort="id"/)
-    expect(tableHtml(buildTable([b], 'all', false, {now: NOW}))).toMatch(/<th class="t id sortable" data-sort="id"/)
+    expect(h).toMatch(/<span class="id sortable on rev" data-sort="id"/)
+    expect(tableHtml(buildTable([b], 'all', false, {now: NOW}))).toMatch(/<span class="id sortable" data-sort="id"/)
   })
 })
 
@@ -512,6 +518,8 @@ describe('the sticky head (#631)', () => {
       if (!bg) continue
       expect(bg[1], sel).not.toMatch(/rgba|transparent|hsla|#[0-9a-f]{8}\b/i)
     }
+    // the cell under the slanted bands (#962) is opaque too
+    expect(headRules.some(([sel, body]) => sel.endsWith('.tv-table thead th') && /background: var\(--head\)/.test(body))).toBe(true)
     // the odd band of the head has its own solid color, not the see-through one of the cells
     expect(headRules.some(([sel, body]) => /th\.col\.odd/.test(sel) && /background-color:\s*#[0-9a-f]{6}\b/i.test(body))).toBe(true)
   })
@@ -788,7 +796,7 @@ describe('the ID column (#638)', () => {
 
   it('draws the ID as a link to the ticket, with the board and repo in the tooltip', () => {
     const h = tableHtml(buildTable([meth], 'all', false, {now: NOW}))
-    expect(h).toMatch(/<td class="t id mono"><a class="tnum" href="https:\/\/github.com\/tangentcode\/tangentswarm\/issues\/634"[^>]*title="[^"]*tangentcode\/tangentswarm#634">meth-634<\/a><\/td>/)
+    expect(h).toMatch(/<span class="id mono"><a class="tnum" href="https:\/\/github.com\/tangentcode\/tangentswarm\/issues\/634"[^>]*title="[^"]*tangentcode\/tangentswarm#634">meth-634<\/a><\/span>/)
   })
 
   it('has no issue, PR or note badge, and keeps the N PRs count at the end of the row', () => {

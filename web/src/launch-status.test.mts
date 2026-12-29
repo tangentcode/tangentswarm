@@ -18,23 +18,37 @@ const draw = (l: Launcher | null | undefined) => {
 afterEach(() => setDisplayTz(DEFAULT_TZ))
 
 describe('launchIndicator', () => {
-  it('is short when the launcher can start workers and holds nothing', () => {
-    const s = launchIndicator({headroom: room(), held: [], error: ''})!
-    expect(s.text).toBe('launcher: 3 free')
+  const cap = {free: 1, claudes: 7, max_claudes: 10}
+
+  it('is only the active count when the launcher can start workers', () => {
+    const s = launchIndicator({headroom: room(), held: [], error: ''}, cap)!
+    expect(s.text).toBe('7/10 active')
     expect(s.cls).toBe('ls-ok')
     expect(s.title).toBe('The launcher can start 3 more workers now; 2 of 10 workers live; load 1.3 on 4 cores, holds at 6.0')
   })
 
-  it('says why no worker can start, and how many launches are held', () => {
-    const s = launchIndicator({headroom: room({free: 0, why: LOAD_WHY, queued: 1}), held: [row()], error: ''})!
-    expect(s.text).toBe(`launcher: none free: ${LOAD_WHY} (1 held)`)
+  it('says in a word why no worker can start, with the reason in the tooltip', () => {
+    const s = launchIndicator({headroom: room({free: 0, why: LOAD_WHY, queued: 1}), held: [row()], error: ''}, cap)!
+    expect(s.text).toBe('7/10 active (load-limited)')
     expect(s.cls).toBe('ls-no')
+    expect(s.title).toContain(`cannot start a worker now: ${LOAD_WHY}`)
     expect(s.title).toContain('1 queued to start')
+    const word = (o: object) => launchIndicator({headroom: room({free: 0, ...o}), held: []}, cap)!.text
+    expect(word({why: '5-minute load 6.1 on 4 cores (holds at 6.0)'})).toBe('7/10 active (load-limited)')
+    expect(word({why: '9 live and 1 queued', live: 9, queued: 1})).toBe('7/10 active (full)')
+    // the memory holds this one (launchstatus.short_why): it must not say load
+    expect(word({why: 'worker memory or 5-minute load over the limit'})).toBe('7/10 active (no free start)')
+    expect(word({why: 'cannot read the host memory and load (OSError: x)'})).toBe('7/10 active (no free start)')
+  })
+
+  it('takes the live workers of the launcher when the capacity has no count, else says unknown', () => {
+    expect(launchIndicator({headroom: room(), held: []})!.text).toBe('2/10 active')
+    expect(launchIndicator({headroom: room({live: null}), held: []})!.text).toBe('active: unknown')
   })
 
   it('says unknown for a part that could not be read, and never "nothing held"', () => {
     const s = launchIndicator({headroom: null, held: null, error: 'headroom: OSError: x'})!
-    expect(s.text).toBe('launcher: unknown (held launches: unknown)')
+    expect(s.text).toBe('active: unknown (launcher: unknown) (held launches: unknown)')
     expect(s.cls).toBe('ls-unknown')
     expect(s.title).toBe('headroom: OSError: x')
   })
@@ -42,6 +56,7 @@ describe('launchIndicator', () => {
   it('shows nothing with no data (an older server)', () => {
     expect(launchIndicator(undefined)).toBeNull()
     expect(launchIndicator(null)).toBeNull()
+    expect(launchIndicator(undefined, cap)).toMatchObject({text: '7/10 active', cls: 'ls-unknown'})   // no color with no headroom
   })
 })
 
@@ -75,12 +90,13 @@ describe('heldHtml', () => {
 })
 
 describe('the page', () => {
-  it('has the held line below the header, hidden until a launch is held', () => {
+  it('has the held launches on the status line below the header, hidden until a launch is held', () => {
     const app = document.createElement('div')
     app.innerHTML = SHELL_HTML
-    expect(app.querySelector('header .views #launch-status')).not.toBeNull()
-    const held = app.querySelector('header')!.nextElementSibling as HTMLElement
-    expect(held.id).toBe('launch-held')
+    expect(app.querySelector('#launch-status')).toBeNull()   // #962: no separate red or green line
+    const line = app.querySelector('header')!.nextElementSibling as HTMLElement
+    expect(line.id).toBe('status-line')
+    const held = line.querySelector('#launch-held') as HTMLElement
     expect(held.hidden).toBe(true)
   })
 

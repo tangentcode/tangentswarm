@@ -193,7 +193,7 @@ describe('Show interactive windows', () => {
     const idx = snap([user('a', 'working', '%1')])
     const t = table(idx, {showInteractive: true})
     expect(rowId(rows(t).find((r) => r.kind === 'session')!)).toBe('-')
-    expect(tableHtml(t, undefined, idx, null, NOW)).toMatch(/<td class="t id mono"><span class="muted"[^>]*>-<\/span><\/td>/)
+    expect(tableHtml(t, undefined, idx, null, NOW)).toMatch(/<span class="id mono"><span class="muted"[^>]*>-<\/span><\/span>/)
     expect(sessions(table(idx, {showInteractive: true, query: 'tmux'}))).toEqual(['a'])
     expect(rows(table(idx, {showInteractive: true, sort: 'id'})).map((r) => r.kind)).toEqual(['issue', 'issue', 'session'])
   })

@@ -46,7 +46,7 @@ describe('colOf', () => {
     expect(colOf(cellsOf(root, 'Active')[0])).toBe('Active')
     expect(colOf(head(root, 'Review'))).toBe('Review')
     expect(colOf(head(root, 'Triage').querySelector('.rot'))).toBe('Triage')
-    expect(colOf(root.querySelector('td.id'))).toBe('')
+    expect(colOf(root.querySelector('td.tk'))).toBe('')
     expect(colOf(root.querySelector('th[data-sort]'))).toBe('')
     expect(colOf(null)).toBe('')
   })
@@ -76,7 +76,7 @@ describe('wireColHover', () => {
     hover(cellsOf(root, 'Review')[0])
     expect(h.col).toBe('Review')
     expect(marked(root).every((el) => el.dataset.ci === head(root, 'Review').dataset.ci)).toBe(true)
-    hover(root.querySelector('td.id')!)
+    hover(root.querySelector('td.tk')!)
     expect(marked(root)).toEqual([])
     hover(cellsOf(root, 'Active')[0])
     root.dispatchEvent(new PointerEvent('pointerleave', {pointerType: 'mouse'}))
@@ -160,8 +160,18 @@ describe('the page', () => {
   it('style.css highlights the marked cells and the slanted head, and keeps the solo color', () => {
     const css = src('./style.css')
     expect(css).toMatch(/\.tv-table td\.cell\.col-hover \{ background-color:/)
-    expect(css).toMatch(/\.tv-table thead th\.col\.col-hover:not\(\.solo\) \{ background-color:/)
-    expect(css).toMatch(/\.tv-table th\.col\.col-hover \.rot \{ background-color:/)
+    expect(css).toMatch(/\.tv-table thead th\.col\.col-hover:not\(\.solo\)::before \{ background-color:/)
+    expect(css).toMatch(/\.tv-table thead th\.col\.solo::before \{ background-color:/)
+    // #962: the band has the angle of the label, so the background follows the text
+    const label = Number(css.match(/\.tv-table th\.col \.rot \{[^}]*rotate\(-(\d+)deg\)/)![1])
+    const band = css.match(/\.tv-table thead th\.col::before \{[^}]*\}/)![0]
+    // the label is inside its band: its foot is not over the band of the column before, which is on top
+    const rot = css.match(/\.tv-table th\.col \.rot \{[^}]*\}/)![0]
+    const px = (k: string) => Number(rot.match(new RegExp(`${k}: (\\d+)px`))![1])
+    const rad = label * Math.PI / 180
+    expect(px('left') - px('line-height') / Math.sin(rad)).toBeGreaterThanOrEqual(px('bottom') / Math.tan(rad))
+    expect(Number(band.match(/skewX\(-(\d+)deg\)/)![1])).toBe(90 - label)
+    expect(css).not.toMatch(/th\.col\.(odd|solo|col-hover)[^,:{]*\{[^}]*background/)   // no straight rectangle is left
     // the mark comes after the odd band, so it wins on an odd column
     expect(css.indexOf('td.cell.col-hover')).toBeGreaterThan(css.indexOf('td.cell.odd'))
     expect(css.indexOf('th.col.col-hover:not')).toBeGreaterThan(css.indexOf('thead th.col.odd'))

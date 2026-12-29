@@ -914,29 +914,29 @@ export function heatOf(ms: number): Heat {
 // The stopwatch cell of a row: a check mark for a done row, '-' when no touch is known, else
 // the age in its heat color. A click opens the event history of the row (main.ts, .age).
 export function ageCell(r: Row, touched: Touched | null | undefined, now: number): string {
-  if (r.done) return '<td class="t age age-done" title="done">\u2713</td>';
+  if (r.done) return '<span class="age age-done" title="done">\u2713</span>';
   const t = lastTouch(r, touched);
   if (r.session) {   // no ticket, so no events to open
-    if (!t) return '<td class="t age age-none" title="last activity not known">-</td>';
+    if (!t) return '<span class="age age-none" title="last activity not known">-</span>';
     const idle = Math.max(0, now - t);
-    return `<td class="t age age-${heatOf(idle)}" title="${esc(`last activity ${fmtAgo(idle)} (${fmtStamp(t)})`)}">${fmtAge(idle)}</td>`;
+    return `<span class="age age-${heatOf(idle)}" title="${esc(`last activity ${fmtAgo(idle)} (${fmtStamp(t)})`)}">${fmtAge(idle)}</span>`;
   }
-  if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
+  if (!t) return `<span class="age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</span>`;
   const age = Math.max(0, now - t);
   const tip = `last real touch ${fmtAgo(age)} (${fmtStamp(t)}): click for its events`;
-  return `<td class="t age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</td>`;
+  return `<span class="age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</span>`;
 }
 
 // ---- the hourglass column (tangentswarm #812) -----------------------------------------------
 // The age of the ticket: the time since its creation (r.created), left of the stopwatch. It has
 // the heat colors of the stopwatch: a check mark for a done row, '-' when the creation is not known.
 export function createdCell(r: Row, now: number): string {
-  if (r.done) return '<td class="t cage age-done" title="done">\u2713</td>';
+  if (r.done) return '<span class="cage age-done" title="done">\u2713</span>';
   const c = Number(r.session ? r.session.started : r.created);
-  if (!(Number.isFinite(c) && c > 0)) return `<td class="t cage age-none" title="${r.session ? 'start' : 'creation'} time not known">-</td>`;
+  if (!(Number.isFinite(c) && c > 0)) return `<span class="cage age-none" title="${r.session ? 'start' : 'creation'} time not known">-</span>`;
   const age = Math.max(0, now - c);
   const tip = `${r.session ? 'agent started' : 'created'} ${fmtAgo(age)} (${fmtStamp(c)})`;
-  return `<td class="t cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</td>`;
+  return `<span class="cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</span>`;
 }
 
 export const CREATED_TIP = 'time since the ticket was created (green: fresh, yellow, orange, red: 2h or more; a check mark: done).';
@@ -1028,10 +1028,8 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const sess = r.session ? `<span class="lbl lone">interactive</span>${where ? ` <span class="muted small">${esc(where)}</span>` : ''}` : '';
   // A row click opens its popover (#638): main.ts finds the row by data-key. A session row has none.
   return `<tr class="row${r.session ? ' session' : ' clickable'}${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
-    + `<td class="t id mono">${id}</td>`
-    + createdCell(r, now)
-    + ageCell(r, touched, now)
-    + `<td class="t wk">${rowIcon(r, workers)}</td>`
+    // One column (#962): the ID, the hourglass, the stopwatch and the worker icon.
+    + `<td class="t tk"><div class="tkrow"><span class="id mono">${id}</span>${createdCell(r, now)}${ageCell(r, touched, now)}<span class="wk">${rowIcon(r, workers)}</span></div></td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}${sess}</td></tr>`;
 }
 
@@ -1069,11 +1067,11 @@ export const rowByKey = (t: Table, key: string): Row | undefined => {
   return undefined;
 };
 
-// The head of a sortable text column: a click sorts by it, a second click reverses the order.
+// The sort head of one part of the ticket column (#962): a click sorts by it, a second click reverses the order.
 // html: the head's own content, already escaped. more: more tooltip text.
 function sortHead(t: Table, cls: string, key: SortKey, html: string, what: string, more = ''): string {
   const on = t.sort === key;
-  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="${esc(`sort by ${what}; click again to reverse${more ? `. ${more}` : ''}`)}">${html}</th>`;
+  return `<span class="${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="${esc(`sort by ${what}; click again to reverse${more ? `. ${more}` : ''}`)}">${html}</span>`;
 }
 
 // The label of a column head: the name, and the count in parentheses when the column has items (#633).
@@ -1123,7 +1121,7 @@ export type WhyOf = (r: Row) => WhyState | undefined;
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf): string {
   if (t.query && !t.matches && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 5;
+  const n = t.columns.length + 2;   // the ticket column (#962) and the title
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   // A Ctrl-click or Cmd-click adds the column to the solo, or takes it out (#666, #882); so does a
@@ -1158,7 +1156,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (focus: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working" data-tone="active"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}<th class="t tk"><div class="tkrow">${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working" data-tone="active"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}</div></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';

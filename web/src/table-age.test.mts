@@ -54,8 +54,8 @@ describe('rows of 99 days and older', () => {
 
   it('shows old in both age cells, with the real age in the tooltip', () => {
     const r = rowOf(cards, 2)
-    expect(createdCell(r, NOW)).toMatch(/^<td class="t cage age-stuck" title="created 400d ago \([^"]*">old<\/td>$/)
-    expect(ageCell(r, touched, NOW)).toMatch(/title="last real touch 400d ago \([^"]*">old<\/td>$/)
+    expect(createdCell(r, NOW)).toMatch(/^<span class="cage age-stuck" title="created 400d ago \([^"]*">old<\/span>$/)
+    expect(ageCell(r, touched, NOW)).toMatch(/title="last real touch 400d ago \([^"]*">old<\/span>$/)
   })
 
   it('shows the real age of an old event in the history', () => {
@@ -123,7 +123,7 @@ describe('ageCell', () => {
   it('shows the age in its heat class and a tooltip', () => {
     const r = rowOf([issue(R, 1, 'In Progress')], 1)
     const at = (ms: number) => ageCell(r, {[`${R}#1`]: s(NOW - ms)}, NOW)
-    expect(at(2 * MIN)).toMatch(/^<td class="t age age-fresh clickable" title="last real touch 2m ago[^"]*">2m<\/td>$/)
+    expect(at(2 * MIN)).toMatch(/^<span class="age age-fresh clickable" title="last real touch 2m ago[^"]*">2m<\/span>$/)
     expect(at(20 * MIN)).toContain('age-warm')
     expect(at(HOUR)).toContain('age-slow')
     expect(at(3 * HOUR)).toMatch(/age-stuck[^>]*>3h</)
@@ -132,12 +132,12 @@ describe('ageCell', () => {
   it('shows a check mark on a done row, in a muted color', () => {
     const r = rowOf([issue(R, 2, 'Done', {state: 'CLOSED', closed: new Date(NOW - DAY).toISOString()})], 2)
     expect(r.done).toBe(true)
-    expect(ageCell(r, {[`${R}#2`]: s(NOW - MIN)}, NOW)).toBe('<td class="t age age-done" title="done">\u2713</td>')
+    expect(ageCell(r, {[`${R}#2`]: s(NOW - MIN)}, NOW)).toBe('<span class="age age-done" title="done">\u2713</span>')
   })
 
   it('shows - when no touch is known', () => {
     const r = rowOf([issue(R, 3, 'In Progress')], 3)
-    expect(ageCell(r, {}, NOW)).toMatch(/class="t age age-none clickable"[^>]*>-</)
+    expect(ageCell(r, {}, NOW)).toMatch(/class="age age-none clickable"[^>]*>-</)
     expect(ageCell(r, null, NOW)).toContain('loading')
   })
 })
@@ -147,17 +147,17 @@ describe('the stopwatch column in the table', () => {
     const b = board([issue(R, 1, 'In Progress'), issue(R, 2, 'Backlog')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW}), undefined, null, {[`${R}#1`]: s(NOW - 40 * MIN)}, NOW)
     // a sort head since #717: its tooltip says the sort, then AGE_TIP
-    expect(h).toMatch(/<th class="t age sortable" data-sort="age" title="sort by [^"]*">\u23f1<\/th>/)
-    expect(h).toContain(`. ${AGE_TIP}">\u23f1</th>`)
-    expect(h.match(/<td class="t age /g)).toHaveLength(2)
-    expect(h).toMatch(/<td class="t id mono">.*?<\/td><td class="t cage [^>]*>[^<]*<\/td><td class="t age age-slow clickable"[^>]*>40m<\/td><td class="t wk">/)
+    expect(h).toMatch(/<span class="age sortable" data-sort="age" title="sort by [^"]*">\u23f1<\/span>/)
+    expect(h).toContain(`. ${AGE_TIP}">\u23f1</span>`)
+    expect(h.match(/<span class="age age-/g)).toHaveLength(2)
+    expect(h).toMatch(/<td class="t tk"><div class="tkrow"><span class="id mono">.*?<\/span><span class="cage [^>]*>[^<]*<\/span><span class="age age-slow clickable"[^>]*>40m<\/span><span class="wk">/)
   })
 
   it('makes the lane and note rows span the new column too', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const t = buildTable([b], 'all', true, {now: NOW})
     const h = tableHtml(t)
-    expect(h).toContain(`<td colspan="${t.columns.length + 5}">`)   // + ID, hourglass (#812), stopwatch, worker, title
+    expect(h).toContain(`<td colspan="${t.columns.length + 2}">`)   // + the ticket column (#962), title
   })
 })
 
@@ -263,8 +263,8 @@ describe('createdCell', () => {
       const r = rowOf([issue(R, 1, 'In Progress', made(ms))], 1)
       expect(r.created).toBe(NOW - ms)
       const c = createdCell(r, NOW)
-      expect(c, txt).toContain(`<td class="t cage age-${heat}" `)
-      expect(c).toContain(`>${txt}</td>`)
+      expect(c, txt).toContain(`<span class="cage age-${heat}" `)
+      expect(c).toContain(`>${txt}</span>`)
       expect(heatOf(ms)).toBe(heat)
     }
   })
@@ -277,19 +277,19 @@ describe('createdCell', () => {
 
   it('shows - when the creation time is not known', () => {
     const r = rowOf([issue(R, 1, 'In Progress')], 1)
-    for (const created of [0, NaN, -1]) expect(createdCell({...r, created}, NOW)).toBe('<td class="t cage age-none" title="creation time not known">-</td>')
+    for (const created of [0, NaN, -1]) expect(createdCell({...r, created}, NOW)).toBe('<span class="cage age-none" title="creation time not known">-</span>')
   })
 
   it('shows a check mark on a done row, as the stopwatch does', () => {
     const r = rowOf([issue(R, 2, 'Done', {state: 'CLOSED', closed: new Date(NOW - DAY).toISOString(), ...made(3 * DAY)})], 2)
     expect(r.done).toBe(true)
-    expect(createdCell(r, NOW)).toBe('<td class="t cage age-done" title="done">\u2713</td>')
+    expect(createdCell(r, NOW)).toBe('<span class="cage age-done" title="done">\u2713</span>')
   })
 
   it('shows <1m for a creation time in the future, not a negative age', () => {
     const r = rowOf([issue(R, 1, 'In Progress')], 1)
-    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('class="t cage age-fresh"')
-    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('>&lt;1m</td>')
+    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('class="cage age-fresh"')
+    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('>&lt;1m</span>')
   })
 })
 
@@ -297,23 +297,23 @@ describe('the hourglass column in the table', () => {
   it('has an hourglass head that sorts by created, right before the stopwatch head', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'age'}), undefined, null, {}, NOW)
-    expect(h).toMatch(/<th class="t cage sortable" data-sort="created" title="sort by [^"]*">\u23f3<\/th><th class="t age sortable/)
-    expect(h).toContain(`. ${CREATED_TIP}">\u23f3</th>`)
+    expect(h).toMatch(/<span class="cage sortable" data-sort="created" title="sort by [^"]*">\u23f3<\/span><span class="age sortable/)
+    expect(h).toContain(`. ${CREATED_TIP}">\u23f3</span>`)
   })
 
   it('marks the hourglass head as the sort when the table sorts by created', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const on = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'created'}), undefined, null, {}, NOW)
-    expect(on).toContain('<th class="t cage sortable on" data-sort="created"')
+    expect(on).toContain('<span class="cage sortable on" data-sort="created"')
     const rev = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'created', rev: true}), undefined, null, {}, NOW)
-    expect(rev).toContain('<th class="t cage sortable on rev" data-sort="created"')
+    expect(rev).toContain('<span class="cage sortable on rev" data-sort="created"')
   })
 
   it('puts one hourglass cell per row between the ID and the stopwatch cells', () => {
     const b = board([issue(R, 1, 'In Progress', {created: new Date(NOW - 3 * DAY).toISOString()}), issue(R, 2, 'Backlog')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW}), undefined, null, {[`${R}#1`]: s(NOW - 40 * MIN)}, NOW)
-    expect(h.match(/<td class="t cage /g)).toHaveLength(2)
-    expect(h).toMatch(/<td class="t id mono">[^]*?<\/td><td class="t cage age-stuck"[^>]*>3d<\/td><td class="t age age-slow clickable"/)
+    expect(h.match(/<span class="cage age-/g)).toHaveLength(2)
+    expect(h).toMatch(/<span class="id mono">[^]*?<\/span><span class="cage age-stuck"[^>]*>3d<\/span><span class="age age-slow clickable"/)
   })
 
   it('a click on the hourglass head sorts by created, and a second click reverses it', () => {

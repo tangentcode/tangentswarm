@@ -30,8 +30,16 @@ move an issue card.
   - `merged` (the merged-PRs chart, below)
   - `merge-queue` (the Merge Queue modal, below)
   - `why?refs=owner/repo#n,...` (why a Table row waits, below)
-- The header shows the server time, one load number (the 1-minute load average) and a
-  sparkline of the past hour next to it (tangentswarm #854, `src/load-spark.ts`). The dashed
+- The top of the page has three rows (tangentswarm #962, `src/shell.ts`), the same in every view:
+  - The app bar: the title, the account limits, the server time and Log out at the far right.
+  - The header, on one row: the display dropdown (`src/view-menu.ts`: Table, Boards or Windows), the
+    Events toggle, the Merge Queue button and its status, the search box (Table view only), and the
+    load. With no hash in the URL the page opens on Windows; each view has its own hash
+    (`#table`, `#boards`, `#windows`). On a phone the header wraps.
+  - The status line: the full CI and the held launches at the left; the active workers and, in the
+    Table view, the number of shown tickets at the right.
+- The load is one number (the 1-minute load average) and a sparkline of the past hour next to it
+  (tangentswarm #854, `src/server-load.ts`, `src/load-spark.ts`). The dashed
   line is the load that holds worker starts: `SWARM_P6_LOAD_PER_CPU` (default 1.5) per CPU.
   The number is red at or over it. The tooltip gives the range of the hour and the limit.
   `server/load-history.mts` takes one sample a minute, also with no page open, and keeps one
@@ -152,7 +160,7 @@ move an issue card.
     Done column at the right end. The time is the close or merge time, else the last move of
     the card.
   - On the left of each row is a matrix of narrow columns, one per board column, with the
-    labels at an angle. The columns are the shared columns of the loaded boards
+    labels at an angle. The background of a label is a band with the same angle (#962). The columns are the shared columns of the loaded boards
     (`board-lanes.ts`), kept to the ones the shown boards have or a square uses. A column that
     the board of a row does not have is hatched on that row.
   - The issue has a square in its column. Each PR that closes the issue has a
@@ -165,14 +173,16 @@ move an issue card.
     no issue, and "issue not shown" when its issues are not in the table.
   - The color of a square or diamond comes from its column (tangentswarm #782, #843): gold for
     Triage, Discuss, Needs Input and Human Review. The legend lists every color.
-  - The ID column (tangentswarm #638) names each row by the short tag of its board and its
+  - The ticket column (tangentswarm #962) is one column with four parts: the ID, the hourglass, the
+    stopwatch and the worker icon. Each part has its own sort head.
+  - The ID (tangentswarm #638) names each row by the short tag of its board and its
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
     A repo can have its own prefix (tangentswarm #770): `tangentcode/minbot` rows are `mb-5`,
     `mb-8`, while the other repos of Project 6 keep `meth-`. The prefixes are `[web] repo_prefixes`
     in the config, keyed `"owner/repo"`. The sort, the search and the
     row popover use the same ID. The board label on the Boards grid does not change.
-  - The stopwatch column (tangentswarm #664) is a narrow column after the ID. It shows the time
+  - The stopwatch (tangentswarm #664) is after the ID and the hourglass. It shows the time
     since the last real touch of the issue or of a linked PR, at most 3 characters (`<1m`,
     `12m`, `5h`, `3d`), in a flow heat color: green up to 5m, yellow up to 30m, orange under
     2h, red from 2h. A done row shows a muted check mark, and a row with no known touch shows
@@ -188,13 +198,13 @@ move an issue card.
     and bot progress (check runs, workflow runs, statuses). An event row is given to an issue
     or PR only by its repo and its number; a row with no repo counts for none. The page reads
     the times again every 30 s and updates the age cells in place.
-  - The hourglass column (tangentswarm #812) is directly left of the stopwatch. It shows the
+  - The hourglass (tangentswarm #812) is directly left of the stopwatch. It shows the
     age of the ticket: the time since its card was created (`created`, the GitHub
     `createdAt`), in the same format and heat colors as the stopwatch. A done row shows a
     muted check mark, and a row with no known creation time shows `-`. The tooltip gives the
     age and the creation time. A click on its head sorts by Created (newest first), and a
     second click reverses the order. The cells update in place with the stopwatch cells.
-  - Both age columns show `old` from 99 days (#932). The tooltip still gives the real number of
+  - Both ages show `old` from 99 days (#932). The tooltip still gives the real number of
     days. The sorts use the real times, not the text, so two `old` rows sort by their true age.
   - A click on a stopwatch cell opens the event history of the row: the events of the issue
     and its linked PRs (and the Status moves of their board items), newest first, from
@@ -245,6 +255,8 @@ move an issue card.
     filters normally hide show dimmed. The column focus is not stored.
   - A column with no item is left out by default (tangentswarm #665). The "Show empty
     columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
+    "Show interactive windows", "Show empty columns" and Swimlanes are small icons (#962); the
+    tooltip of each says what it does.
   - Interactive windows have no row by default (tangentswarm #919). The "Show interactive
     windows" toggle, next to "Show empty columns", shows them as rows (see "Interactive
     sessions" below).
@@ -420,7 +432,7 @@ move an issue card.
   This page itself still serves only `GET`/`HEAD`.
 - The events panel (`src/swarm-events.ts`, tangentswarm #508) is the `<swarm-events>` web
   component, a port of the `swarm-events` terminal view (`tangentswarm/events_view.py`, window 1
-  of the tmux session). The Events button in the header opens it as a split view at the bottom
+  of the tmux session). The Events icon in the header opens it as a split view at the bottom
   of the page (drag its top edge to resize). Its Pop out button opens it alone in a pop-up
   window (`?panel=events`). It has one screen:
   - One row per swarm event of today (the ET day of the events DB, whatever the display time zone), newest at the bottom, with the same merged rows
@@ -448,7 +460,7 @@ move an issue card.
     box cleared by a click the list does not follow until the user sets the box again.
   - There is no Agents view (#553). It showed one row per tmux pane, which the Windows tab
     shows already. The host load is at the top of the page. The start capacity is in the
-    header of the Windows tab (below).
+    line above the windows (below).
 
   Key while the panel has focus: `s` bot noise. The panel uses the page's WebSocket and
   polls `/status/api/events` while the socket is down. The server gets the data from
@@ -456,30 +468,31 @@ move an issue card.
   server starts the feed when a page asks for its data, and stops it 60 s after the last page
   stopped asking. The events line holds the newest 200 events and the newest 200
   noise ones, so bot noise never pushes an event on the work out of the list.
-- The header of the Windows tab shows the start capacity (`src/capacity.ts`): how many more
+- The line above the windows in the Windows view shows the start capacity (`src/capacity.ts`): how many more
   workers the swarm can start now, or why it can start none (the CPU load, the worker memory
   or the cap on running Claudes). `dump_status.py` reads it with `livestate.capacity` and puts
   it in `/status/api/windows` as `capacity: {free, why}`. When the host state cannot be read,
   the line says "unknown".
-- The launcher status (tangentswarm #904, `src/launch-status.ts`) is on the top line in every view,
-  next to the Merge Queue indicator. It says if the launcher can start a worker from Backlog now:
-  `launcher: 3 free`, or `launcher: none free: load 6.1 on 4 cores (holds at 6.0)`. Its tooltip has
+- The launcher status (tangentswarm #904, `src/launch-status.ts`) is at the right of the
+  status line in every view (#962). It is the number of active workers and their cap, green when the
+  launcher can start a worker from Backlog now, else red with a short reason: `7/10 active`, or
+  `7/10 active (load-limited)`. Its tooltip has the full reason, the number of free starts,
   the live workers and their cap, the queued launches, and the load and its limit. This is the gate
-  of the launcher (`p6cap.headroom`), not the capacity line above. When launches are held, a line
-  below the header lists them by reason: the gate, or a backoff with the time it ends in the
-  display time zone. With none held, that line is hidden. The data is `launcher` of
+  of the launcher (`p6cap.headroom`), not the capacity line above. When launches are held, the
+  status line lists them by reason at the left: the gate, or a backoff with the time it ends in the
+  display time zone. The data is `launcher` of
   `/status/api/windows`: `{headroom, held, error}` (`tangentswarm/launchstatus.py`). It reads
   `tslaunch-held.json`, and what is still in the old `p6launch-held.json` (#905). When the headroom or
   the held queue cannot be read, the indicator says "unknown".
-- The full CI (tangentswarm #918, `src/full-ci.ts`) is on the top line in every view, after the
-  launcher status: the result of the last hourly full CI run of `main`, its commit and the time it
+- The full CI (tangentswarm #918, `src/full-ci.ts`) is at the left of the status line in
+  every view: the result of the last hourly full CI run of `main`, its commit and the time it
   ended, for example `full CI: pass fd4117c2 Dec 29, 12:19 AM ET`. A red run names its red suites. A
   click shows a line below the header with the commit, each suite with its result and time, the
   error and the path of the log. The hourly run tests `main` only when it has new merges, so the
   result can be some hours old. The data is `full_ci` of `/status/api/windows`
   (`tangentswarm/fullci.py`), read from the record of the runner (`[web] full_ci_run`). With no record
   nothing is shown; a record that cannot be read shows as "unknown".
-- `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
+- `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
 ### Login
@@ -499,7 +512,7 @@ it serves the page, `/status/api/` and the WebSocket upgrade.
 - A page request with no good cookie goes to `/site-login?goal=<the address>` and comes back
   after the login. `/status/api/` answers a plain 401, and the open page then goes to the
   login page itself (`src/site-login.ts`).
-- "Log out" in the page header (`POST /site-logout`) deletes the cookie of that browser.
+- "Log out" in the app bar (`POST /site-logout`) deletes the cookie of that browser.
 - The server keeps no session list. The cookie holds its issue time, its end time and an
   HMAC-SHA256 signature. The key of the signature comes from the secret file and the PIN
   file. To end every session at once, set a new PIN or delete the secret file.
@@ -658,6 +671,7 @@ and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popu
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
 and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Merging" column, #690; a board whose option is still named "Staging" shows that name, #795).
+`web/src/view-menu.test.mts` tests the display dropdown and the page around it, and `web/src/server-load.test.mts` the load (#962).
 `web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `web/src/markdown.test.mts` tests the Markdown of the transcript messages and its safety (#949).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_launchstatus.py` tests the launcher status (#904). `pytest tests/test_usage_push.py` tests the Grok push and the
@@ -667,7 +681,7 @@ Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests
 
 ## Merge Queue modal (tangentswarm #781)
 
-The **Merge Queue** button on the top line, right after **Events**, and its status icon
+The **Merge Queue** icon in the header, right after **Events**, and its status icon
 (tangentswarm #779, `src/merge-queue.ts`) open a modal (`src/merge-queue-modal.ts`):
 
 - One tab across the top for each board that runs a Merging place. The tab shows the PR in

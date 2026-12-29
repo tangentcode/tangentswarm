@@ -1,12 +1,13 @@
 import './style.css';
 import './server-clock.ts';
+import './server-load.ts';
 import './usage-strip.ts';
 import './merged-chart.ts';
 import './swarm-events.ts';
 import { SHELL_HTML } from './shell.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
 import { fmtDayTime, fmtStamp, fmtTime, onDisplayTz } from './display-tz.ts';
-import { agentsLine, capacityLine } from './capacity.ts';
+import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
@@ -28,6 +29,7 @@ import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { fromLegacy, nextTab, pickTab, toggleState, transcriptQuery } from './view-tabs.ts';
 import { markdownHtml } from './markdown.ts';
 import { clickFilter } from './hist-timeline.ts';
+import { wireViewMenu } from './view-menu.ts';
 import { wireTableHelp } from './table-help.ts';
 import { wireLongPress } from './long-press.ts';
 import { wireColHover } from './col-hover.ts';
@@ -173,7 +175,6 @@ function render(data) {
   const cap = capacityLine(data.capacity);
   capacityEl.textContent = cap.text;
   capacityEl.className = `capacity ${cap.cls}`;
-  agentsActiveEl.textContent = agentsLine(data.capacity);   // the Table view status line (#663)
   updatedEl.textContent = `tmux session ${data.session} · updated ${fmtTime(data.generated_at * 1000)}`;
 
   let windows = [...(data.windows || [])];
@@ -273,9 +274,10 @@ async function refreshLimits() {
   }
 }
 
-// ---- server time and load (header, upper right) -----------------------------------------
+// ---- server time (app bar) and load (header) -----------------------------------------
 const UPTIME_API = '/status/api/uptime';
 const uptimeEl = document.querySelector('#uptime');
+const loadEl = document.querySelector('#load');
 
 // Drop an answer that is older than the one on screen (an HTTP answer can arrive after a
 // newer push). key: the topic, for a pane its id.
@@ -290,6 +292,7 @@ function isNewer(key, data) {
 
 function showUptime(data) {
   uptimeEl.update(data);
+  loadEl.update(data);
 }
 
 async function refreshUptime() {
@@ -556,16 +559,15 @@ mqStatusEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key =
 setInterval(() => { if (!document.hidden) paintMq(); }, MQ_TICK_MS);
 
 // ---- the launcher: the start headroom and the held launches (#904) ----------------------------
-const launchStatusEl = document.querySelector('#launch-status');
 const launchHeldEl = document.querySelector('#launch-held');
 let heldDrawn = '';
 
 function paintLaunch() {
-  const s = launchIndicator(last && last.launcher);
-  launchStatusEl.hidden = !s;
-  launchStatusEl.className = `launch-status ${s ? s.cls : ''}`;
-  launchStatusEl.textContent = s ? s.text : '';
-  launchStatusEl.title = s ? s.title : '';
+  const s = launchIndicator(last && last.launcher, last && last.capacity);
+  agentsActiveEl.hidden = !s;
+  agentsActiveEl.className = `launch-status ${s ? s.cls : ''}`;
+  agentsActiveEl.textContent = s ? s.text : '';
+  agentsActiveEl.title = s ? s.title : '';
   const html = heldHtml(last && last.launcher);
   if (heldDrawn !== html) launchHeldEl.innerHTML = heldDrawn = html;   // else a tooltip or a focus stays
   launchHeldEl.hidden = !html;
@@ -801,12 +803,9 @@ const tableEl = document.querySelector('#table-view');   // the Table view (#629
 // The hovered column: its head and its cells are marked, and marked again after each draw (#777).
 const colHover = wireColHover(tableEl);
 // tangentswarm #663: in the Table view the board tabs and the tools move into the table head
-// (bar-place.ts). The "<N>/<M> active" line shows only there.
+// (bar-place.ts).
 const barItems = { bar: document.querySelector('.boards-bar'), tabs: boardTabsEl, tools: document.querySelector('#boards-tools'), table: tableEl };
-function placeBarItems(inTable) {
-  placeBar(barItems, inTable);
-  agentsActiveEl.hidden = !inTable;
-}
+const placeBarItems = (inTable) => placeBar(barItems, inTable);
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631), empty columns (#665)
@@ -819,6 +818,7 @@ const showInteractiveWrapEl = document.querySelector('#show-interactive-wrap');
 const tableSearchEl = document.querySelector('#table-search');
 // The "?" button at the far right of the boards bar: the help key of the Table view (#657).
 const tableHelp = wireTableHelp(app);
+const viewMenu = wireViewMenu(app, (v) => showView(v));   // the display dropdown (#962)
 let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
 let tableSolo: string[] = [];   // the soloed columns (#666, #882): only in memory, like the search
 // The row popover (#638): the key of the open row and the page x of the click. It is drawn again
@@ -936,13 +936,13 @@ function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
 function tickAges() {
   if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
   const now = Date.now();
-  for (const td of tableEl.querySelectorAll('tr[data-key] > td.age')) {
-    const r = rowByKey(lastTable, td.parentElement.dataset.key);
-    if (r) td.outerHTML = ageCell(r, touched, now);
+  for (const el of tableEl.querySelectorAll('tr[data-key] .tkrow > .age')) {
+    const r = rowByKey(lastTable, el.closest('tr').dataset.key);
+    if (r) el.outerHTML = ageCell(r, touched, now);
   }
-  for (const td of tableEl.querySelectorAll('tr[data-key] > td.cage')) {   // the hourglass (#812)
-    const r = rowByKey(lastTable, td.parentElement.dataset.key);
-    if (r) td.outerHTML = createdCell(r, now);
+  for (const el of tableEl.querySelectorAll('tr[data-key] .tkrow > .cage')) {   // the hourglass (#812)
+    const r = rowByKey(lastTable, el.closest('tr').dataset.key);
+    if (r) el.outerHTML = createdCell(r, now);
   }
 }
 setInterval(() => {
@@ -1022,7 +1022,6 @@ window.addEventListener('storage', (e) => {
   tableOpts = readTableOpts(tableStore);
   renderBoards();
 });
-const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
 // The picked boards (board-pick.ts, #637): 'all' or a list of board keys. One selection for the
@@ -1194,7 +1193,7 @@ function renderBoards() {
     if (!document.hidden) whyCache.prefetch(t.groups.flatMap((g) => g.rows.map(whyKey)));
     drawPop();
     // Only the number of rows shown (#633, #663), so the line stays short. The load time is the
-    // tip. "<N>/<M> active" is #agents-active, set from the windows snapshot.
+    // tip. "<N>/<M> active" is #agents-active before it (paintLaunch).
     boardsStatusEl.textContent = `${t.shown} shown${paused}`;
     boardsStatusEl.title = loaded;
     return;
@@ -1264,7 +1263,7 @@ function showView(v) {
   if (boards) boardsMode = v;
   viewBoardsEl.hidden = !boards;
   viewWindowsEl.hidden = boards;
-  windowsMetaEl.hidden = boards;
+  boardsStatusEl.hidden = !boards;   // on the status line, which every view has (#962)
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
@@ -1273,7 +1272,7 @@ function showView(v) {
   petriWrapEl.hidden = v !== 'boards';
   if (v !== 'table') { closePop(); closeHist(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
-  for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
+  viewMenu.setView(v);
   const hash = viewHash(v);
   if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);
   if (boards && boardsData) renderBoards();
@@ -1282,10 +1281,6 @@ function showView(v) {
   wsSendBoards();
 }
 
-document.querySelector('.views').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-view]');
-  if (b) showView(b.dataset.view);
-});
 boardTabsEl.addEventListener('click', (e) => {
   const b = e.target.closest('[data-board-tab]');
   if (!b || !boardsData) return;
@@ -1317,12 +1312,12 @@ tableEl.addEventListener('click', (e) => {
   // a Ctrl-click or Cmd-click solos the label, or ends the solo. Both are stored, like the hidden columns.
   const pill = e.target.closest('[data-label]');
   if (pill) { setTableOpts(e.ctrlKey || e.metaKey ? soloLabel(tableOpts, pill.dataset.label) : clickLabel(tableOpts, pill.dataset.label)); return; }
-  const head = e.target.closest('th[data-sort]');
+  const head = e.target.closest('thead [data-sort]');
   if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
   if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-key]');
   if (!tr || tr.classList.contains('session')) return;   // an interactive session (#895) has no popover and no events
-  if (e.target.closest('td.age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
+  if (e.target.closest('.tkrow > .age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
   const popRow = tablePop && lastTable ? rowByKey(lastTable, tablePop.key) : null;
   if (popRow) whyCache.load(whyKey(popRow));   // a row that waits (#788): read why, unless fresh
@@ -1363,7 +1358,7 @@ document.addEventListener('keydown', (e) => {
 // sees their state before their own Escape listeners close them.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !tableSolo.length || boardsMode !== 'table') return;
-  if (tablePop || hist.key || view || tableHelp.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
+  if (tablePop || hist.key || view || tableHelp.isOpen || viewMenu.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
   tableSolo = [];
   renderBoards();
 }, true);
@@ -1395,7 +1390,7 @@ petriEl.addEventListener('change', () => {
 showEmptyEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked }));
 showInteractiveEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showInteractive: showInteractiveEl.checked }));
 document.querySelector('#boards-reload').addEventListener('click', () => loadBoards(true));
-showView(startView(location.hash));   // no hash: the Table (#655)
+showView(startView(location.hash));   // no hash: Windows (#962)
 
 // ---- events panel (#508): <swarm-events> in a split view at the bottom, or in its own window ----
 // It shares this page's socket (the link below). ?panel=events is the pop-up: only the panel.
@@ -1425,7 +1420,7 @@ function openEvents() {
   }
   document.body.classList.add('events-open');
   fitBoards(boardsEl, eventsDockEl);
-  eventsToggleEl.classList.add('on');
+  eventsToggleEl.setAttribute('aria-pressed', 'true');
   if (!eventsOnly) storeEvents('open');
 }
 
@@ -1437,7 +1432,7 @@ function closeEvents() {
   eventsDockEl.hidden = true;
   document.body.classList.remove('events-open');
   fitBoards(boardsEl, eventsDockEl);
-  eventsToggleEl.classList.remove('on');
+  eventsToggleEl.setAttribute('aria-pressed', 'false');
   storeEvents('');
 }
 
@@ -1492,5 +1487,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#launch-held', '#full-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#app-bar', '#merged-chart', 'header', '#status-line', '#full-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();

@@ -102,13 +102,13 @@ describe('the age sort', () => {
 describe('the sortable heads', () => {
   it('draws the stopwatch and worker heads as sort heads, with the arrow on the sorted one', () => {
     const h = tableHtml(buildTable([board(cards)], 'all', false, {now: NOW}))
-    expect(h).toMatch(/<th class="t age sortable" data-sort="age" title="sort by [^"]*shortest first[^"]*">\u23f1<\/th>/)
-    expect(h).toMatch(/<th class="t wk sortable" data-sort="worker" title="sort by worker state \(working first[^"]*">.*?class="wicon w-working" data-tone="active".*?<\/th>/)
+    expect(h).toMatch(/<span class="age sortable" data-sort="age" title="sort by [^"]*shortest first[^"]*">\u23f1<\/span>/)
+    expect(h).toMatch(/<span class="wk sortable" data-sort="worker" title="sort by worker state \(working first[^"]*">.*?class="wicon w-working" data-tone="active".*?<\/span><\/span>/)
     const on = tableHtml(buildTable([board(cards)], 'all', false, {now: NOW, sort: 'worker', rev: true}))
-    expect(on).toMatch(/<th class="t wk sortable on rev" data-sort="worker"/)
-    expect(on).toMatch(/<th class="t age sortable" data-sort="age"/)
+    expect(on).toMatch(/<span class="wk sortable on rev" data-sort="worker"/)
+    expect(on).toMatch(/<span class="age sortable" data-sort="age"/)
     const age = tableHtml(buildTable([board(cards)], 'all', false, {now: NOW, sort: 'age'}))
-    expect(age).toMatch(/<th class="t age sortable on" data-sort="age"/)
+    expect(age).toMatch(/<span class="age sortable on" data-sort="age"/)
   })
 
   it('a click sorts by the head, a second click reverses it', () => {

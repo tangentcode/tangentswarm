@@ -4,48 +4,48 @@
 import { LOGOUT_PATH } from './site-login.ts';
 import { TABLE_HELP_HTML } from './table-help.ts';
 import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
+import { ICONS } from './head-icons.ts';
+import { VIEW_MENU_HTML } from './view-menu.ts';
 // The Table view's own controls (Done window, Sort by) are in the head of the table, not in the
 // boards bar (tangentswarm #633): table-view.ts draws them.
-// tangentswarm #663: the top bar is the usage strip, then the title, the view tabs, the server
-// load and Log out at the far right. In the Table view the board tabs and #boards-tools move from
-// the boards bar into the table head (main.ts, placeBarItems), and the bar is hidden.
-// tangentswarm #779: Merge Queue, right after Events, opens the tmux window of the local Merge
-// Queue / Merging runner; #mq-status next to it says what the runner does (merge-queue.ts).
-// tangentswarm #904: #launch-status says if the launcher can start a worker now, and #launch-held,
-// the line below the header, shows the held launches (hidden when none is held; launch-status.ts).
-// tangentswarm #918: #full-ci says how the last hourly full CI run of main ended. A click shows its
-// suites and their times in #full-ci-detail, the line below the header (full-ci.ts).
+// tangentswarm #962: three rows. The app bar has the title, the usage strip, the server time and Log
+// out. The header has the display dropdown (view-menu.ts), the Events toggle, the Merge Queue button
+// with #mq-status (what the local Merging runner does, #779), the search box and the server load.
+// The status line has the last hourly full CI run of main (#918, full-ci.ts) and the held launches
+// (#904, launch-status.ts) at the left, and at the right the active workers, in the color of the
+// launcher headroom, and #boards-status (the number of shown tickets).
+// In the Table view the board tabs and #boards-tools move from the boards bar into the table head
+// (#663, main.ts, placeBarItems), and the bar is hidden.
+
+// A toggle as a small icon (#962). It stays a checkbox: the text is for a screen reader only, and
+// the tooltip says what the toggle does.
+const iconToggle = (id: string, icon: string, name: string, tip: string): string =>
+  `<label class="itoggle" id="${id}-wrap" title="${name}. ${tip}" hidden><input type="checkbox" id="${id}" class="vh" />${icon}<span class="vh">${name}</span></label>`;
 
 export const SHELL_HTML = `
-  <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
+  <div id="app-bar" class="app-bar">
+    <h1>tangentswarm</h1>
+    <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
+    <server-clock id="uptime" class="uptime small"></server-clock>
+    <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
+  </div>
   <merged-chart id="merged-chart" class="merged-chart"></merged-chart>
   <header>
-    <div class="title-row">
-      <h1>tangentswarm</h1>
-      <nav class="views">
-        <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
-        <button type="button" class="vtab" data-view="boards">Boards</button>
-        <button type="button" class="vtab" data-view="windows">Windows</button>
-        <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
-        <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
-        <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Merging runner (its tmux window)">Merge Queue</button>
-        <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
-        <span id="launch-status" class="launch-status" hidden></span>
-        <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>
-      </nav>
-    </div>
-    <div class="meta" id="windows-meta">
-      <span id="counts"></span>
-      <span id="capacity" class="capacity" title="how many more workers the swarm can start now"></span>
-      <span id="updated" class="muted"></span>
-      <label class="toggle"><input type="checkbox" id="only-claude" /> Claude windows only</label>
-    </div>
-    <div class="head-end">
-      <server-clock id="uptime" class="uptime small"></server-clock>
-      <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
-    </div>
+    ${VIEW_MENU_HTML}
+    <button type="button" class="ibtn" id="events-toggle" aria-label="Events" aria-pressed="false" title="Events: the swarm events (split view)">${ICONS.events}</button>
+    <button type="button" class="ibtn" id="mq-open" aria-label="Merge Queue" title="Merge Queue: the live screen of the local Merge Queue / Merging runner (its tmux window)">${ICONS.mergeQueue}</button>
+    <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
+    <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
+    <server-load id="load" class="load small"></server-load>
   </header>
-  <div id="launch-held" class="launch-held" hidden></div>
+  <div id="status-line" class="status-line">
+    <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>
+    <div id="launch-held" class="launch-held" hidden></div>
+    <div class="status-end">
+      <span id="agents-active" class="launch-status" hidden></span>
+      <span id="boards-status" class="muted" hidden></span>
+    </div>
+  </div>
   <div id="full-ci-detail" class="full-ci-detail" hidden></div>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
@@ -53,12 +53,10 @@ export const SHELL_HTML = `
       <div id="board-tabs" class="board-tabs"></div>
       <div id="boards-tools" class="boards-tools">
         <label class="toggle" id="petri-wrap" title="On: each board is drawn as the methodology Petri net, each card a chip beside its place (#371). Off: the column grid." hidden><input type="checkbox" id="petri" /> Petri net</label>
-        <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
-        <label class="toggle" id="show-empty-wrap" title="On: the Table shows all columns. Off: it leaves out the columns with no item." hidden><input type="checkbox" id="show-empty" /> Show empty columns</label>
-        <label class="toggle" id="show-interactive-wrap" title="Interactive windows are tmux sessions someone drives by hand, not tied to a ticket or PR, and usually long-running. On: the Table shows them as rows. Off: it leaves them out." hidden><input type="checkbox" id="show-interactive" /> Show interactive windows</label>
+        ${iconToggle('show-interactive', ICONS.interactive, 'Show interactive windows', 'Interactive windows are tmux sessions someone drives by hand, not tied to a ticket or PR, and usually long-running. On: the Table shows them as rows. Off: it leaves them out.')}
+        ${iconToggle('show-empty', ICONS.emptyColumns, 'Show empty columns', 'On: the Table shows all columns. Off: it leaves out the columns with no item.')}
+        ${iconToggle('swimlanes', ICONS.swimlanes, 'Swimlanes', 'On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board.')}
         <button type="button" id="boards-reload" class="btn icon-btn" title="Reload the boards" aria-label="Reload the boards">&#x21bb;</button>
-        <span id="boards-status" class="muted small"></span>
-        <span id="agents-active" class="muted small" title="the counted Claudes of the swarm and their cap" hidden></span>
         ${TABLE_HELP_HTML}
       </div>
     </div>
@@ -68,6 +66,12 @@ export const SHELL_HTML = `
   </section>
   <div class="layout" id="view-windows">
   <section class="panel">
+  <div class="meta" id="windows-meta">
+    <span id="counts"></span>
+    <span id="capacity" class="capacity" title="how many more workers the swarm can start now"></span>
+    <span id="updated" class="muted"></span>
+    <label class="toggle"><input type="checkbox" id="only-claude" /> Claude windows only</label>
+  </div>
   <div class="table-wrap">
     <table>
       <thead>

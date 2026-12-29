@@ -70,7 +70,7 @@ describe('the page', () => {
   it('has the detail line below the header, hidden until a click', () => {
     const app = document.createElement('div')
     app.innerHTML = SHELL_HTML
-    expect(app.querySelector('header .views #full-ci')!.getAttribute('aria-controls')).toBe('full-ci-detail')
+    expect(app.querySelector('header + #status-line #full-ci')!.getAttribute('aria-controls')).toBe('full-ci-detail')
     expect((app.querySelector('header ~ #full-ci-detail') as HTMLElement).hidden).toBe(true)
   })
 
