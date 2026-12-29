@@ -15,6 +15,7 @@ import { WINDOW_PREFIX } from '../server/worker-index.mts';
 import { effectiveStatus } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
+import { heldHtml, launchIndicator } from './launch-status.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -208,6 +209,7 @@ function showWindows(data) {
   errorEl.hidden = true;
   render(data);
   mqChanged();
+  paintLaunch();
 }
 
 async function refresh() {
@@ -549,6 +551,22 @@ mqOpenEl.addEventListener('click', openMq);
 mqStatusEl.addEventListener('click', openMq);
 mqStatusEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openMq(); } });
 setInterval(() => { if (!document.hidden) paintMq(); }, MQ_TICK_MS);
+
+// ---- the launcher: the start headroom and the held launches (#904) ----------------------------
+const launchStatusEl = document.querySelector('#launch-status');
+const launchHeldEl = document.querySelector('#launch-held');
+let heldDrawn = '';
+
+function paintLaunch() {
+  const s = launchIndicator(last && last.launcher);
+  launchStatusEl.hidden = !s;
+  launchStatusEl.className = `launch-status ${s ? s.cls : ''}`;
+  launchStatusEl.textContent = s ? s.text : '';
+  launchStatusEl.title = s ? s.title : '';
+  const html = heldHtml(last && last.launcher);
+  if (heldDrawn !== html) launchHeldEl.innerHTML = heldDrawn = html;   // else a tooltip or a focus stays
+  launchHeldEl.hidden = !html;
+}
 
 // A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
 function iconClick(e) {
@@ -1408,6 +1426,7 @@ eventsToggleEl.addEventListener('click', () => (eventsEl ? closeEvents() : openE
 // Merge Queue modal is drawn again on its next refresh.
 onDisplayTz(() => {
   if (last) render(last);
+  paintLaunch();   // the backoff times (#904)
   if (boardsData) renderBoards();
   drawHist();
   loadTranscript('reload');   // only when a transcript is open
@@ -1450,5 +1469,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#launch-held', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();

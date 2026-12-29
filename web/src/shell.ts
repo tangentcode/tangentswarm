@@ -11,6 +11,8 @@ import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
 // the boards bar into the table head (main.ts, placeBarItems), and the bar is hidden.
 // tangentswarm #779: Merge Queue, right after Events, opens the tmux window of the local Merge
 // Queue / Merging runner; #mq-status next to it says what the runner does (merge-queue.ts).
+// tangentswarm #904: #launch-status says if the launcher can start a worker now, and #launch-held,
+// the line below the header, shows the held launches (hidden when none is held; launch-status.ts).
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
@@ -26,6 +28,7 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
         <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Merging runner (its tmux window)">Merge Queue</button>
         <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
+        <span id="launch-status" class="launch-status" hidden></span>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
@@ -39,6 +42,7 @@ export const SHELL_HTML = `
       <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
     </div>
   </header>
+  <div id="launch-held" class="launch-held" hidden></div>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">
