@@ -1117,6 +1117,12 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
 
 
+# tangentswarm #968: what do_merged needs of each linked issue, in the one query of closing_issues
+LINKED_FIELDS = """number repository{nameWithOwner} labels(first:50){pageInfo{hasNextPage} nodes{name}}
+  projectItems(first:20){nodes{id project{id}
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}"""
+
+
 TRIAGE_ISSUE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issue(number:$n){state title body author{login} issueType{name} labels(first:50){nodes{name}}}}}"""
 # tangentswarm #616; #649: title, body, author and issue type for the intake rules (intake.classify)
@@ -2244,10 +2250,18 @@ class Executor:
 
     def closing_issues(self, n):
         """The issues PR n closes, with their repository (a cross-repo "Fixes o/r#17" is
-        another repo's issue 17, not this repo's)."""
+        another repo's issue 17, not this repo's). tangentswarm #968: also the card and the labels
+        of each issue, in the same query (linked_card, no_done_labels). When GitHub refuses
+        those (an issue of a repo or a project that the App cannot read), the plain list."""
+        from . import gqlmeter
         owner, name = self.repo.split('/')
-        d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{int(n)})'
-                          '{closingIssuesReferences(first:20){nodes{number repository{nameWithOwner}}}}}}')
+        head = f'query{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{int(n)})'
+        try:
+            d = self.g['gql'](head + '{closingIssuesReferences(first:20){nodes{' + LINKED_FIELDS + '}}}}}')
+        except Exception as e:
+            if gqlmeter.limited(e):
+                raise
+            d = self.g['gql'](head + '{closingIssuesReferences(first:20){nodes{number repository{nameWithOwner}}}}}}')
         pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
         return (pr.get('closingIssuesReferences') or {}).get('nodes') or []
 
@@ -2868,6 +2882,53 @@ class Executor:
             said = f"not woken: {type(e).__name__}: {str(e)[:120]}"
         self.note(f"{why or f'#{n} merged'}: swarm-promoted {said}")
 
+    def active_gate(self, gate):
+        """tangentswarm #968: the demotions and the promotions of active-gate in one run, with one
+        board read. An error is a note, and the merge handling goes on. An installed copy from
+        before #968 runs the two passes apart. A run that was killed at the time limit may not have
+        come to the promotions, so they run alone then."""
+        import subprocess
+        from . import activegate
+
+        def run(argv):
+            try:
+                self._sh([gate, *argv])
+            except Exception as e:
+                return e
+        e, rest = run(activegate.COMBINED), ()
+        if e and activegate.too_old(e):
+            e, rest = None, activegate.SEPARATE
+        elif isinstance(e, subprocess.TimeoutExpired):
+            rest = (activegate.PROMOTE,)
+        if e:
+            self.note(f"{activegate.COMBINED[0]}: {str(e)[:240]}")
+        for argv in rest:
+            e = run(argv)
+            if e:
+                self.note(f"{argv[0]}: {str(e)[:240]}")
+
+    def linked_card(self, issue, num, repo):
+        """(item id, column) of an issue from closing_issues (tangentswarm #968): from that one
+        read, else (it has no cards, or GitHub leaves them out, #544) from a read of its own."""
+        from . import boards
+        cards = issue.get('projectItems')
+        if cards is not None:
+            for it in cards.get('nodes') or []:
+                if ((it or {}).get('project') or {}).get('id') == self.board_.id:
+                    return it['id'], board.column(it.get('fieldValueByName'))
+            if not boards.cross_owner(self.board_, repo):
+                return None, None
+        return self.card(num) if repo == self.repo else self.card_direct(num, repo)
+
+    def no_done_labels(self, issue):
+        """True when closing_issues read every label of the issue and none of them ends at Done:
+        there is nothing to remove, so no read (tangentswarm #968). A label put on later is taken by
+        the Done move of the card (do_done_labels) or the column sweep."""
+        from . import donelabels
+        labels = issue.get('labels')
+        return labels is not None and not (labels.get('pageInfo') or {}).get('hasNextPage') \
+            and not donelabels.done_labels((x or {}).get('name') for x in labels.get('nodes') or [])
+
     def do_merged(self, a):
         if self.platform():  # tangentswarm #67: wake swarm-promoted before the slow work below
             self.wake_promoted(a.pr)
@@ -2889,21 +2950,18 @@ class Executor:
             if not num or self.dry:
                 continue
             # before the close: a same-repo issue is still in the open snapshot
-            it, _ = self.card(num) if repo == self.repo else self.card_direct(num, repo)
+            it, _ = self.linked_card(i, num, repo)
             # tangentswarm #259: REST state first (a "Fixes" close is not closed again), and a
             # rate limit is retried with a backoff, not taken as a failed close
             from . import ghretry
             ghretry.close_issue(self._sh, repo, num, sleep=self.gh_sleep)
             if it:
                 self.move(num, it, board.DONE, repo=repo)
-            self.drop_done_labels(num, 'issue', repo)  # tangentswarm #787
+            if not self.no_done_labels(i):
+                self.drop_done_labels(num, 'issue', repo)  # tangentswarm #787
         if not self.dry and self.platform():  # active-gate knows only Project 4
             from .promoted import BIN
-            for argv in ([BIN / 'active-gate', '--sweep', '--demote'], [BIN / 'active-gate', '--promote-missing']):
-                try:
-                    self._sh([str(x) for x in argv])
-                except Exception as e:
-                    self.note(f"{argv[1]}: {str(e)[:120]}")
+            self.active_gate(str(BIN / 'active-gate'))
         if not self.dry and self.platform():  # tangentswarm #65: the pre-merge labels end at the merge
             try:
                 self.drop_premerge_labels(a.pr)

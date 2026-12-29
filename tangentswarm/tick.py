@@ -26,7 +26,7 @@ bot holding it together by hand. Each pass:
      PR is gated.)
   3b. (Retired by tangentswarm #40: there is no held-launch list; the Backlog column is
      the queue, and the cascade retries a launched PR's worker start.)
-  4. Runs `active-gate --sweep --demote` and `active-gate --promote-missing`.
+  4. Runs `active-gate --sweep --demote --promote-missing` (one board read, #968).
   4b. Each flow-column PR that does not belong to exactly one Active issue: flag it to Needs
      Input, retarget it to its refiled issue, reopen its closed issue, link the issue its Refs
      line, title or branch names, or file one (tangentswarm #264, #407, tangentswarm.oneactive).
@@ -893,8 +893,12 @@ class Tick:
                 if dest and dest != col:
                     self.change(f"#{num} active-gate: Active -> {dest} ({ev['kind']})")
             return
-        for argv in ([BIN / 'active-gate', '--sweep', '--demote'], [BIN / 'active-gate', '--promote-missing']):
-            rc, out = self.tool(argv)
+        from . import activegate
+        gate = BIN / 'active-gate'
+        runs = [self.tool([gate, *activegate.COMBINED])]
+        if runs[0][0] == 2 and activegate.too_old(runs[0][1]):
+            runs = (self.tool([gate, *argv]) for argv in activegate.SEPARATE)
+        for rc, out in runs:
             cur = None
             for line in out.splitlines():
                 m = re.match(r'^(?:PARKED )?#(\d+) ', line)  # PARKED: an installed copy from before #873
@@ -905,7 +909,9 @@ class Tick:
                 elif '-> Active' in line:
                     self.change('active-gate: ' + ' '.join(line.split()))
             if rc == 2:
-                self.note(None, None, f"{argv[0].name} error: {out.strip().splitlines()[-1][:150] if out.strip() else rc}")
+                lines = out.strip().splitlines()
+                for line in [x for x in lines if x.startswith('active-gate error: ')] or lines[-1:] or [str(rc)]:
+                    self.note(None, None, f"active-gate error: {line.removeprefix('active-gate error: ')[:150]}")
 
     # step 4b: one Active issue per flow PR (tangentswarm #264) -------------
     def one_active_pass(self):

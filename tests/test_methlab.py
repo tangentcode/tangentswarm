@@ -427,7 +427,8 @@ def test_a_platform_merge_wakes_swarm_promoted_closes_the_issue_and_runs_the_swe
     assert [c[:2] for c in f.cleanups] == [(PLATFORM, 701)]
     assert f.col(701) == board.DONE and f.col(700) == board.DONE and f.cascades == 1
     assert any('swarm-promoted woken' in n for n in f.history[-1]['notes'])
-    assert [c[1][1] for c in f.calls if c[0] == 'sh' and 'active-gate' in c[1][0]] == ['--sweep', '--promote-missing']
+    assert [c[1][1:] for c in f.calls if c[0] == 'sh' and 'active-gate' in c[1][0]] == \
+        [['--sweep', '--demote', '--promote-missing']]
     assert f.errors() == []
 
 
