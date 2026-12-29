@@ -163,12 +163,18 @@ def stall_bot(repo):
 
 def minbot_wake_files():
     """tangentswarm #504: (URL file, key file) of minbot's exception wake hook, read at call
-    time. The defaults are the files the README names for Project 4's exception_bot."""
+    time. The defaults are the files the README names for Project 4's exception_bot.
+    tangentswarm #1008: the default key is exception-wake.key, which minbot writes together with
+    exception-wake.url. The older final-review-webhook.secret is used only while that file is
+    missing. A key file that the environment or the config names is used as it is."""
     conf = Path.home() / '.config' / 'minbot'
+    key, old = conf / 'exception-wake.key', conf / 'final-review-webhook.secret'
+    if not key.exists() and old.exists():
+        key = old
     return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or
                  localcfg.path('minbot', 'wake_url_file', default=conf / 'exception-wake.url')),
             Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or
-                 localcfg.path('minbot', 'wake_key_file', default=conf / 'final-review-webhook.secret')))
+                 localcfg.path('minbot', 'wake_key_file', default=key)))
 
 
 def exception_bot(repo):
