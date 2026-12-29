@@ -3506,12 +3506,14 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
     background=False: the POST and its retries run now, and the answer is True (2xx) or
     False (no URL, or it failed); background=True answers None at once.
     An optional key (WAKE_KEY_FILE, mode 600) goes as "Authorization: Bearer <key>"; the key
-    is never logged. A failed POST is retried with board-sync's backoff() (Retry-After
+    is never logged. A 401 is logged with the paths of the URL file and the key file, never their
+    values (tangentswarm #1008). A failed POST is retried with board-sync's backoff() (Retry-After
     honored) up to eventdb.WAKE_MAX_ATTEMPTS; a 4xx other than 408/429 is not retried. The
     retries run in their own thread, so the handler never waits for them."""
     import urllib.error
     import urllib.request
-    url = _read(url_file or WAKE_URL_FILE)
+    url_file, key_file = url_file or WAKE_URL_FILE, key_file or WAKE_KEY_FILE
+    url = _read(url_file)
     if not url:
         rec = dict(payload)  # tangentswarm #504: an owner bot exception has its own 'reason' key
         if 'reason' in rec:
@@ -3519,7 +3521,7 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
         log(decision='wake-not-sent', reason='no wake URL configured', **rec)
         return None if background else False
     headers = {'Content-Type': 'application/json', 'User-Agent': 'swarm-webhook'}
-    key = _read(key_file or WAKE_KEY_FILE)
+    key = _read(key_file)
     if key:
         headers['Authorization'] = f'Bearer {key}'
     data = json.dumps(payload).encode()
@@ -3543,7 +3545,9 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
                 return True
             permanent = code is not None and 400 <= code < 500 and code not in (408, 429)
             if permanent or attempts >= eventdb.WAKE_MAX_ATTEMPTS:
-                log(decision='wake-failed', status=code, attempts=attempts, error=err, **payload)
+                files = {} if code != 401 else {  # the paths only: which pair does not match
+                    'wake_url_file': str(url_file), 'wake_key_file': str(key_file), 'auth': bool(key)}
+                log(decision='wake-failed', status=code, attempts=attempts, error=err, **files, **payload)
                 return False
             sleep(eventdb.backoff(attempts, wait))
     if background:

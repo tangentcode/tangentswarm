@@ -2013,13 +2013,16 @@ the exception wake. The swarm sends no `ready` or `done` event to MethBot.
 
 Project 4 has minbot as its exception bot with no config (tangentswarm #504): the URL of
 minbot's wake hook is read from `~/.config/minbot/exception-wake.url` and the bearer key from
-`~/.config/minbot/final-review-webhook.secret` (`SWARM_MINBOT_WAKE_URL_FILE` and
-`SWARM_MINBOT_WAKE_KEY_FILE` name other files). With no URL in the file the POST fails, and
+`~/.config/minbot/exception-wake.key` (`SWARM_MINBOT_WAKE_URL_FILE` and
+`SWARM_MINBOT_WAKE_KEY_FILE` name other files). While `exception-wake.key` is missing, the older
+`~/.config/minbot/final-review-webhook.secret` is the key file (tangentswarm #1008). When a bot
+answers a wake with HTTP 401, the `wake-failed` line of the webhook log names the URL file and the
+key file by path (`wake_url_file`, `wake_key_file`), never their values. With no URL in the file the POST fails, and
 the exception goes to swarmbot. To use other files or another bot, add this to `[project]` in
 config.toml:
 
 ```toml
-exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
+exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/exception-wake.key" }
 ```
 
 Project 4 also has minbot for its Needs Input questions and its coordinator tells
