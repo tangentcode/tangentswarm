@@ -29,7 +29,7 @@ from test_local_timeout_matrix import set_mode
 PTW, MNV = 'tangentcode/platform', 'tangentcode/minavo.app'
 H = '5cdae05c' * 5
 WF = 'web.yml'
-ENTRY = int(time.time()) - 100
+LATE = 15 * 60  # the suite can run this long between the import and the test (#1002)
 
 RECORDS = ('stale-fail', 'fresh-fail', 'stale-timeout', 'pass', 'running', 'missing', 'error')
 PLACE_RECS = ('entered', 'legacy')
@@ -49,6 +49,15 @@ class Spawn:
         return SimpleNamespace(pid=os.getpid())
 
 
+@pytest.fixture(params=[0, LATE], ids=['on-time', 'late'])
+def entry(request, monkeypatch):
+    """The time the PR entered the place, read when the test runs. A value read at import is too
+    old when the test runs late in the suite (#1002): 'late' puts the clock ahead of the import."""
+    real = time.time
+    monkeypatch.setattr(time, 'time', lambda: real() + request.param)
+    return int(time.time()) - 100
+
+
 @pytest.fixture
 def spawn(monkeypatch):
     sp = Spawn()
@@ -57,14 +66,14 @@ def spawn(monkeypatch):
     return sp
 
 
-def set_record(record, repo=PTW):
+def set_record(record, entry, repo=PTW):
     if record == 'missing':
         return
-    st = {'repo': repo, 'pr': 7, 'head': H, 'status': 'fail', 'started': ENTRY - 1000,
-          'finished': ENTRY - 100, 'error': 'vitest exited 1', 'failed_group': 'vitest',
+    st = {'repo': repo, 'pr': 7, 'head': H, 'status': 'fail', 'started': entry - 1000,
+          'finished': entry - 100, 'error': 'vitest exited 1', 'failed_group': 'vitest',
           'groups': [{'name': 'vitest', 'status': 'fail'}]}
     if record == 'fresh-fail':
-        st.update(started=ENTRY + 5, finished=ENTRY + 50)
+        st.update(started=entry + 5, finished=entry + 50)
     elif record == 'stale-timeout':
         st.update(timed_out=True, error=f'{L.TIMEOUT_ERROR} after 30 min of test execution')
     elif record == 'pass':
@@ -78,31 +87,31 @@ def set_record(record, repo=PTW):
     L.write_state(repo, H, st)
 
 
-def place(dry=False):
+def place(entry, dry=False):
     logs = []
     g = {'place_runs': lambda repo, head, wfs: {}, 'place_dispatch': lambda repo, branch, wfs: []}
-    pl = S.Place(g, None, dry_run=dry, out=logs.append, now=lambda: ENTRY + 60, repo=PTW)
+    pl = S.Place(g, None, dry_run=dry, out=logs.append, now=lambda: entry + 60, repo=PTW)
     pl.applying = lambda n, head: [WF]
     return pl, logs
 
 
-def place_rec(kind):
+def place_rec(kind, entry):
     rec = {'pr': 7, 'head': H, 'step': 'tests'}
     if kind == 'entered':  # as Place.enter writes it
-        rec['started'] = ENTRY
+        rec['started'] = entry
     return rec
 
 
 @pytest.mark.parametrize('record,prec,dry,tests', STATE_MATRIX)
-def test_staging_tests_step(tmp_path, monkeypatch, spawn, record, prec, dry, tests):
+def test_staging_tests_step(tmp_path, monkeypatch, entry, spawn, record, prec, dry, tests):
     set_mode('local-override', PTW, tmp_path, monkeypatch)
     monkeypatch.setattr(S, 'TESTS', (WF,) if tests == 'on' else ())
     monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)  # the 'error' record is inside it
-    set_record(record)
-    pl, logs = place(dry)
+    set_record(record, entry)
+    pl, logs = place(entry, dry)
     dispatched = []
     pl.g['place_dispatch'] = lambda repo, branch, wfs: dispatched.append(wfs) or []
-    rec = place_rec(prec)
+    rec = place_rec(prec, entry)
     res = pl.step_tests({'number': 7, 'head': H, 'branch': 'feat'}, rec)
     st = L.read_state(PTW, H)
 
@@ -116,7 +125,7 @@ def test_staging_tests_step(tmp_path, monkeypatch, spawn, record, prec, dry, tes
         assert any('would run the local tests again' in x for x in logs)
     elif rerun:  # the issue's case: a new run for this entry, no send back
         assert res == 'hold' and len(spawn.calls) == 1 and st['status'] == 'running'
-        assert rec['local_started'] == ENTRY + 60 and rec['step'] == 'tests'
+        assert rec['local_started'] == entry + 60 and rec['step'] == 'tests'
         assert any('run again' in x for x in logs)
     elif record in ('stale-fail', 'fresh-fail'):  # this entry's own failure, or a legacy record
         assert res[0] == 'fail' and 'vitest exited 1' in res[1] and spawn.calls == []
@@ -130,52 +139,59 @@ def test_staging_tests_step(tmp_path, monkeypatch, spawn, record, prec, dry, tes
         assert res == 'hold' and spawn.calls == []
 
 
-def test_a_duplicate_pass_starts_one_rerun(tmp_path, monkeypatch, spawn):
+def test_a_duplicate_pass_starts_one_rerun(tmp_path, monkeypatch, entry, spawn):
     """Edge cases 2 and 4: the next pass (or a second daemon) after the rerun started finds the
     run going and starts nothing."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
-    set_record('stale-fail')
-    pl, _ = place()
-    rec = place_rec('entered')
+    set_record('stale-fail', entry)
+    pl, _ = place(entry)
+    rec = place_rec('entered', entry)
     p = {'number': 7, 'head': H, 'branch': 'feat'}
     assert pl.step_tests_local(p, rec) == 'hold'
     assert pl.step_tests_local(p, rec) == 'hold'
     assert len(spawn.calls) == 1
 
 
-def test_the_rerun_of_this_entry_that_fails_sends_the_pr_back(tmp_path, monkeypatch, spawn):
+def test_the_rerun_of_this_entry_that_fails_sends_the_pr_back(tmp_path, monkeypatch, entry, spawn):
     """One rerun per entry: once the new run fails (after the entry), the PR goes back."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
-    set_record('stale-fail')
-    pl, _ = place()
-    rec = place_rec('entered')
+    set_record('stale-fail', entry)
+    pl, _ = place(entry)
+    rec = place_rec('entered', entry)
     p = {'number': 7, 'head': H, 'branch': 'feat'}
     assert pl.step_tests_local(p, rec) == 'hold'
     st = L.read_state(PTW, H)
-    st.update(status='fail', finished=ENTRY + 900, error='vitest exited 1')
+    st.update(status='fail', finished=entry + 900, error='vitest exited 1')
     L.write_state(PTW, H, st)
     res = pl.step_tests_local(p, rec)
     assert res[0] == 'fail' and len(spawn.calls) == 1
 
 
-# Codex on PR #760: what another caller writes between the place's read and its start().
+# Codex on PR #760: what another caller writes between the place's read and its start(). Each one
+# is built from the entry time when the test runs (#1002).
 RACES = {
-    'fail-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'error': 'rs exited 2'}, 'fail'),
-    'timeout-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'timed_out': True,
-                             'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'fail'),
-    'timeout-before-entry': ({'timed_out': True,
-                              'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'rerun'),
-    'pass': ({'status': 'pass', 'finished': ENTRY + 50, 'error': None, 'failed_group': None}, 'next'),
-    'error': ({'status': 'error', 'finished': int(time.time()), 'error': 'runner host error: x'}, 'hold'),
-    'legacy-runner-gone': ({'finished': ENTRY + 50, 'error': 'local test runner was interrupted'}, 'hold'),
-    'running': ({'status': 'running', 'pid': os.getpid(), 'exec_clock': 1, 'started': int(time.time()),
-                 'finished': None}, 'hold'),
+    'fail-after-entry': lambda entry: (
+        {'started': entry + 5, 'finished': entry + 50, 'error': 'rs exited 2'}, 'fail'),
+    'timeout-after-entry': lambda entry: (
+        {'started': entry + 5, 'finished': entry + 50, 'timed_out': True,
+         'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'fail'),
+    'timeout-before-entry': lambda entry: (
+        {'timed_out': True, 'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'rerun'),
+    'pass': lambda entry: (
+        {'status': 'pass', 'finished': entry + 50, 'error': None, 'failed_group': None}, 'next'),
+    'error': lambda entry: (
+        {'status': 'error', 'finished': int(time.time()), 'error': 'runner host error: x'}, 'hold'),
+    'legacy-runner-gone': lambda entry: (
+        {'finished': entry + 50, 'error': 'local test runner was interrupted'}, 'hold'),
+    'running': lambda entry: (
+        {'status': 'running', 'pid': os.getpid(), 'exec_clock': 1, 'started': int(time.time()),
+         'finished': None}, 'hold'),
 }
 
 
 @pytest.mark.parametrize('race', sorted(RACES))
 def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read(
-        tmp_path, monkeypatch, race):
+        tmp_path, monkeypatch, entry, race):
     """Edge case 2 (Codex on PR #760): the place read a stale failure, but before its start()
     another caller wrote a newer record. start() keeps it and starts nothing, and the place
     takes it through the normal branches: a pass goes on, a failure or timeout of this entry
@@ -184,8 +200,8 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
     set_mode('local-override', PTW, tmp_path, monkeypatch)
     monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)
     monkeypatch.setattr(L, 'runner_retry_s', lambda: 600)  # #772: the quick retry of a dead runner
-    set_record('stale-fail')
-    fields, want = RACES[race]
+    set_record('stale-fail', entry)
+    fields, want = RACES[race](entry)
     newer = {k: v for k, v in dict(L.read_state(PTW, H), **fields).items() if v is not None}
     real, sp = L.start, Spawn()
 
@@ -193,8 +209,8 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
         L.write_state(PTW, H, newer)
         return real(*a, **dict(kw, spawn=sp))
     monkeypatch.setattr(L, 'start', racing_start)
-    pl, _ = place()
-    rec = place_rec('entered')
+    pl, _ = place(entry)
+    rec = place_rec('entered', entry)
     res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, rec)
     assert len(sp.calls) == (1 if want == 'rerun' else 0)
     if want == 'fail':
@@ -205,27 +221,27 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
         assert res == 'hold' and rec['step'] == 'tests'
 
 
-def test_a_rerun_that_does_not_start_holds_and_is_not_a_failure(tmp_path, monkeypatch):
+def test_a_rerun_that_does_not_start_holds_and_is_not_a_failure(tmp_path, monkeypatch, entry):
     """Edge case 1: the spawn of the rerun fails. The record is a runner error (held, tried
     again after setup_retry_s()), the PR is not sent back with the old log."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
-    set_record('stale-fail')
+    set_record('stale-fail', entry)
     real, sp = L.start, Spawn(fail=True)
     monkeypatch.setattr(L, 'start', lambda *a, **kw: real(*a, **dict(kw, spawn=sp)))
-    pl, _ = place()
-    rec = place_rec('entered')
+    pl, _ = place(entry)
+    rec = place_rec('entered', entry)
     p = {'number': 7, 'head': H, 'branch': 'feat'}
     assert pl.step_tests_local(p, rec) == 'hold'
     assert L.verdict(PTW, H)[0] == 'error'
     assert pl.step_tests_local(p, rec) == 'hold'  # held as a runner error, not sent back
 
 
-def test_the_rerun_is_keyed_by_repo(tmp_path, monkeypatch, spawn):
+def test_the_rerun_is_keyed_by_repo(tmp_path, monkeypatch, entry, spawn):
     """Class 4: a stale failure of the same head in another repo does not start a run here."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
-    set_record('stale-fail', repo=MNV)
-    set_record('fresh-fail')
-    pl, _ = place()
-    res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, place_rec('entered'))
+    set_record('stale-fail', entry, repo=MNV)
+    set_record('fresh-fail', entry)
+    pl, _ = place(entry)
+    res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, place_rec('entered', entry))
     assert res[0] == 'fail' and spawn.calls == []
     assert L.read_state(MNV, H)['status'] == 'fail'

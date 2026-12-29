@@ -1,6 +1,7 @@
 """tangentswarm #847: no PR stays in Blocked without the `blocked` label. The sweep holds it the
 right way when a blocker is open, and else returns it to In Progress (platform #1042, #1072 and
 #1191, methodology #425). Every GitHub call is a fake: no network."""
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -10,7 +11,7 @@ from tangentswarm import blocked as B, board, boards, sanity
 from test_blocked import Hub, Waker
 from test_blocked_follow_matrix import PTW, TS, Mover, _claude, _issue, _pr, follows
 
-NOW = time.time()  # B.sweep takes the real time
+NOW = None  # the time each test starts (fresh_board): B.sweep takes the real time
 
 
 def at(age):
@@ -21,6 +22,7 @@ def at(age):
 @pytest.fixture(autouse=True)
 def fresh_board(monkeypatch):
     monkeypatch.setattr(boards, 'SNAP_TTL', 0)  # each pass reads the fake board
+    monkeypatch.setattr(sys.modules[__name__], 'NOW', time.time())  # never at import (#1002)
 
 
 def world(repo=TS, col=board.BLOCKED, issue_labels=(), pr_labels=(), comments=(), age=None, icol=board.ACTIVE):
