@@ -68,6 +68,7 @@ DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then ac
 # fill_pages reads their older pages with the same fields.
 REVIEW_NODES = 'nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}'
 THREAD_NODES = 'nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}'
+COMMENT_NODES = 'nodes{author{__typename login} body createdAt updatedAt}'
 PAGE = 100       # nodes in one older page (GitHub's limit for one connection read)
 PAGES_MAX = 20   # older pages that one read follows; more fails closed (hasPreviousPage stays)
 READ_TRIES = 3   # whole reads when a page shows another head; then the read is {} (no head)
@@ -79,7 +80,7 @@ class HeadMoved(Exception):
 
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
- comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
+ comments(last:40){nodes{author{__typename login} body createdAt updatedAt} pageInfo{hasPreviousPage startCursor}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){pageInfo{hasPreviousPage startCursor} """ + REVIEW_NODES + """}
@@ -231,11 +232,11 @@ def _read_whole(pr, key):
 
 
 def page_query(repo, n, key, before):
-    """tangentswarm #621: the read of one older page of connection key ('reviews' or
-    'reviewThreads') of PR n: the PAGE nodes before cursor before. The cursor is in the query
+    """tangentswarm #621: the read of one older page of connection key ('reviews',
+    'reviewThreads' or 'comments') of PR n: the PAGE nodes before cursor before. The cursor is in the query
     text as a JSON string. It reads the head too, so a page of another head is never joined."""
     owner, name = repo.split('/', 1)
-    nodes = REVIEW_NODES if key == 'reviews' else THREAD_NODES
+    nodes = {'reviews': REVIEW_NODES, 'reviewThreads': THREAD_NODES, 'comments': COMMENT_NODES}[key]
     return (f'query{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{p: pullRequest(number:{int(n)}){{'
             f'headRefOid {key}(last:{PAGE},before:{json.dumps(str(before))}){{'
             f'pageInfo{{hasPreviousPage startCursor}} {nodes}}}}}}}}}')
@@ -252,11 +253,14 @@ def fill_pages(gql, repo, n, pr):
     still True) with the reason in its 'cut'. A page that shows another head raises HeadMoved:
     the whole snapshot is old (its receipt, reviews and comments are of the old head), so the
     caller reads the PR again (read_whole). A GraphQL rate limit is raised (the caller queues
-    the run). Other errors are never raised."""
+    the run). Other errors are never raised. tangentswarm #946: a Start-only PR with no changed
+    file gets every comment too, since its no-code waiver (nocode.waived) is only a comment."""
     if not isinstance(pr, dict) or not pr:
         return pr
     for key in ('reviews', 'reviewThreads'):
         pr = _fill(gql, repo, n, pr, key)
+    if empty_diff(pr) and start_only(pr):  # tangentswarm #946: a no-code waiver can be an old comment
+        pr = _fill(gql, repo, n, pr, 'comments')
     return pr
 
 

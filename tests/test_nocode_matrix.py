@@ -54,6 +54,9 @@ def report(repo, n, head, trigger='done', action='ready'):
     ('```\nThere is no code change in this PR.\n```', False),
     ('<!-- There is no code change in this PR. -->', False),
     ('With option A this PR may have no code diff.', False),
+    ('~~There is no code change in this PR.~~', False),
+    ('"There is no code change in this PR.', False),              # a quotation with no end
+    ('This PR has no code changes, the reviewer says.', False),
 ])
 def test_only_a_plain_statement_in_the_body_counts(body, want):
     assert nocode.says_no_code(body) is want
@@ -75,6 +78,86 @@ def test_only_a_plain_statement_in_the_body_counts(body, want):
 ])
 def test_a_waiver_is_the_newest_decision_of_michal_or_the_owner_bot(comments, want):
     assert bool(nocode.waived({'comments': {'nodes': comments}}, TS)) is want
+
+
+# Codex on PR #951: words that the author quotes, strikes out, reports or takes back
+@pytest.mark.parametrize('text, want', [
+    ('No-code waiver', True),
+    ('**No-code waiver**: the option moved on the board.', True),
+    ('The no-code waiver is granted.', True),
+    ('> May this PR have no code?\n\nNo-code waiver for this PR.', True),
+    ('No-code waiver for #951', True),
+    ('No-code waiver for #930', None),
+    ('No-code waiver for tangentcode/platform#951', None),
+    ('~~No-code waiver~~', None),
+    ('<del>No-code waiver</del>', None),
+    ('"No-code waiver" is only an example, not my decision.', None),
+    ('"No-code waiver', None),
+    ("'No-code waiver' is what you write.", None),
+    ('`No-code waiver` is what you write.', None),
+    ('```\nNo-code waiver\n```', None),
+    ('No-code waiver, the worker wrote.', None),
+    ('No-code waiver: I did not approve this.', None),
+    ('No-code waiver.\n\nThat is wrong.', None),
+    ('No-code waiver would be wrong here.', None),
+    ('No-code waiver for this PR if the board is right.', None),
+    ('No-code waiver granted only if the board is right.', None),
+    ('No-code waiver?', None),
+    ('No-code waiver: revoked', False),
+    ('The no-code waiver is no longer good.', False),
+    ('I withdraw the no-code waiver.', False),
+    ('~~I withdraw the no-code waiver.~~', None),
+])
+def test_only_the_authors_own_decision_on_this_pr_is_a_waiver(text, want):
+    assert nocode.waiver_decision(text, TS, 951) is want
+
+
+class Comments:
+    """A fake GitHub of one Start-only PR with many comments, read in pages like the real one."""
+
+    def __init__(self, comments, fail=False, **kw):
+        self.all, self.fail, self.pages = comments, fail, 0
+        self.pr = dict(start_only_pr(), state='OPEN', mergeable='MERGEABLE', repository={'nameWithOwner': TS}, **kw)
+
+    def __call__(self, q, **v):
+        import re
+        older = re.search(r' comments\(last:(\d+),before:"c(\d+)"\)', q)
+        if older:
+            self.pages += 1
+            if self.fail:
+                raise RuntimeError('HTTP 502')
+            size, end = int(older.group(1)), int(older.group(2))
+        else:
+            size, end = int(re.search(r'\n comments\(last:(\d+)\)', A.CODEX_FIELDS).group(1)), len(self.all)
+        start = max(0, end - size)
+        conn = {'nodes': self.all[start:end], 'pageInfo': {'hasPreviousPage': start > 0, 'startCursor': f'c{start}'}}
+        return {'repository': {'p': {'headRefOid': S2, 'comments': conn} if older else dict(self.pr, comments=conn)}}
+
+
+def chatter(n):
+    return [said(f'note {i}', OTHER, at=f'2026-12-29T02:{i // 60:02}:{i % 60:02}Z') for i in range(n)]
+
+
+def test_a_waiver_older_than_the_first_comment_page_still_counts():
+    gh = Comments([said('No-code waiver')] + chatter(2 * A.PAGE))
+    assert nocode.waived(A.codex_details(gh, 819, TS), TS) == 'tangentstorm' and gh.pages == 2
+
+
+def test_a_newer_revocation_beats_a_waiver_on_an_older_page():
+    late = said('No-code waiver revoked', at='2026-12-29T09:00:00Z')
+    assert nocode.waived(A.codex_details(Comments([said('No-code waiver')] + chatter(A.PAGE) + [late]), 819, TS), TS) is None
+
+
+def test_an_older_page_that_cannot_be_read_holds_the_pr():
+    gh = Comments([said('No-code waiver')] + chatter(A.PAGE), fail=True)
+    assert nocode.finished(A.codex_details(gh, 819, TS), TS) is None and gh.pages == 1
+
+
+def test_a_pr_with_files_reads_no_older_comments():
+    gh = Comments(chatter(2 * A.PAGE))
+    gh.pr['changedFiles'] = 3
+    A.codex_details(gh, 819, TS)
+    assert gh.pages == 0
 
 
 # -- the done report ---------------------------------------------------------------------------
