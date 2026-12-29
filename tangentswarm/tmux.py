@@ -287,6 +287,15 @@ PANE_FIELDS = [
     ('current_path', 'pane_current_path', str),
 ]
 
+# What tells that the screen of a pane may have changed (tmux_status.ScreenCache, #966).
+# window_activity is the unix second of the last output in any pane of the window.
+SCREEN_FIELDS = PANE_FIELDS[:-1] + [
+    ('window_id', 'window_id', str),
+    ('window_activity', 'window_activity', int),
+    ('cursor_x', 'cursor_x', int),
+    ('cursor_y', 'cursor_y', int),
+] + PANE_FIELDS[-1:]
+
 
 def build_format(fields):
     """Build a tmux -F format string from a field table."""
@@ -348,12 +357,13 @@ def list_sessions():
     return parse_format_output(result.stdout, SESSION_FIELDS)
 
 
-def list_panes(target=None, all=False):
+def list_panes(target=None, all=False, fields=None):
     """Return a list of pane dicts.
 
     target is a session or window target, such as 'agents' or 'agents:1'. A
     session target lists all panes in all its windows.
     all=True lists every pane on the server and ignores target.
+    fields is the field table to read (default PANE_FIELDS), for example SCREEN_FIELDS.
     """
     argv = [TMUX, 'list-panes']
     if all:
@@ -364,13 +374,14 @@ def list_panes(target=None, all=False):
         if ':' not in target and '.' not in target:
             argv.append('-s')
         argv += ['-t', target]
-    argv += ['-F', PANE_FORMAT]
+    fields = PANE_FIELDS if fields is None else fields
+    argv += ['-F', build_format(fields)]
     result = _run(argv)
     if result.returncode != 0:
         if all and _no_server(result.stderr):
             return []
         raise TmuxError(argv, result.returncode, result.stderr)
-    return parse_format_output(result.stdout, PANE_FIELDS)
+    return parse_format_output(result.stdout, fields)
 
 
 def capture_pane(target, history_lines=None, escapes=False):

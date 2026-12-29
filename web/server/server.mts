@@ -9,8 +9,9 @@
 // (tangentswarm.queueorder); the place itself moves the cards.
 // tangentswarm #832: /status/api/needs-input/reply takes a POST with the same checks. It posts
 // Michal's reply to a Needs Input question on GitHub (needs-input-api.mts, needs_input_reply.py).
-// It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
-//   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
+// It runs fixed commands only. The two dumps run under the swarm venv python:
+//   dump_status.py --serve  reads the tmux windows the same way `swarm-tmux-status` does. One
+//                   process answers every read; it stops when no read comes (snapshotter.mts, #966)
 //   dump_limits.py  reads AI-account and GitHub token limits (see its docstring)
 // No request input reaches either command, and there is no endpoint that writes to or
 // controls tmux.
@@ -68,6 +69,7 @@ import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
 import { readVersion } from './version.mts';
 import { createFeed } from './feed.mts';
+import { createSnapshotter } from './snapshotter.mts';
 import { snapshotCovers } from './board-local.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { createBoardEvents } from './board-events.mts';
@@ -109,7 +111,7 @@ const ROUTES = new Set([
 ]);
 
 // input: the text for the command's stdin (none: no stdin).
-function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = [], input: string | null = null) {
+function runDump(script: string, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = [], input: string | null = null) {
   return new Promise((resolve) => {
     const child = spawn(PYTHON, [script, ...args], {
       stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
@@ -144,12 +146,16 @@ function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []
 }
 
 function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
+  return cached(() => runDump(script, timeoutMs, args), ttl);
+}
+
+function cached(run, ttl) {
   let cache = null;      // {at, status, body}
   let inflight = null;   // Promise shared by concurrent requests
   return function get() {
     if (cache && Date.now() - cache.at < ttl) return Promise.resolve(cache);
     if (inflight) return inflight;
-    inflight = runDump(script, timeoutMs, args).then((r) => {
+    inflight = run().then((r) => {
       cache = { at: Date.now(), ...r };
       inflight = null;
       return cache;
@@ -158,7 +164,9 @@ function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []
   };
 }
 
-const getSnapshot = makeCache(DUMP, CACHE_MS);
+// tangentswarm #966: one long-running reader. It works only when a read asks for a snapshot.
+const snapshotter = createSnapshotter({ command: PYTHON, args: [DUMP, '--serve'], timeoutMs: DUMP_TIMEOUT_MS });
+const getSnapshot = cached(() => snapshotter.read(), CACHE_MS);
 const getLimits = makeCache(LIMITS, LIMITS_CACHE_MS, LIMITS_TIMEOUT_MS);
 
 // ---- the stopwatch column of the Table view (#664): issue_events.py reads the events DB ------
@@ -1294,6 +1302,7 @@ pushBoards = () => hub.nudge('boards');
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
+    snapshotter.stop();
     eventsFeed.stop();
     boardEvents.stop();
     process.exit(0);

@@ -56,6 +56,12 @@ move an issue card.
   - the events, only while the events panel is open
   - version: the sha of the served build (below)
   
+  One long-running `dump_status.py --serve` process reads the tmux windows (tangentswarm #966,
+  `server/snapshotter.mts`). It makes a snapshot only when the server asks for one, so with no
+  viewer no pane is captured, and it stops after 60 s with no read. It captures only the panes
+  that can have changed (`tmux_status.ScreenCache`). It starts itself again when the Python code
+  or the config file changed.
+
   If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
   a growing delay. The protocol is described at the top of `server/ws.mts`.
 - The page reloads itself when a new build is served (tangentswarm #528,
@@ -660,7 +666,7 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
+`web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/server/snapshotter.test.mts` (the long-running windows reader, #966), `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
 `web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/launch-status.test.mts` (the launcher status, #904), `web/src/full-ci.test.mts` (the hourly full CI, #918), `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
@@ -676,7 +682,7 @@ and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pendi
 `web/src/view-menu.test.mts` tests the display dropdown and the page around it, and `web/src/server-load.test.mts` the load (#962).
 `web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `web/src/markdown.test.mts` tests the Markdown of the transcript messages and its safety (#949).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_launchstatus.py` tests the launcher status (#904). `pytest tests/test_usage_push.py` tests the Grok push and the
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_status_snapshotter.py` tests the screen cache and `dump_status.py --serve` (#966). `pytest tests/test_launchstatus.py` tests the launcher status (#904). `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.
