@@ -259,10 +259,9 @@ def test_the_claude_counts_are_the_same_with_and_without_the_window(window, tmp_
     sessions.mkdir()
     wt = slots.WORKTREE_PARENT / 'platform.x'
     (sessions / '101.json').write_text(json.dumps({'pid': 101, 'cwd': str(wt), 'status': 'busy'}))
-    alive = lambda pid: True  # noqa: E731
-    before = slots.claude_counts(sessions, alive)
+    before = slots.claude_counts(sessions, [101])
     assert mq.ensure_window('agents', run=FakeTmux()) == 'made'
-    assert slots.claude_counts(sessions, alive) == before == (1, 1)
+    assert slots.claude_counts(sessions, [101]) == before == (1, 1)
 
 
 # -- the follower -------------------------------------------------------------------------------

@@ -698,7 +698,9 @@ def test_parked_sessions_do_not_count_toward_the_claude_cap(tmp_path, monkeypatc
     slots.SESSIONS.mkdir(parents=True, exist_ok=True)
     (slots.SESSIONS / '41.json').write_text(json.dumps(dict(pid=41, cwd=str(tmp_path / 'ver' / 'platform.b3'))))
     (slots.SESSIONS / '42.json').write_text(json.dumps(dict(pid=42, cwd=str(tmp_path / 'ver' / 'platform.b1'))))
-    assert slots.live_claudes(alive=lambda pid: pid == 41) == 1   # pid 42 exited: parked
+    from test_sanity import fake_proc
+    monkeypatch.setattr(slots, 'PROC', fake_proc(tmp_path, {41: ('claude', 'claude', tmp_path / 'ver' / 'platform.b3', 0)}))
+    assert slots.live_claudes() == 1   # pid 42 exited: parked
 
 
 def test_the_done_cleanup_drops_the_parked_record(tmp_path):

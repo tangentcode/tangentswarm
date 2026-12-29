@@ -113,7 +113,8 @@ row of a worktree tells its state. The first record, `~/var/claude-parked.tsv`, 
 - The sanity check counts a parked session that can be resumed (its worktree and its
   transcript exist) as a live worker. An In Progress PR with no live Claude and no parked
   session is still `no-live-claude`.
-- `SWARM_MAX_CLAUDES` counts only running Claude processes, so a parked session costs nothing.
+- `SWARM_MAX_CLAUDES` counts every running Claude process of the user, busy or idle, on a ticket
+  or not (the live slot too). A parked session has no process, so it costs nothing.
 
 ## The slice memory parker
 
