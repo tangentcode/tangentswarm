@@ -3727,6 +3727,30 @@ def recover_unqueued(now=None, min_age=60, max_age=2 * 86400):
     return out
 
 
+INDEX_RETRY = 3600.0           # s: the wait after a failed build of the event DB indexes
+_index = {'done': False, 'next': 0.0}
+
+
+def index_events(now=None):
+    """tangentswarm #965: build the missing time indexes of the event DB, once per process. Only
+    swarm-webhook does it, after its start, in the worker thread. A failure is logged and tried
+    again after INDEX_RETRY s."""
+    now = time.time() if now is None else now
+    if _index['done'] or now < _index['next']:
+        return
+    try:
+        built = eventdb.build_indexes()
+    except Exception as e:
+        _index['next'] = now + INDEX_RETRY
+        log(decision='event DB index build failed', error=f'{type(e).__name__}: {e}')
+        return
+    if built is None:  # another process builds them: look again on the next pass
+        return
+    _index['done'] = True
+    if built:
+        log(decision='built the event DB indexes: ' + ', '.join(f'{n} in {s} s' for n, s in built))
+
+
 def held_behind(event, payload, delivery, received):
     """tangentswarm #308: while the pending-replay queue has a delivery, a new one with a real
     action waits behind it (the deliveries run in order). Returns True when it was held."""
@@ -3933,6 +3957,7 @@ def serve(port=PORT, host='127.0.0.1'):
             reload_boards()  # also with no delivery: do_POST classifies with these boards too
             if time.time() - last_recover >= 60:  # also at start: deliveries lost in a crash
                 last_recover = time.time()
+                index_events()
                 try:
                     recover_unqueued()
                 except Exception as e:

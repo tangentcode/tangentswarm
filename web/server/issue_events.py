@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The last touch and the event history of issues and PRs, for the Table view (tangentswarm #664).
 
-The Node server runs this once per request (it caches the answer). It is read-only: the events
-DB is opened with mode=ro. It prints one JSON object:
+The Node server runs this once per request (it caches the answer). The events DB is opened with
+mode=ro. The only file it writes is the state of the touched map (below). It prints one JSON object:
 
   issue_events.py touched
       {"ok", "generated_at", "since", "touched": {"owner/repo#n": <epoch s>, ...}}
@@ -46,7 +46,16 @@ A delivery has more than one row: the received row has the repo and the number, 
 row may have neither (webhook.drain records an exception with no payload). So the rows of a
 ref are read with every other row of the same deliveries (with_deliveries) before they are
 merged: else a failed delivery looks queued and counts as a touch.
+
+The touched map is kept between runs (tangentswarm #965) in <events DB>.touched.sqlite: one row per
+event that is a real touch, with its ref and time, and the last event id that was read. A run reads
+only the newer rows (update_touched). The state keeps every touch, not only the newest of a ref: a
+later row can turn a touch into none (a delivery that failed), and then the touch before it counts.
+The state is only a cache. It is built again when it is missing or damaged, when this code or the
+events DB is another one, and when the clock went back. When it cannot be used at all, the run reads
+the whole window, and the answer has a note.
 """
+import hashlib
 import json
 import os
 import re
@@ -62,6 +71,9 @@ from tangentswarm.stagingplace import TESTS
 import events_feed
 
 DAYS = 14            # the touched map looks back this far; an older touch shows as no touch
+MARGIN = 3600        # s: the state starts this long before the window, so two runs can overlap
+STATE_WAIT = 10      # s: the wait for another run that writes the state
+STATE_SUFFIX = '.touched.sqlite'   # the state of the touched map is next to its events DB
 LIMIT = 300          # at most this many events in a history
 MAX_REFS = 40        # at most this many refs in one history request
 REF_RX = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,9})$')
@@ -173,14 +185,21 @@ def event_ref(e):
     return f"item:{node}" if node else ''
 
 
-def touched_map(rows):
-    """{ref: epoch s of its newest real touch} from DB rows."""
-    out = {}
+def touch_list(rows):
+    """[(event key, ref, epoch s)] of the real touches in DB rows."""
+    out = []
     for e in events_view.events(rows, True):   # touches() drops the skipped ones but a status move
-        if not touches(e):
-            continue
-        k, t = event_ref(e), e.get('t') or 0
-        if k and t > out.get(k, 0):
+        k = event_ref(e) if touches(e) else ''
+        if k:
+            out.append((f"{e['key'][0]}:{e['key'][1]}", k, e.get('t') or 0))
+    return out
+
+
+def touched_map(rows, since=0):
+    """{ref: epoch s of its newest real touch} from DB rows, without the touches before since."""
+    out = {}
+    for _, k, t in touch_list(rows):
+        if t >= since and t > out.get(k, 0):
             out[k] = t
     return out
 
@@ -404,11 +423,106 @@ def with_deliveries(db, rows, cols='*'):
     return out
 
 
-def read_touched(db, now, days=DAYS):
+# The rows of the touched map: they name an issue or PR, or a board item. in_map() is the same rule.
+IN_MAP = "((pr IS NOT NULL AND repo IS NOT NULL) OR (event = 'projects_v2_item' AND stage = 'received'))"
+
+
+def in_map(r):
+    return (r.get('pr') is not None and r.get('repo') is not None
+            or r.get('event') == 'projects_v2_item' and r.get('stage') == 'received')
+
+
+# No ORDER BY id in the first query: with it SQLite scans the table by id and does not use
+# ev_received (#965). with_deliveries sorts the rows. The '+' in the second one keeps SQLite on the id.
+WINDOW_Q = f"SELECT {COLS} FROM events WHERE received >= ? AND {IN_MAP}"
+NEW_Q = (f"SELECT {COLS} FROM events WHERE id > ? AND id <= ? "
+         f"AND (delivery IS NOT NULL OR (+received >= ? AND {IN_MAP}))")
+
+
+def read_window(db, start):
+    """Every row of the touched map received since start, with the other rows of its deliveries."""
+    return with_deliveries(db, [dict(r) for r in db.execute(WINDOW_Q, (start,))], COLS)
+
+
+def read_new(db, last, top, start):
+    """(rows, deliveries): the deliveries that have a row with an id in (last, top], and every row
+    that read_window(db, start) gives for them and for the new rows with no delivery. A new row of a
+    delivery can have no repo and no number, but it can change what the delivery is."""
+    new = [dict(r) for r in db.execute(NEW_Q, (last, top, start))]
+    changed = {r['delivery'] for r in new if r.get('delivery')}
+    rows = with_deliveries(db, new, COLS)
+    good = [r for r in rows if in_map(r) and (r.get('received') or 0) >= start]
+    ids, keep = {r['id'] for r in good}, {r['delivery'] for r in good if r.get('delivery')}
+    return [r for r in rows if r['id'] in ids or r.get('delivery') in keep], changed
+
+
+def code_id():
+    """A hash of the code and the words that decide what a touch is: a state of other code is stale."""
+    h = hashlib.sha256(repr(events_view.WORDS).encode())
+    for f in (__file__, events_view.__file__):
+        with open(f, 'rb') as fh:
+            h.update(fh.read())
+    return h.hexdigest()
+
+
+def update_touched(db, state, now, days=DAYS):
+    """The touched map of the last days, from the state file and the rows after its last id. One
+    transaction of the state holds the read, the change and the write, so two runs cannot mix."""
     since = now - days * 86400
-    q = (f"SELECT {COLS} FROM events WHERE received >= ? AND ((pr IS NOT NULL AND repo IS NOT NULL) OR "
-         "(event = 'projects_v2_item' AND stage = 'received')) ORDER BY id")
-    return since, with_deliveries(db, [dict(r) for r in db.execute(q, (since,))], COLS)
+    start = since - MARGIN
+    code = code_id()
+    st = sqlite3.connect(state, timeout=STATE_WAIT, isolation_level=None)
+    try:
+        st.execute("BEGIN IMMEDIATE")   # close() without COMMIT rolls back
+        st.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        got = st.execute("SELECT v FROM meta WHERE k = 'state'").fetchone()
+        m = json.loads(got[0]) if got else {}
+        # the bound first: a row that comes in during the reads has a higher id, and the next run reads it
+        top = db.execute("SELECT id, received FROM events ORDER BY id DESC LIMIT 1").fetchone()
+        top = (top[0], top[1]) if top else (0, None)
+        at = db.execute("SELECT received FROM events WHERE id = ?", (m.get('last', 0),)).fetchone()
+        good = m.get('code') == code and m['start'] <= since and at is not None and at[0] == m['at']
+        if good:
+            rows, changed = read_new(db, m['last'], top[0], m['start'])
+            st.executemany("DELETE FROM touch WHERE key = ?", [(f'd:{d}',) for d in changed])
+            start = max(start, m['start'])
+        else:
+            rows = read_window(db, start)
+            st.execute("DROP TABLE IF EXISTS touch")
+            st.execute("CREATE TABLE touch(key TEXT PRIMARY KEY, ref TEXT NOT NULL, t REAL NOT NULL) WITHOUT ROWID")
+        st.executemany("INSERT OR REPLACE INTO touch(key, ref, t) VALUES(?, ?, ?)", touch_list(rows))
+        st.execute("DELETE FROM touch WHERE t < ?", (start,))
+        st.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('state', ?)",
+                   (json.dumps(dict(code=code, last=top[0], at=top[1], start=start)),))
+        out = dict(st.execute("SELECT ref, max(t) FROM touch WHERE t >= ? GROUP BY ref", (since,)).fetchall())
+        st.execute("COMMIT")
+        return out
+    finally:
+        st.close()
+
+
+def drop_state(state):
+    """Remove a damaged state file. Its journal goes first: it must never be played into a new file."""
+    for f in (state + '-journal', state):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+
+
+def read_touched(db, state, now, days=DAYS):
+    """(since, touched map, note): from the state, else from the whole window with a note why."""
+    since = now - days * 86400
+    for last in (False, True):
+        try:
+            return since, update_touched(db, state, now, days), ''
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            note = f'touched state not used: {type(e).__name__}: {e}'
+            # an OperationalError is a busy state or a full or read-only disk: the state can be good
+            if last or isinstance(e, (sqlite3.OperationalError, OSError)):
+                break
+            drop_state(state)   # damaged: build it again now
+    return since, touched_map(read_window(db, since - MARGIN), since), note
 
 
 def named_repo(notes, n):
@@ -561,8 +675,8 @@ def run(argv, path, out=sys.stdout, now=None):
             if refs:
                 emit(dict(ok=True, refs=refs, events=history(read_history(db, refs, now), refs)), out)
             else:
-                since, rows = read_touched(db, now)
-                emit(dict(ok=True, since=since, touched=touched_map(rows)), out)
+                since, touched, note = read_touched(db, path + STATE_SUFFIX, now)
+                emit(dict(ok=True, since=since, touched=touched, **(dict(note=note) if note else {})), out)
         finally:
             db.close()
     except sqlite3.Error as e:

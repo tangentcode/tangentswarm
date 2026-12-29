@@ -197,7 +197,9 @@ move an issue card.
     decision, a cascade pass that did nothing), redeliveries, bad signatures, failed actions
     and bot progress (check runs, workflow runs, statuses). An event row is given to an issue
     or PR only by its repo and its number; a row with no repo counts for none. The page reads
-    the times again every 30 s and updates the age cells in place.
+    the times again every 30 s and updates the age cells in place. The reader keeps its map
+    in `<events DB>.touched.sqlite` and reads only the new rows (#965). That file is a cache: it
+    can be deleted at any time, and the next read builds it again.
   - The hourglass (tangentswarm #812) is directly left of the stopwatch. It shows the
     age of the ticket: the time since its card was created (`created`, the GitHub
     `createdAt`), in the same format and heat colors as the stopwatch. A done row shows a
