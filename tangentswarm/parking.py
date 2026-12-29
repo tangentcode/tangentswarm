@@ -1803,10 +1803,13 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
     pats = _excludes() if excludes is None else excludes
     table = ops.procs()
     cands, cwd_of = [], {}
+    from .agents import Listing
+    look = Listing()  # tangentswarm #967: one ps for this look at all panes; park reads again
     for p in list_panes(ops):
         if p['dead'] or p['session'] != SESSION or p['panes'] != 1:
             continue
-        agent, pid = ops.agent(p['pane'])
+        with look:
+            agent, pid = ops.agent(p['pane'])
         if agent != 'claude' or not pid:
             continue
         pid = int(pid)
@@ -2004,10 +2007,13 @@ def exited_pass(ops=None, dry=False, out=print, path=None, legacy=None, excludes
     pats = _excludes() if excludes is None else excludes
     table = ops.procs()
     done = []
+    from .agents import Listing
+    look = Listing()  # tangentswarm #967: one ps for the look; _record_exited reads again
     for p in list_panes(ops):
         if p['dead'] or p['session'] != SESSION or p['panes'] != 1 or now - p['activity'] < quiet:
             continue
-        rec, _ = exited_worker(ops, p, table, pats, path, legacy)
+        with look:
+            rec, _ = exited_worker(ops, p, table, pats, path, legacy)
         if not rec:
             continue
         pane, window = p['pane'], rec['window']

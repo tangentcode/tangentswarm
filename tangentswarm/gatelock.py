@@ -46,6 +46,11 @@ Contract (hr-gate and pending-promote implement the same one inline):
                Every dropped, given-up or recovered request is also an events DB row of kind
                'gate-queue' (lost), so it can be read after the journal is gone.
 
+               tangentswarm #967: the board passes and Ready sweeps that follow each other in the
+               queue run in ONE process (run_batch: `swarm-advance --batch DIR`). Each request
+               keeps its own claim, exit code and retry, so one board that fails, or a process
+               that dies, never drops another board. A retry runs alone.
+
   waiting      to wait for the lock, use swarm-lock --wait SECONDS (flock). Never a
                `until ! pgrep -f pending-promote` loop: -f matches the loop's own command
                line, so it waits forever, and a gap between two runs is not a free lock.
@@ -64,6 +69,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -339,7 +345,23 @@ def recover(say, qdir=None, now=None, alive=None):
     return [put_back(claim, say, why, qdir=qdir) for claim, why in stale_claims(qdir, now, alive)]
 
 
-def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None):
+BATCH_FLAGS = ('--promote-board', '--ready-sweep')
+
+
+def batchable(req):
+    """#967: True for a first run of a per-board swarm-advance request. A retry runs alone: a board
+    that hangs or kills its process does not take the others with it again."""
+    argv = req.get('argv') or []
+    return len(argv) > 1 and os.path.basename(argv[0]) == 'swarm-advance' and argv[1] in BATCH_FLAGS \
+        and not req.get('tries')
+
+
+def ripe(since, now, qdir=None):
+    """#967: True when the not-before time of a queued request came after since, up to now."""
+    return any(since < not_before(req) <= now for _, req in queued(qdir))
+
+
+def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None, batch=None):
     """Run every queued request that is due (the caller holds the lock). tangentswarm #754:
     each request is first claimed (renamed to <key>.claim-<pid>), not deleted, so a request
     queued again during the run waits for the next drain, and a run that never ends (the
@@ -350,49 +372,68 @@ def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None):
     clock: the time after a run (default: time.time, or now when now is given); a retry's
     backoff counts from the end of the failed run (Codex on PR #444). only(argv): when given,
     a request it refuses is not touched and stays queued (tangentswarm #520: the drain in a
-    rate-limit pause runs only the tools that keep their own request on a limit)."""
+    rate-limit pause runs only the tools that keep their own request on a limit). batch(argvs):
+    runs the batchable requests that follow each other in one process and returns their exit
+    codes (None: no result, tried again); without it each request runs alone (#967)."""
     clock = clock or (time.time if now is None else (lambda: now))
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
     qdir = qdir or QUEUE_DIR
     recover(say, qdir, now=time.time())  # claims carry a real mtime: compare with the real clock
     done = []
-    for path, req in queued(qdir, now=now):
+
+    def take(path, req):
+        """Claim one request: (argv, req, claim, age), or None when it does not run now."""
         argv = req.get('argv') or []
         if only is not None and argv and not only(argv):
-            continue
+            return None
         claim = claim_path(path)
         try:
             os.rename(path, claim)
         except OSError:
-            continue  # another drainer took it
+            return None  # another drainer took it
         if not argv or os.path.basename(argv[0]) not in QUEUE_TOOLS:
             claim.unlink(missing_ok=True)
             lost(say, 'dropped', f"dropped a request that is not for {', '.join(QUEUE_TOOLS)}: {argv[:1]}")
-            continue
+            return None
         age = now - max(req.get('at', now), not_before(req) or req.get('at', now))
         if age > max_age:
             claim.unlink(missing_ok=True)
             lost(say, 'dropped', f"dropped {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'})")
+            return None
+        return argv, req, claim, age
+
+    todo = queued(qdir, now=now)
+    while todo:
+        got = take(*todo.pop(0))
+        if got is None:
             continue
+        group = [got]
+        while batch and batchable(got[1]) and todo and batchable(todo[0][1]):
+            more = take(*todo.pop(0))
+            if more is not None:
+                group.append(more)
+        names = ', '.join(' '.join(argv) for argv, *_ in group)
         try:
             try:
-                rc = run(argv)
+                rcs = [run(got[0])] if len(group) == 1 else list(batch([argv for argv, *_ in group]))
             except (subprocess.TimeoutExpired, OSError) as e:  # #443: a failed run is not a drop
-                rc = None
-                say(f"queue: {' '.join(argv)} did not finish: {type(e).__name__}: {str(e)[:160]}")
-        except BaseException as e:  # #754: an unexpected error (or a stop) puts the request back
-            put_back(claim, say, f"the run raised {type(e).__name__}", qdir=qdir)
+                rcs = [None] * len(group)
+                say(f"queue: {names} did not finish: {type(e).__name__}: {str(e)[:160]}")
+        except BaseException as e:  # #754: an unexpected error (or a stop) puts each request back
+            for _, _, claim, _ in group:
+                put_back(claim, say, f"the run raised {type(e).__name__}", qdir=qdir)
             raise
-        say(f"queue: ran {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'}): rc={rc}")
-        if rc is None or rc == EXIT_BUSY or rc < 0:  # #754: rc < 0: the child was killed
-            note = requeue(argv, req, max(now, clock()), qdir)
-            if note.startswith('gave up') or ' NOT ' in note:
-                lost(say, 'gave up' if note.startswith('gave up') else 'lost', note)
-            else:
-                say('queue: ' + note)
-        claim.unlink(missing_ok=True)
-        done.append((argv, rc))
+        for (argv, req, claim, age), rc in zip(group, rcs):
+            say(f"queue: ran {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'}): rc={rc}")
+            if rc is None or rc == EXIT_BUSY or rc < 0:  # #754: rc < 0: the child was killed
+                note = requeue(argv, req, max(now, clock()), qdir)
+                if note.startswith('gave up') or ' NOT ' in note:
+                    lost(say, 'gave up' if note.startswith('gave up') else 'lost', note)
+                else:
+                    say('queue: ' + note)
+            claim.unlink(missing_ok=True)
+            done.append((argv, rc))
     return done
 
 
@@ -424,6 +465,42 @@ def run_held(argv, timeout=1800):
     """Run argv as a child of the lock holder (it must not lock or queue again)."""
     env = dict(os.environ, **{HELD_ENV: '1', OLD_HELD_ENV: '1'})
     return subprocess.run(argv, env=env, timeout=timeout).returncode
+
+
+# the ~/bin/swarm-advance wrapper sets the start limits from its arguments while this file exists
+# (Project 6 runs pass through the hold), so each request then needs its own process
+START_HOLD = Path(os.environ.get('SWARM_START_HOLD',
+                                 str(Path.home() / '.config' / 'tangentswarm' / 'platform-start.hold')))
+BATCH_IN, BATCH_OUT = 'requests.json', 'results'
+
+
+def run_batch(argvs):
+    """#967: run the swarm-advance requests argvs in one child process. Returns their exit codes in
+    order. The child writes each code as its request ends, so when it dies or times out the
+    requests that ended keep their code, and the others get None (the drain tries them again)."""
+    if START_HOLD.exists():
+        out = []
+        for argv in argvs:
+            try:
+                out.append(run_held(argv))
+            except (subprocess.TimeoutExpired, OSError):
+                out.append(None)
+        return out
+    with tempfile.TemporaryDirectory(prefix='swarm-batch-') as d:
+        (Path(d) / BATCH_IN).write_text(json.dumps([list(argv[1:]) for argv in argvs]))
+        try:
+            run_held([argvs[0][0], '--batch', d])
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        rcs = [None] * len(argvs)
+        try:
+            lines = (Path(d) / BATCH_OUT).read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            i, rc = line.split()
+            rcs[int(i)] = int(rc)
+        return rcs
 
 
 def main(argv=None):

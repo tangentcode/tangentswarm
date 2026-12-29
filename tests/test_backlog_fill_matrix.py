@@ -292,7 +292,7 @@ def test_each_project_4_event_queues_the_flagged_cascade(event, monkeypatch, tmp
     flags, queued = [], []
     monkeypatch.setattr(advance, 'queue_cascade', advance_queue_cascade)  # the suite replaces it
     monkeypatch.setattr(advance, 'flag_rerun', lambda by='': flags.append(by))
-    monkeypatch.setattr(gatelock, 'enqueue', lambda argv, by='', qdir=None: queued.append(argv[1:]))
+    monkeypatch.setattr(gatelock, 'enqueue', lambda argv, by='', qdir=None, after=None: queued.append(argv[1:]))
     ex = Ex()
     ex.cascade_fn = None  # the real advance.queue_cascade
     payload = {'move': lambda: move(board.TRIAGE, board.BACKLOG, board.DEFAULT, who=MINBOT),

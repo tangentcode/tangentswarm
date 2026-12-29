@@ -236,6 +236,9 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import advance, gatelock
     monkeypatch.setattr(advance, 'RERUN', tmp_path / 'swarm-serial.rerun')
     monkeypatch.setattr(advance, 'CASCADE_LOG', tmp_path / 'cascade.log')
+    from tangentswarm import cascadegate  # tangentswarm #967
+    monkeypatch.setattr(cascadegate, 'PATH', tmp_path / 'cascade-done.json')
+    monkeypatch.setattr(gatelock, 'START_HOLD', tmp_path / 'platform-start.hold')
     from tangentswarm import flow
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
     from tangentswarm import stagingplace  # tangentswarm #211: never the real place record

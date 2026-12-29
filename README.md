@@ -1482,6 +1482,15 @@ leftover Merging head, and no Merging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   revive queue or the held worker starts in `slots.json` are not empty (#709). Only the cascade
   runs them, so with no webhook event they waited for hours. The check reads local files
   only. The request goes through the gate queue and the rerun flag, like every other cascade.
+- A cascade request waits for a fixed window of `SWARM_CASCADE_DEBOUNCE` s (20, always 10 to
+  30), so a burst of events makes one cascade (#967). A later event never moves the end of the
+  window. An event during a cascade makes one more cascade, after its own window.
+- The place backstop and a `.deploy-sha` look are skipped, with no process, while nothing
+  changed since the last complete cascade: no new row in the events DB, the same board cache
+  and the same `.deploy-sha` values (`tangentswarm/cascadegate.py`, #967). After
+  `SWARM_CASCADE_FALLBACK` s (540) the cascade runs again without a change. The record is
+  `SWARM_CASCADE_DONE` (`~/.local/state/swarm-flow/cascade-done.json`). A cascade that failed,
+  met a rate limit or skipped a step leaves no record. All other requests always run.
 - A GitHub rate limit does not stop the place until the reset (#520, platform #913). GraphQL
   and REST have separate quotas, so the place reads the entry (head, branch) and the files of
   the tests step by REST when GraphQL is limited: the tests of a PR that enters during the
@@ -2103,7 +2112,12 @@ seconds while busy) and:
 1. **Main moved:** rechecks "merges cleanly with main" for the Merging PR, the Ready PRs
    already on staging and every Human Review PR (`tangentswarm.mainmerge`), then starts a
    pre-staging run (tangentswarm #209).
-2. **Queued gate requests:** runs each command that a busy caller queued.
+2. **Queued gate requests:** runs each command that a busy caller queued. The board passes
+   and Ready sweeps that follow each other in the queue run in one process
+   (`swarm-advance --batch DIR`, tangentswarm #967). Each keeps its own exit code and retry, and
+   a retry runs alone, so one board that fails never stops another. While the start hold file
+   (`SWARM_START_HOLD`) exists, each one runs in its own process: the wrapper reads its
+   arguments for the hold.
 
 It queues `swarm-advance --cascade` when main moves, and as a backstop while the Merging
 place holds a PR or a PR waits for it.

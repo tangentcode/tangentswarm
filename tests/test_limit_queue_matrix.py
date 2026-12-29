@@ -29,7 +29,7 @@ import time
 import pytest
 
 from tangentswarm import advance as A
-from tangentswarm import board, gatelock, gqlmeter, limitq, promoted as P
+from tangentswarm import board, cascadegate, gatelock, gqlmeter, limitq, promoted as P
 from tangentswarm import stagingplace as S
 
 from test_stagingplace import F, G, H, card, ok, place, wait
@@ -459,7 +459,9 @@ def test_limit_work(name, reset, now, probe, paused, holds, result, queued, afte
     p = promoter()
     p.paused_until = now + 600 if paused else 0.0
     assert p.limit_work(now=now, probe=probe_of(*probe)) == result
-    assert queue_args(now=now) == queued  # due now, also for the drain
+    # a place-only pass is due now; a cascade is due at the end of its debounce window (#967)
+    assert queue_args(now=now) == ([] if result == 'retry' else queued)
+    assert queue_args(now=now + cascadegate.debounce()) == queued
     assert p.ended == ([1] if result == 'retry' else [])
     assert A.RERUN.exists() == (result == 'retry')
     if reset:  # class 3: the attempt drops nothing; only a pass that ran to its end does
@@ -475,7 +477,8 @@ def test_a_cascade_that_waits_for_the_reset_does_not_hold_the_retry_back(tmp_pat
     A.requeue_after(['--cascade', '--if-flagged'], RESET)
     p, now = promoter(), T0 + 100
     assert p.limit_work(now=now, probe=probe_of(4000, RESET)) == 'retry'
-    assert queue_args(now=now) == [['--cascade']]  # due now
+    assert queue_args(now=now) == []
+    assert queue_args(now=now + cascadegate.debounce()) == [['--cascade']]  # its debounce window (#967)
     assert sorted(queue_args()) == [['--cascade'], ['--cascade', '--if-flagged']]
 
 
