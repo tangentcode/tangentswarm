@@ -1,7 +1,7 @@
 // tangentswarm #871: every GitHub label shows as a pill; an unknown label has the plain style.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {labelClass, labelHtml, mergeLabels} from './label-pill.ts'
+import {isFrozen, labelClass, labelHtml, mergeLabels} from './label-pill.ts'
 import {DEFAULT_OPTS, buildTable, clickLabel, labelPillsHtml, tableHtml} from './table-view.ts'
 import {chipHtml, chipOf} from './petri-board.ts'
 import type {Board} from './board-lanes.ts'
@@ -35,6 +35,59 @@ describe('the pill of a label', () => {
 
   it('draws the cards of the Boards view too', () => {
     expect(src('main.ts')).toContain('(c.labels || []).map(labelHtml)')
+  })
+})
+
+// tangentswarm #993: the colors of the track labels, and the frozen cards of Backlog.
+describe('the label colors', () => {
+  const css = src('style.css')
+  const rule = (sel: string) => css.split('\n').find((l) => l.startsWith(`${sel} {`)) || ''
+  const value = (name: string) => css.match(new RegExp(`--${name}: (#[0-9a-f]{6});`))![1]
+  const light = (hex: string) => [1, 3, 5].reduce((n, i) => n + parseInt(hex.slice(i, i + 2), 16), 0)
+
+  it('gives each special label its color', () => {
+    for (const [l, v] of [['fast-track', 'working'], ['human-review', 'idle'], ['slow-track', 'frozen'], ['blocked', 'error']]) {
+      expect(rule(`.lbl-${l}`)).toContain(`background: var(--${v}); border-color: var(--${v});`)
+    }
+  })
+
+  it('uses for Human Review the gold of the Human Review column', () => {
+    expect(css).toContain('.sq[data-tone="human"] { --mk: var(--idle); }')
+  })
+
+  it('has a slow-track cyan that is lighter than the blue', () => {
+    const hex = value('frozen')
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16))
+    expect(Math.min(g, b)).toBeGreaterThan(r)
+    expect(light(hex)).toBeGreaterThan(light(value('program')))
+  })
+
+  it('keeps any other label gray', () => {
+    expect(rule('.lbl')).toContain('color: var(--muted)')
+    expect(css.match(/^\.lbl-[a-z-]+/gm)!.sort()).toEqual(['.lbl-blocked', '.lbl-fast-track', '.lbl-human-review', '.lbl-slow-track'])
+  })
+})
+
+describe('a frozen card', () => {
+  it('is a slow-track card in Backlog, with each spelling that the swarm reads', () => {
+    for (const l of ['slow-track', 'Slow-Track', 'slow track', 'slow_track', 'slowtrack', ' slow-track ']) {
+      expect(isFrozen({status: 'Backlog', labels: ['bug', l]})).toBe(true)
+    }
+  })
+
+  it('is no card in another column, with another label, or with no labels', () => {
+    for (const status of ['Active', 'In Progress', 'Human Review', 'Blocked', 'Done', '', null]) expect(isFrozen({status, labels: ['slow-track']})).toBe(false)
+    for (const labels of [['fast-track'], ['blocked'], ['not slow-track'], [], null, undefined]) expect(isFrozen({status: 'Backlog', labels})).toBe(false)
+  })
+
+  it('gets the tint on the Boards view, and style.css has it', () => {
+    expect(src('main.ts')).toContain("${isFrozen(c) ? ' frozen' : ''}")
+    expect(src('style.css')).toMatch(/\.kcard\.frozen \{ --muted: #[0-9a-f]{6}; background: color-mix\(in srgb, var\(--frozen\)/)
+  })
+
+  it('keeps its tint when the move cue ends', () => {
+    const cue = src('style.css').match(/@keyframes kcard-moved \{[\s\S]*?\n\}/)![0]
+    expect(cue.match(/100% \{[^}]*\}/)![0]).not.toContain('background')
   })
 })
 

@@ -12,6 +12,7 @@
   --error: #f85149;
   --merging: #a371f7;
   --interactive: #58a6ff;
+  --frozen: #cffafe;   /* slow track (#993): a very light cyan */
 }
 * { box-sizing: border-box; }
 body {
@@ -235,6 +236,9 @@ tr.row-parked td { opacity: 0.9; }
 .kcard { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px; font-size: 12px; }
 .kcard.kind-pr { border-left: 3px solid var(--program); }
 .kcard.kind-issue { border-left: 3px solid var(--working); }
+/* A slow-track card in Backlog is frozen (#993, label-pill.ts isFrozen). The left edge keeps the
+   color of the card kind. The gray text is lighter, so it reads on the tint. */
+.kcard.frozen { --muted: #c3c9d1; background: color-mix(in srgb, var(--frozen) 24%, var(--bg)); border-top-color: var(--frozen); border-right-color: var(--frozen); border-bottom-color: var(--frozen); }
 .kref { color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; }
 .kkind { font-size: 11px; }
 .kref .badge { font-size: 10px; padding: 0 6px; }
@@ -244,8 +248,9 @@ tr.row-parked td { opacity: 0.9; }
 .klabels .lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lbl { font-size: 10px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); color: var(--muted); }
 .lbl-fast-track { color: #0b0d10; background: var(--working); border-color: var(--working); }
-.lbl-human-review { color: #0b0d10; background: var(--program); border-color: var(--program); }
-.lbl-slow-track { color: #0b0d10; background: var(--idle); border-color: var(--idle); }
+/* #993: gold means that something waits for a person, as in the Human Review tone. */
+.lbl-human-review { color: #0b0d10; background: var(--idle); border-color: var(--idle); }
+.lbl-slow-track { color: #0b0d10; background: var(--frozen); border-color: var(--frozen); }
 .lbl-blocked { color: #fff; background: var(--error); border-color: var(--error); }
 
 /* all boards (tangentswarm #512): swimlanes, or one set of columns with a board tag per card */
@@ -565,7 +570,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 @keyframes kcard-moved {
   0% { transform: translateX(-14px); background: rgba(245, 197, 66, 0.35); box-shadow: 0 0 0 2px #f5c542; }
   25% { transform: translateX(0); }
-  100% { background: var(--bg); box-shadow: 0 0 0 0 transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }   /* back to the card's own background, also a frozen one (#993) */
 }
 .kcard.moved { animation: kcard-moved 2.4s ease-out 1; }
 @keyframes sq-moved {
