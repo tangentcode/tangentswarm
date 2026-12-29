@@ -19,7 +19,8 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
      (tangentswarm.gatelock) instead of giving up; the daemon runs each one under the lock.
   3. The cascade is queued when main moved, or as a backstop while the place holds a PR or
      a PR waits for it (stagingplace.backstop, every stagingplace.EVERY s), or while revives
-     or worker starts wait in slots.json (waiters_due, every WAITERS_EVERY s; #709).
+     or worker starts wait in slots.json (waiters_due, every WAITERS_EVERY s; #709), or a
+     capacity gate refused a new-work start and there is capacity now (#994).
 
   tangentswarm #136: every event that frees a Human Review slot (a merge, a close, a reject,
   any move out) sends SIGUSR1, so the refill starts within a second. The movers read a board
@@ -312,7 +313,9 @@ def waiters_due(now=None, path=None):
     the idle sweep resumes is queued there too) and the held worker starts (retry_starts of
     slots 'unstarted'). With no webhook event, nothing else queues the cascade, so they waited
     for hours. A queued revive that backs off (slots.backing_off) does not count: the cascade
-    would skip it. Local file reads only (slots.json): no GitHub quota when nothing waits.
+    would skip it. Local reads only (slots.json, the host state): no GitHub quota when nothing waits.
+    tangentswarm #994: also a new-work start that a capacity gate refused (slots.start_refused),
+    once slots.capacity() admits a start again; until then the cascade would only refuse it again.
     The held wakes of Project 6 (parking.retry_held) are not counted: this daemon retries them
     itself, with no cascade."""
     from . import slots
@@ -321,10 +324,19 @@ def waiters_due(now=None, path=None):
         revives = [k for k, rec in st['queued'].items()
                    if isinstance(rec, dict) and not slots.backing_off(rec, now)]
         starts = list(st['unstarted'])
+        refused = sorted(st['refused'])
     except Exception:
         return None
+    if refused:
+        try:
+            if slots.capacity()[0] <= 0:
+                refused = []
+        except Exception as e:  # the other waiters still count
+            say(f"refused starts: the capacity was not read: {type(e).__name__}: {str(e)[:160]}")
+            refused = []
     parts = ([f"{len(revives)} queued revive(s)"] if revives else []) + \
-        ([f"{len(starts)} held worker start(s)"] if starts else [])
+        ([f"{len(starts)} held worker start(s)"] if starts else []) + \
+        ([f"refused new-work start(s) of {', '.join(refused)}"] if refused else [])
     return ' and '.join(parts) + ' wait for the cascade' if parts else None
 
 
