@@ -285,30 +285,62 @@ def test_a_comment_during_the_tell_reaches_the_worker(r):
     assert [t for _, t in r.ops.told] == [FQ.GO_ON.format(n=1342), FQ.READ_IT.format(n=1342)]
 
 
-@pytest.mark.parametrize('later', ['handoff', 'tell'])
-def test_a_handoff_and_a_fallback_that_both_fail_are_tried_again(r, later):  # class 3, Codex on PR #923
+def owed(r):
+    """The card is in In Progress, and neither the handoff nor the text went through."""
     r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
-    freed, lines = r.run()
-    assert freed == {1342} and 'tried again' in lines[0] and 'told the worker' not in lines[0]
+    out = r.run()
+    r.t += FQ.RETRY
+    return out
+
+
+def pending():
+    return json.loads(FQ.state_path().read_text())[f'{P}#1342'].get('pending')
+
+
+def test_a_handoff_and_a_fallback_that_both_fail_are_tried_again(r):  # class 3, Codex on PR #923
+    freed, lines = owed(r)
+    assert freed == {1342} and 'tried again' in lines[0]
+    r.t -= 1
     assert r.run({}, elsewhere=[1342]) == (set(), [])  # the card left Needs Input; not before RETRY
-    r.t += FQ.RETRY
+    r.t += 1
     r.run({}, elsewhere=[1342])                        # it fails again: still owed
-    r.ops.handoff_ok, r.ops.takes = later == 'handoff', True
-    r.t += FQ.RETRY
-    r.run({}, elsewhere=[1342])
-    r.t += FQ.RETRY
-    r.run({}, elsewhere=[1342])
-    assert (len(r.ops.handoffs), len(r.ops.told)) == ((1, 0) if later == 'handoff' else (0, 1))
-    assert r.ops.moves == [1342]
+    assert pending()
+    r.ops.handoff_ok = r.ops.takes = True
+    for _ in range(2):
+        r.t += FQ.RETRY
+        r.run({}, elsewhere=[1342])
+    # a late pass never forces the old done report: the worker is told once, and hands off itself
+    assert r.ops.handoffs == [] and len(r.ops.told) == 1 and not pending() and r.ops.moves == [1342]
+
+
+@pytest.mark.parametrize('col', [IP, NI_])
+def test_a_newer_question_ends_an_owed_handoff(r, col):  # classes 1 and 5, Codex on PR #923
+    """The worker asked a real question since, and its answer can ask for more work."""
+    owed(r)
+    r.q = dict(r.q, id='C2', at=r.t, answered=col == IP, text=body(1342, 'Red or blue?', how='reported with report_status'))
+    r.ops.cols[1342], r.ops.handoff_ok, r.ops.takes = col, True, True
+    r.run(*([{}] if col == IP else []), elsewhere=[1342] if col == IP else [])
+    assert r.ops.handoffs == [] and r.ops.told == [] and not pending() and r.ops.moves == [1342]
+    assert 1342 in r.ops.claims  # it can be the claim of the relay of the new answer
+
+
+def test_a_comment_after_the_done_report_stops_the_handoff(r):  # class 5: the comment can ask for more work
+    r.ops.window = 'w'
+    reads = []
+
+    def read(n):
+        reads.append(n)
+        return dict(r.q, answered=len(reads) > 1)
+    FQ.release_pass({}, {1342: 'T'}, P, read, now=lambda: r.t, ops=r.ops)
+    assert r.ops.moves == [1342] and r.ops.handoffs == [] and not pending()
+    assert [t for _, t in r.ops.told] == [FQ.READ_IT.format(n=1342)]
 
 
 def test_an_owed_handoff_is_dropped_when_the_card_moves_on(r):  # class 1
-    r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
-    r.run()
-    r.ops.cols[1342], r.ops.handoff_ok = board.AUTO_REVIEW, True
-    r.t += FQ.RETRY
+    owed(r)
+    r.ops.cols[1342], r.ops.handoff_ok, r.ops.takes = board.AUTO_REVIEW, True, True
     r.run({}, elsewhere=[1342])
-    assert r.ops.handoffs == [] and 'pending' not in json.loads(FQ.state_path().read_text())[f'{P}#1342']
+    assert r.ops.handoffs == r.ops.told == [] and not pending()
 
 
 @pytest.mark.parametrize('col, handoffs', [(IP, 1), (board.BLOCKED, 0)])
@@ -328,12 +360,10 @@ def test_a_done_worker_whose_card_is_moved_by_hand_is_not_lost(r, col, handoffs)
 
 
 def test_an_owed_handoff_is_kept_by_repo(r):  # class 4
-    r.ops.window, r.ops.handoff_ok, r.ops.takes = 'w', False, False
-    r.run()
-    r.ops.handoff_ok = True
-    r.t += FQ.RETRY
+    owed(r)
+    r.ops.handoff_ok = r.ops.takes = True
     FQ.release_pass({}, {}, 'tangentcode/other', lambda n: None, now=lambda: r.t, ops=r.ops)
-    assert r.ops.handoffs == []
+    assert r.ops.handoffs == r.ops.told == [] and pending()
 
 
 def test_a_failed_tell_gives_the_claim_back_and_is_tried_again(r):  # classes 3 and 6

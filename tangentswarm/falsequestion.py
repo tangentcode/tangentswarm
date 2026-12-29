@@ -19,7 +19,10 @@ One pass runs at a time (a lock beside STATE_FILE). The order: claim the answer
 (webhook.claim_answer, so no other relay resumes the worker too), tell the worker, note that,
 read the question and the card again, move the card. For a worker that reported done, the
 handoff can run only after the move, so it is noted as 'pending' first and stays noted until the
-handoff is queued or the worker is told, also when the card has left Needs Input. A claim that
+handoff is queued or the worker is told, also when the card has left Needs Input. The done
+report is used only right after the move. Later it can be stale (a new question, an answer, new
+work), so a later pass never hands off: it tells the worker to go on, and the worker hands off
+itself. A newer question ends the debt. A claim that
 someone else holds proves nothing (that relay can still fail), so it is tried again. Our own
 claim is given back when a newer question replaces the status report. Each failure is tried
 again after RETRY s, and the normal routing (the owner bot, then Michal) goes on meanwhile.
@@ -215,10 +218,10 @@ def _pass(cards, repo, read, elsewhere, now, path, ops):
     for k in sorted(recs):  # the deliveries that an earlier pass still owes, wherever the card is
         if k.rsplit('#', 1)[0] == repo and recs[k].get('pending') and now() >= (recs[k].get('pending_at') or 0):
             try:
-                line = _deliver(int(k.rsplit('#', 1)[1]), k, recs[k]['pending'], ops, now, path)
+                line = _late(int(k.rsplit('#', 1)[1]), k, recs[k]['pending'], read, ops, path)
             except Exception as e:
                 _note(path, k, pending_at=now() + RETRY)
-                line = f"{k}: the late handoff failed: {type(e).__name__}: {str(e)[:160]}"
+                line = f"{k}: the late delivery failed: {type(e).__name__}: {str(e)[:160]}"
             if line:
                 out.append(line)
     with _state(path) as d:
@@ -237,28 +240,26 @@ def _pass(cards, repo, read, elsewhere, now, path, ops):
     return freed, out
 
 
-def _deliver(n, k, pending, ops, now, path):
-    """Queue the handoff that card n is owed, else tell its worker to go on. The debt is dropped
-    only when one of them went through, or when the card is not in In Progress (its new column
-    decides). In Needs Input the move is still to do (_one). Returns the log line or None."""
+def _late(n, k, pending, read, ops, path):
+    """An earlier pass moved card n, but neither its handoff nor its text went through: tell the
+    worker to go on. The state is read again first. Nothing is owed when a newer question came,
+    or when the card is not in In Progress (its new column decides). In Needs Input the move is
+    still to do (_one). Returns the log line or None."""
+    q = read(n)
     _, col = ops.card(n)
-    if col == board.NEEDS_INPUT:
+    newer = q and q['id'] != pending['id']
+    if col == board.NEEDS_INPUT and not newer:
         return None
-    if col != board.IN_PROGRESS:
-        ops.unclaim(n)
+    if newer or col != board.IN_PROGRESS:
+        if not newer:  # after a newer question, the claim can belong to the relay of its answer
+            ops.unclaim(n)
         _note(path, k, pending=None, pending_at=None)
-        return f"{k}: the card is in {col or 'no column'} now: no handoff"
-    try:
-        ops.hand_off(n, pending['window'])
-        did = 'its worker reported done: queued the handoff'
-    except Exception as ex:
-        ok, said = ops.tell(n, GO_ON.format(n=n))
-        if not ok:
-            raise RuntimeError(f"the handoff was not queued ({str(ex)[:120]}) and no worker could take the "
-                               f"text ({said})") from ex
-        did = f"the handoff was not queued ({str(ex)[:120]}): told the worker to go on"
+        return f"{k}: {'a newer question came' if newer else f'the card is in {col} now'}: no late delivery"
+    ok, said = ops.tell(n, GO_ON.format(n=n))
+    if not ok:
+        raise RuntimeError(f"no worker could take it ({said})")
     _note(path, k, pending=None, pending_at=None, released=pending['id'])
-    return f"{k}: {did}"
+    return f"{k}: told the worker to go on"
 
 
 def _one(n, k, rec, read, ops, now, path):
@@ -314,11 +315,18 @@ def _one(n, k, rec, read, ops, now, path):
         ok, said = ops.tell(n, READ_IT.format(n=n))
         if not ok:
             raise RuntimeError(f"the new comment did not reach the worker ({said})")
-        _note(path, k, read_it=True)
+        pending = None  # the done report is older than the comment: the worker decides what is left
+        _note(path, k, read_it=True, pending=None, pending_at=None)
     item, col = ops.card(n)
     if not item or col != board.NEEDS_INPUT:
         line = f"{k}: the card is in {col or 'no column'} now: not moved"
-        return line + (f"; {_owed(n, k, pending, ops, now, path)}" if pending else '; the worker goes on'), False
+        if pending and col == board.IN_PROGRESS:  # a hand move: our claim kept the webhook from resuming it
+            return f"{line}; {_owed(n, k, pending, ops, now, path)}", False
+        if pending:
+            ops.unclaim(n)
+            _note(path, k, pending=None, pending_at=None)
+            return line, False
+        return line + '; the worker goes on', False
     if ops.move(n, item) is False:
         if pending:
             ops.unclaim(n)
@@ -338,9 +346,20 @@ def _superseded(n, k, ops, path):
 
 
 def _owed(n, k, pending, ops, now, path):
-    """_deliver right after the move. A failure stays noted, and a later pass tries it again."""
+    """The handoff that card n is owed, right after the move (the question and the card were just
+    read), else tell its worker to go on. When both fail the debt stays noted for _late."""
     try:
-        return _deliver(n, k, pending, ops, now, path) or 'the handoff waits for the move'
+        try:
+            ops.hand_off(n, pending['window'])
+            did = 'its worker reported done: queued the handoff'
+        except Exception as ex:
+            did = f"the handoff was not queued ({str(ex)[:120]}): told the worker to go on"
+            ok, said = ops.tell(n, GO_ON.format(n=n))
+            if not ok:
+                raise RuntimeError(f"the handoff was not queued ({str(ex)[:120]}) and no worker could take the "
+                                   f"text ({said})") from ex
     except Exception as e:
         _note(path, k, pending_at=now() + RETRY)
-        return f"the handoff failed, and is tried again: {type(e).__name__}: {str(e)[:160]}"
+        return f"the delivery failed, and is tried again: {type(e).__name__}: {str(e)[:260]}"
+    _note(path, k, pending=None, pending_at=None)
+    return did
