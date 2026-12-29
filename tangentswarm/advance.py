@@ -46,7 +46,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, localcfg, proc, readyreview, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
@@ -68,6 +68,7 @@ DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then ac
 # fill_pages reads their older pages with the same fields.
 REVIEW_NODES = 'nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}'
 THREAD_NODES = 'nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}'
+COMMENT_NODES = 'nodes{author{__typename login} body createdAt updatedAt}'
 PAGE = 100       # nodes in one older page (GitHub's limit for one connection read)
 PAGES_MAX = 20   # older pages that one read follows; more fails closed (hasPreviousPage stays)
 READ_TRIES = 3   # whole reads when a page shows another head; then the read is {} (no head)
@@ -79,7 +80,7 @@ class HeadMoved(Exception):
 
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
- comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
+ comments(last:40){nodes{author{__typename login} body createdAt updatedAt} pageInfo{hasPreviousPage startCursor}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){pageInfo{hasPreviousPage startCursor} """ + REVIEW_NODES + """}
@@ -231,11 +232,11 @@ def _read_whole(pr, key):
 
 
 def page_query(repo, n, key, before):
-    """tangentswarm #621: the read of one older page of connection key ('reviews' or
-    'reviewThreads') of PR n: the PAGE nodes before cursor before. The cursor is in the query
+    """tangentswarm #621: the read of one older page of connection key ('reviews',
+    'reviewThreads' or 'comments') of PR n: the PAGE nodes before cursor before. The cursor is in the query
     text as a JSON string. It reads the head too, so a page of another head is never joined."""
     owner, name = repo.split('/', 1)
-    nodes = REVIEW_NODES if key == 'reviews' else THREAD_NODES
+    nodes = {'reviews': REVIEW_NODES, 'reviewThreads': THREAD_NODES, 'comments': COMMENT_NODES}[key]
     return (f'query{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{p: pullRequest(number:{int(n)}){{'
             f'headRefOid {key}(last:{PAGE},before:{json.dumps(str(before))}){{'
             f'pageInfo{{hasPreviousPage startCursor}} {nodes}}}}}}}}}')
@@ -252,11 +253,14 @@ def fill_pages(gql, repo, n, pr):
     still True) with the reason in its 'cut'. A page that shows another head raises HeadMoved:
     the whole snapshot is old (its receipt, reviews and comments are of the old head), so the
     caller reads the PR again (read_whole). A GraphQL rate limit is raised (the caller queues
-    the run). Other errors are never raised."""
+    the run). Other errors are never raised. tangentswarm #946: a Start-only PR with no changed
+    file gets every comment too, since its no-code waiver (nocode.waived) is only a comment."""
     if not isinstance(pr, dict) or not pr:
         return pr
     for key in ('reviews', 'reviewThreads'):
         pr = _fill(gql, repo, n, pr, key)
+    if empty_diff(pr) and start_only(pr):  # tangentswarm #946: a no-code waiver can be an old comment
+        pr = _fill(gql, repo, n, pr, 'comments')
     return pr
 
 
@@ -717,7 +721,8 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
       empty     the diff against the base is not empty (else: Needs Input, close as
                 superseded? superseded_to_needs_input). tangentswarm #432: an empty PR whose
                 only commit is the Start commit fails with kind 'unbuilt' instead: it was
-                never built, so no superseded question
+                never built, so no superseded question. tangentswarm #946: unless it is a
+                finished no-code PR (nocode.finished); then the facts below decide
       carries   it carries no commit of another open PR that is not on main yet (carried);
                 the reason names that PR, which has to land first
     prs: open_pr_commits(), or a function that returns it (default: one read of the repo's
@@ -727,9 +732,10 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
     if not head or now != head:
         return 'head', f"head moved to {now[:8] or '-'}, not {(head or '-')[:8]}"
     if empty_diff(d):
-        if start_only(d):  # tangentswarm #432: never asked "superseded?"
-            return 'unbuilt', f"{UNBUILT_WHY} at {head[:8]}"
-        return 'empty', f"{EMPTY_WHY} at {head[:8]}"
+        if not start_only(d):
+            return 'empty', f"{EMPTY_WHY} at {head[:8]}"
+        if not nocode.finished(d, repo):  # tangentswarm #432: never asked "superseded?"; #946: work off-repo
+            return 'unbuilt', f"{UNBUILT_WHY} at {head[:8]}; {nocode.HOW}"
     if d.get('isDraft'):
         return 'draft', 'draft'
     q = open_question(d, repo)
@@ -796,6 +802,9 @@ def minbot_state(d, resolved=(), waits=None):
     end = readyreview.wait_end(d)
     if end is not None:
         extra['ready_wait'] = end
+    done = nocode.finished(d) if empty_diff(d) and start_only(d) else None
+    if done:  # tangentswarm #946: a report or waiver after an 'unbuilt' failure is a change
+        extra['no_code'] = done
     return {**extra, 'head': d.get('headRefOid') or '',
             'decision': codex_decision(d)[0],
             'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
@@ -839,7 +848,7 @@ def save_failed(n, state):
 
 def minbot_facts(head):
     """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
-    return (f"MinBot check passed on {head[:8]}: a diff that is not empty, not a draft, no open question, "
+    return (f"MinBot check passed on {head[:8]}: a diff that is not empty (or a finished no-code PR), not a draft, no open question, "
             "no conflict with main, Codex clean with no open Codex thread, no commit of another open PR, "
             "every CI job green")
 

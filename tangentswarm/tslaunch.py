@@ -95,7 +95,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, runners, stacked, startgate, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, nocode, p6cap, runnerfield, runners, stacked, startgate, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -344,7 +344,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
         "post a PR comment whose first line is exactly `MERGE-READY <full head sha>`. Print MERGE-READY "
         "as the last line too, with the PR URL, the check result, and a short summary. Do not merge. "
         "Report done also when you changed nothing (a finding you found already fixed).\n\n"
-        + CLOSING_RULE + "\n\n"
+        + CLOSING_RULE + " " + nocode.BRIEF_RULE + "\n\n"
         f"If you find the work is already done on {base} or the PR is irrelevant, say so with evidence "
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
