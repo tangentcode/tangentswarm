@@ -1,0 +1,28 @@
+# swarm-tmux with OAuth, for clients that can't send an API key (e.g. Grok connectors).
+# Same code as swarm-mcp-apikey.service. Sign-in is the Minavo login at auth.minavo.app, with
+# no approval code (tangentswarm #945). Only the accounts in ALLOWED_SUBJECTS get in.
+# auth-minavo must list the --public-url below in its OAUTH_AUDIENCES first.
+[Unit]
+Description=tangentswarm MCP server (Streamable HTTP + auth.minavo.app OAuth, loopback only)
+
+[Service]
+Environment=TANGENTSWARM_STATE_DIR=%h/.local/state/swarm-tmux-oauth
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=TANGENTSWARM_AUTH_JWKS_URL=https://auth.minavo.app/jwks.json
+Environment=TANGENTSWARM_AUTH_SUBJECT_CLAIM=uid
+Environment=TANGENTSWARM_AUTH_ALLOWED_SUBJECTS=tangentstorm
+Environment="TANGENTSWARM_AUTH_REQUIRED_SCOPES=tangentswarm:read tangentswarm:shell"
+Environment="TANGENTSWARM_AUTH_GRANTED_SCOPES=tangentswarm:read tangentswarm:shell"
+# auth.minavo.app refuses scopes it does not know, so clients ask for its smallest one.
+# The scope gives nothing here, and the token is only for this server.
+Environment=TANGENTSWARM_AUTH_ADVERTISED_SCOPES=files:read
+Environment=TANGENTSWARM_AUTH_ACCEPT_LOCAL_TOKENS=false
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+ExecStart=%h/.venvs/swarm-tmux/bin/swarm-mcp --http --auth-mode external --host 127.0.0.1 --port 8767 --public-url https://swarm.tangentcode.com/mcp/tmux --issuer https://auth.minavo.app
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

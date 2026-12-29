@@ -8,6 +8,9 @@ and the authorization-server routes) and adds one of two modes.
   tokens against the issuer's JWKS (signature, iss, aud or resource, exp, scope).
   For opaque tokens it falls back to RFC 7662 introspection when that is set up.
   It also accepts tokens issued locally with `swarm auth token issue`.
+  An issuer with open sign-up (auth.minavo.app, #945) needs allowed_subjects: only those
+  accounts get in. Such an issuer does not know the tangentswarm:* scopes, so
+  granted_scopes gives them to the allowed accounts here.
 
 * Mode "builtin" runs a small authorization server (OAuthAuthorizationServerProvider)
   that stores its state in sqlite at ~/.local/state/tangentswarm/auth.db. It supports:
@@ -37,6 +40,7 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -106,6 +110,15 @@ class AuthConfig:
     introspection_client_id: str | None = None
     introspection_client_secret: str | None = None
     accept_local_tokens: bool = True
+    # external mode: the accounts that may connect, as values of subject_claim. None: any
+    # account of the issuer, with the scopes in its token.
+    allowed_subjects: list[str] | None = None
+    subject_claim: str = 'sub'
+    # external mode: scopes every allowed account gets, in place of the token's own scopes
+    granted_scopes: list[str] | None = None
+    # external mode: scopes_supported in the resource metadata, which clients ask the issuer
+    # for. None: required_scopes, or nothing when granted_scopes is set.
+    advertised_scopes: list[str] | None = None
     access_token_ttl: int = 3600
     refresh_token_ttl: int = 30 * 24 * 3600
     leeway: int = 30
@@ -115,6 +128,16 @@ class AuthConfig:
             raise ValueError(f"auth mode must be 'builtin', 'external' or 'apikey', not {self.mode!r}")
         if self.mode == 'external' and not self.issuer_url:
             raise ValueError('external auth mode needs issuer_url (TANGENTSWARM_AUTH_ISSUER)')
+        if self.mode == 'external':
+            # set but empty is a mistake, and must not open the server to every account
+            if self.allowed_subjects is not None and not self.allowed_subjects:
+                raise ValueError('allowed_subjects (TANGENTSWARM_AUTH_ALLOWED_SUBJECTS) is set but empty')
+            if self.granted_scopes is not None:
+                if not self.allowed_subjects:
+                    raise ValueError('granted_scopes needs allowed_subjects (TANGENTSWARM_AUTH_ALLOWED_SUBJECTS)')
+                unknown = [s for s in self.granted_scopes if s not in ISSUABLE_SCOPES]
+                if unknown or not self.granted_scopes:
+                    raise ValueError(f'granted_scopes must name scopes of {ISSUABLE_SCOPES}, not {unknown}')
         return self
 
 
@@ -125,10 +148,25 @@ ENV_KEYS = {
     'audience': 'TANGENTSWARM_AUTH_AUDIENCE',
     'jwks_url': 'TANGENTSWARM_AUTH_JWKS_URL',
     'jwks_file': 'TANGENTSWARM_AUTH_JWKS_FILE',
+    'subject_claim': 'TANGENTSWARM_AUTH_SUBJECT_CLAIM',
     'introspection_url': 'TANGENTSWARM_AUTH_INTROSPECTION_URL',
     'introspection_client_id': 'TANGENTSWARM_AUTH_INTROSPECTION_CLIENT_ID',
     'introspection_client_secret': 'TANGENTSWARM_AUTH_INTROSPECTION_CLIENT_SECRET',
 }
+
+LIST_ENV_KEYS = {
+    'required_scopes': 'TANGENTSWARM_AUTH_REQUIRED_SCOPES',
+    'allowed_subjects': 'TANGENTSWARM_AUTH_ALLOWED_SUBJECTS',
+    'granted_scopes': 'TANGENTSWARM_AUTH_GRANTED_SCOPES',
+    'advertised_scopes': 'TANGENTSWARM_AUTH_ADVERTISED_SCOPES',
+}
+
+
+def _str_list(val):
+    """A YAML list setting as strings. A scalar is a space-separated list; ids may be numbers."""
+    if isinstance(val, (list, tuple)):
+        return [str(v) for v in val]
+    return str(val).split()
 
 
 def load_auth_config(host='127.0.0.1', port=8765, path='/mcp', overrides=None):
@@ -145,12 +183,18 @@ def load_auth_config(host='127.0.0.1', port=8765, path='/mcp', overrides=None):
         or data.pop('introspection_client_secret_file', None)
     if secret_file and not data.get('introspection_client_secret'):
         data['introspection_client_secret'] = open(os.path.expanduser(secret_file)).read().strip()
-    scopes = _env_list('TANGENTSWARM_AUTH_REQUIRED_SCOPES')
-    if scopes is not None:
-        data['required_scopes'] = scopes
+    for key, env in LIST_ENV_KEYS.items():
+        val = _env_list(env)
+        if val is not None:
+            data[key] = val
     if os.environ.get('TANGENTSWARM_AUTH_ACCEPT_LOCAL_TOKENS'):
         data['accept_local_tokens'] = os.environ['TANGENTSWARM_AUTH_ACCEPT_LOCAL_TOKENS'].lower() in ('1', 'true', 'yes')
     data.update({k: v for k, v in (overrides or {}).items() if v is not None})
+
+    for key in LIST_ENV_KEYS:
+        if key in data:
+            # `allowed_subjects:` with no value is an empty list, which validate() refuses
+            data[key] = _str_list(data[key] if data[key] is not None else [])
 
     known = {f for f in AuthConfig.__dataclass_fields__}
     cfg = AuthConfig(**{k: v for k, v in data.items() if k in known})
@@ -163,8 +207,6 @@ def load_auth_config(host='127.0.0.1', port=8765, path='/mcp', overrides=None):
         cfg.issuer_url = f"{u.scheme}://{u.netloc}"
     if not cfg.audience:
         cfg.audience = cfg.resource_url
-    if isinstance(cfg.required_scopes, str):
-        cfg.required_scopes = cfg.required_scopes.split()
     return cfg.validate()
 
 
@@ -628,13 +670,30 @@ class ExternalTokenVerifier:
             return None
         return claims
 
+    def _subject_ok(self, claims):
+        """The token's account is on the allowlist, when there is one. Fails closed on a
+        missing or odd claim."""
+        cfg = self.config
+        if cfg.allowed_subjects is None:
+            return True
+        who = claims.get(cfg.subject_claim)
+        if isinstance(who, (str, int)) and not isinstance(who, bool) and str(who) in cfg.allowed_subjects:
+            return True
+        print(f'[tangentswarm] refused a token of {cfg.issuer_url}: {cfg.subject_claim}={who!r} '
+              'is not in allowed_subjects', file=sys.stderr, flush=True)
+        return False
+
     def _to_access_token(self, token, claims):
         from mcp.server.auth.provider import AccessToken
+        if not self._subject_ok(claims):
+            return None
         return AccessToken(token=token,
                            client_id=str(claims.get('client_id') or claims.get('azp') or claims.get('sub') or 'unknown'),
-                           scopes=scopes_from_claims(claims),
+                           scopes=(list(self.config.granted_scopes) if self.config.granted_scopes is not None
+                                   else scopes_from_claims(claims)),
                            expires_at=int(claims['exp']) if claims.get('exp') else None,
-                           resource=self.config.resource_url, subject=claims.get('sub'),
+                           resource=self.config.resource_url,
+                           subject=str(claims['sub']) if claims.get('sub') is not None else None,
                            claims={'iss': claims.get('iss')})
 
     def verify_sync(self, token):
