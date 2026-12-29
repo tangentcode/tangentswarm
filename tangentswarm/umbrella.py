@@ -34,6 +34,7 @@ _REF = r'(?:[\w.-]+/[\w.-]+)?#\d+\b|https?://github\.com/[\w.-]+/[\w.-]+/(?:issu
 _ITEM = re.compile(rf'^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(?:\*\*|__)?\[?(?:{_REF})')
 _HEADING = re.compile(r'^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$')
 _CHILDREN = re.compile(r'^(?:open\s+)?(?:child|sub)[- ]?(?:issues?|tickets?)\s*(?:\(.*\))?\s*:?$', re.I)
+_REF_PARTS = re.compile(r'(?:([\w.-]+/[\w.-]+)?#|github\.com/([\w.-]+/[\w.-]+)/issues/)(\d+)\b')
 _COMMENT = re.compile(r'<!--.*?-->', re.S)
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
@@ -58,7 +59,8 @@ def _lines(body):
     return out
 
 
-def _lists_children(lines):
+def _child_items(lines):
+    """The list items of the "Child issues" sections that start with an issue reference."""
     level = 0  # of the open "Child issues" section; 0: outside
     for line in lines:
         m = _HEADING.match(line)
@@ -68,8 +70,22 @@ def _lists_children(lines):
             elif len(m.group(1)) <= level:
                 level = 0
         elif level and _ITEM.match(line):
-            return True
-    return False
+            yield line
+
+
+def _lists_children(lines):
+    return any(True for _ in _child_items(lines))
+
+
+def children(body, repo):
+    """{(repo, number)} of the child issues that body lists in a "Child issues" section: the
+    first reference of each item (tangentswarm #988). A bare #N is an issue of repo."""
+    out = set()
+    for line in _child_items(_lines(body)):
+        m = _REF_PARTS.search(_ITEM.match(line).group(0))
+        if m:  # a pull request URL is no child issue
+            out.add((m.group(1) or m.group(2) or repo, int(m.group(3))))
+    return out
 
 
 def _native(issue):

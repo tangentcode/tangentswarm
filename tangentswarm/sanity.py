@@ -136,7 +136,8 @@ RULES = {
     'active-work2': 'Active holds only issues without the work2 label.',
     'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column. '
                        'A pull request with the blocked label may wait in Blocked.',
-    'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue.',
+    'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue, or to several '
+                            'that are linked as parent and child or have an approved combined scope.',
     'duplicate-claudes': 'One Claude per worktree.',
     'exit-menu': 'Nothing of a worker runs after its report (tangentswarm #307), so no Claude stays on '
                  "its /exit menu 'Background work is running'.",
@@ -404,7 +405,7 @@ def read_labels(g):
     return blocked.label_findings((g or {}).get('gql'))
 
 
-def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
+def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False, combined=()):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
     a launch in flight (Active before its draft PR); hold_prs: {(repo, n)} of PRs whose Claude
     is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79).
@@ -412,7 +413,8 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
     methodology workflow.md "Park a worker session"): each counts as a live worker. None: the
     parked record was not read, so no-live-claude is not checked in this pass.
     left_ni: {(repo, n)} of PRs seen in Needs Input in the last NI_GRACE s (#286). held: the
-    platform start hold is on (#286): a platform PR waits for its start, it is not stuck."""
+    platform start hold is on (#286): a platform PR waits for its start, it is not stuck.
+    combined: {(repo, n)} of the PRs that may close several Active issues (combined_prs, #988)."""
     out, unknown = [], {}
     for c in cards:
         what = f"{'PR' if c['kind'] == 'pr' else 'issue'} {c['repo']}#{c['n']}"
@@ -454,7 +456,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
     out += _claude_rules(cards, claudes, hold_prs, parked, left_ni, held)
-    out += _active_rules(cards, hold_issues)
+    out += _active_rules(cards, hold_issues, combined)
     return sorted(out, key=lambda f: f['key'])
 
 
@@ -509,13 +511,46 @@ def _waits_blocked(card):
     return card['col'] == board.BLOCKED and BLOCKED_LABEL in (card.get('labels') or ())
 
 
-def _active_rules(cards, hold_issues):
-    """The Active rules, on boards with issue data (closes is not None)."""
+def _owners(cards):
+    """The issue keys (board, repo, n) in Active, or in a column that still owns its PR (#82)."""
+    return {(c['board'], c['repo'], c['n']) for c in cards if c['kind'] == 'issue'
+            and (c['col'] == board.ACTIVE or c['col'] in valid_extra(c['board']))}
+
+
+def combined_prs(cards, gql, failed=None):
+    """{(repo, n)} of the flow PRs with two or more Active issues that may keep them all
+    (tangentswarm #988, combined.py). Each such PR is read now and judged by oneactive.judge, so
+    this check and the fixer always agree. A PR whose read fails is in the set too (not known, so
+    no finding in this pass), and the error goes in failed['combined']: the pass runs again."""
+    from . import oneactive
+    owners, out = _owners(cards), set()
+    for p in cards:
+        if p['kind'] != 'pr' or not p['closes'] or p['col'] not in FLOW_COLS:
+            continue
+        if sum((p['board'], p['repo'], i) in owners for i, labels in p['closes'] if WORK2 not in labels) < 2:
+            continue
+        try:
+            pr = oneactive.read_pr(gql, p['repo'], p['n'])
+            v = oneactive.judge(pr, board.by_number(p['board']), p['repo'],
+                                approval=oneactive.approval_of(gql, pr, p['repo']))
+            ok = v['kind'] == 'ok'
+        except Exception as e:
+            if failed is None:
+                raise
+            failed['combined'] = f"{p['repo']}#{p['n']}: {type(e).__name__}: {str(e)[:200]}"
+            ok = True
+        if ok:
+            out.add((p['repo'], p['n']))
+    return out
+
+
+def _active_rules(cards, hold_issues, combined=()):
+    """The Active rules, on boards with issue data (closes is not None). combined: combined_prs."""
     out = []
     prs = [c for c in cards if c['kind'] == 'pr' and c['closes'] is not None]
     issues = {(c['board'], c['repo'], c['n']): c for c in cards if c['kind'] == 'issue'}
     active = {k for k, c in issues.items() if c['col'] == board.ACTIVE}
-    owners = active | {k for k, c in issues.items() if c['col'] in valid_extra(c['board'])}  # #82 addendum
+    owners = _owners(cards)
     # issue key -> PR numbers: open (any column), counted (flow, Deferred: #82 addendum, or Blocked with
     # the blocked label: tangentswarm #478), flow
     open_by_issue, counted_by_issue, flow_by_issue = {}, {}, {}
@@ -540,7 +575,7 @@ def _active_rules(cards, hold_issues):
             # has the blocked label (tangentswarm #607): its PR follows the hold to Blocked
             # (blocked.follow), and on a board without Blocked it waits where it is
             continue
-        if n_active != 1:
+        if n_active != 1 and not (n_active > 1 and (p['repo'], p['n']) in combined):
             which = ', '.join(f"#{i}" for i in mine) or 'no issue (no closing link)'
             out.append(finding('flow-pr-active-count', f"PR {p['repo']}#{p['n']} in {p['col']} closes {which}; "
                                                        f"{n_active} of them in Active (must be exactly 1)",
@@ -861,7 +896,7 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     # #286: a PR that just left Needs Input, or a platform PR behind the start hold, waits for a Claude
     left_ni = needs_input_seen(cards, now, record=record)
     found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
-                  parked, left_ni, start_held())
+                  parked, left_ni, start_held(), combined_prs(cards, g.get('gql'), failed))
     if menus is None:  # tangentswarm #366: a Claude on its /exit menu is blocked, not idle
         from . import exitmenu
         try:

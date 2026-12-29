@@ -644,6 +644,20 @@ class TSLauncher:
         self.linked = {int(pr) for pr, _ in out}
         return out
 
+    def own_pr_ok(self, node):
+        """tangentswarm #988: False when this launch is new work from the Backlog pull. An open PR
+        that closes the issue together with others then holds it. A pull launch that runs again
+        on the PR it made (its branch has this issue's name), and a launch that is not from the
+        pull (rework of a PR that has no worker), go on."""
+        names = self.branch_names()
+        return self.by != 'pull' or any(br in names for _, br in self.linked_prs(node))
+
+    def branch_names(self):
+        """The branch names of this issue, in the order that pick_branch tries them."""
+        from .launcher import slug
+        b = slug(self.title, self.n)
+        return [b, f"{b}-{self.n}"] + [f"{b}-{self.n}-{k}" for k in range(2, 6)]
+
     def other_repo_prs(self, node):
         """[(repo, PR number)] of the open PRs of another repo that close the issue."""
         return [((p.get('repository') or {}).get('nameWithOwner') or 'another repo', p['number'])
@@ -788,10 +802,10 @@ class TSLauncher:
         A branch of other work is never reused (Codex on PR #108: the -<N> name was taken
         without a check). A 'conflict' (this issue's own branch with local work origin does
         not have) refuses the launch: another name would start a second worker for the issue."""
-        from .launcher import slug
-        b = slug(self.title, self.n)
+        names = self.branch_names()
+        b = names[0]
         protected = board.protected_anywhere()
-        for name in [b, f"{b}-{self.n}"] + [f"{b}-{self.n}-{k}" for k in range(2, 6)]:
+        for name in names:
             if name in protected:  # tangentswarm #563: never a name that is protected on any repo
                 continue
             o = self.owner(name)
@@ -1169,7 +1183,7 @@ class TSLauncher:
             drop_held(self.repo, self.n)  # the pull picks it again once its blockers close (a plan: never)
             raise
         try:  # tangentswarm #517: a fresh read of the open PRs right before anything is made
-            covered.check(self.repo, self.n)
+            covered.check(self.repo, self.n, own_ok=self.own_pr_ok(node))
         except covered.Covered:
             drop_held(self.repo, self.n)  # #651: its card is in Needs Input; the answer releases it
             raise

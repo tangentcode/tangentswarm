@@ -13,6 +13,8 @@ The rule now:
   - A PR in the issue's own repo that closes N is the issue's own PR (a launch that runs
     again, a draft). The code before this module handles it (slots.taken_issues, the
     launchers): no doubt from this check.
+  - tangentswarm #988: when that PR closes other issues too, N is taken by it. The PR was
+    launched for one of them, so N waits in Backlog with no question and gets no second worker.
   - A PR in another repo that closes N is a doubt. The swarm does not start the issue. It
     posts one question on the issue (stophook.QUESTION_MARK, so the Needs Input router reads
     it as the card's question) and moves the card Backlog -> Needs Input. The board owner
@@ -108,16 +110,19 @@ def _write(path, d):
 
 
 def links(prs, repo):
-    """{'closes': {issue key: [PR key]}} from the open PRs of repo (GraphQL nodes of _PRS):
-    the issues each PR closes, same repo or cross-repo."""
-    closes = {}
+    """{'closes': {issue key: [PR key]}, 'shared': the same for only the PRs that close two or more
+    issues (tangentswarm #988)} from the open PRs of repo (GraphQL nodes of _PRS): the issues
+    each PR closes, same repo or cross-repo."""
+    closes, shared = {}, {}
     for p in prs or []:
         pr = key(repo, p['number'])
-        for i in ((p.get('closingIssuesReferences') or {}).get('nodes')) or []:
-            k = key((i.get('repository') or {}).get('nameWithOwner') or repo, i['number'])
-            if pr not in closes.setdefault(k, []):
-                closes[k].append(pr)
-    return {'closes': closes}
+        mine = {key((i.get('repository') or {}).get('nameWithOwner') or repo, i['number'])
+                for i in ((p.get('closingIssuesReferences') or {}).get('nodes')) or []}
+        for k in sorted(mine):
+            for d in (closes, shared) if len(mine) > 1 else (closes,):
+                if pr not in d.setdefault(k, []):
+                    d[k].append(pr)
+    return {'closes': closes, 'shared': shared}
 
 
 # -- the read --------------------------------------------------------------------------------------
@@ -174,7 +179,9 @@ def fetch_many(repos, sh=None):
 
 
 def _young(rec, max_age, now):
-    return bool(rec) and isinstance(rec.get('closes'), dict) and now - float(rec.get('at') or 0) < max_age
+    # a record with no 'shared' is from before tangentswarm #988: it is read again
+    return (bool(rec) and all(isinstance(rec.get(x), dict) for x in ('closes', 'shared'))
+            and now - float(rec.get('at') or 0) < max_age)
 
 
 def _keep(recs, path):
@@ -290,13 +297,17 @@ def find(repo, n, sh=None, max_age=TTL, path=None, now=None, scan=None, memo=Non
     return found
 
 
-def why_covered(repo, n, **kw):
+def why_covered(repo, n, own_ok=False, **kw):
     """('', []) when repo#n may start; else (why not, its links). A failed read is a reason
-    with no links. Raises gqlmeter.RateLimited: the quota is out, so no read can succeed now."""
+    with no links, and so is a PR of repo that closes n together with other issues
+    (tangentswarm #988: n is taken; own_ok lets a run again of that PR's own launch pass).
+    Raises gqlmeter.RateLimited: the quota is out, so no read can succeed now."""
     if not enabled():
         return '', []
     from . import gqlmeter
     kw.pop('labels', None)  # no label is read any more (#651: no override label)
+    if kw.get('memo') is None:
+        kw['memo'] = {}
     try:
         found = find(repo, n, **kw)
     except gqlmeter.RateLimited:
@@ -305,6 +316,9 @@ def why_covered(repo, n, **kw):
         if gqlmeter.is_rate_limit(str(e)):
             raise gqlmeter.RateLimited(str(e)[:200]) from e
         return f"the open PRs could not be read ({type(e).__name__}: {str(e)[:120]})", []
+    by = [] if own_ok or found else kw['memo'][repo]['shared'].get(key(repo, n))
+    if by:
+        return f"open PR {', '.join(by)} closes it together with other issues: it is taken", []
     return (f"it may already have a PR: {text(found)}", found) if found else ('', [])
 
 
@@ -427,12 +441,13 @@ def ask(repo, n, found, sh=None, path=None, now=None):
 
 # -- the checks -----------------------------------------------------------------------------------
 
-def check(repo, n, sh=None, path=None, scan=None):
+def check(repo, n, sh=None, path=None, scan=None, own_ok=False):
     """The launch-time check: a fresh read of the open PRs. Raises Covered when repo#n may
-    not launch; a doubt not yet asked is asked (the card goes to Needs Input)."""
+    not launch; a doubt not yet asked is asked (the card goes to Needs Input). own_ok: as in
+    why_covered."""
     from . import board, gqlmeter
     try:
-        why, found = why_covered(repo, n, sh=sh, max_age=0, path=path, scan=scan)
+        why, found = why_covered(repo, n, sh=sh, max_age=0, path=path, scan=scan, own_ok=own_ok)
     except gqlmeter.RateLimited as e:
         why, found = f"the open PRs could not be read ({str(e)[:120]})", []
     if not why:
