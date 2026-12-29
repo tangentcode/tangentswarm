@@ -6,10 +6,17 @@ tangentswarm #49): tmux list-panes and capture-pane -p, /proc, the Claude sessio
 in the Claude session records and the worktrees' git files. It never sends keys and makes no
 GitHub calls.
 
-One extra fixed read-only tmux call adds the last-activity time of each window:
+Without arguments it prints one snapshot and exits. The status server runs it with --serve
+(tangentswarm #966): one process that prints one snapshot for each line on stdin, and does
+nothing between two lines. It ends when stdin closes. It keeps the screens of the panes that did
+not change (tmux_status.ScreenCache), and one tmux list-panes call reads all pane metadata.
+When the code or the config file changed, it starts itself again (exec, the same pid), because
+a deploy restarts the server only for a new Node bundle.
+
+Without --serve, one extra fixed read-only tmux call adds the last-activity time of each window:
     tmux list-panes -s -t <session> -F '#{window_index}<TAB>#{window_activity}'
 
-Output: one JSON object on stdout.
+Output: one JSON object (one line) on stdout for each snapshot.
 """
 import json
 import os
@@ -17,6 +24,8 @@ import re
 import subprocess
 import sys
 import time
+
+STARTED = time.time()   # before the imports: a source file that is newer may not be the one in use
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
 from tangentswarm import fullci, launchstatus, livestate, mergequeue, slots, tmux_status  # noqa: E402
@@ -27,6 +36,7 @@ PARKED_KEY_RE = re.compile(r'^[A-Za-z0-9_.-]{1,200}$')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 PARKED_MAX = 500
 CLAUDE_CLASSES = ('working', 'idle')
+START_SLACK = 2.0   # s: Python read this file, and the file system clock ticked, before STARTED
 
 
 def window_activity(session):
@@ -236,11 +246,16 @@ def is_interactive(name, cls, found, utility):
     return cls in tmux_status.CLAUDE_CLASSES or bool(found)
 
 
-def snapshot(session):
+def snapshot(session, screens=None):
+    """The snapshot of the session. screens: the tmux_status.ScreenCache of a long-running reader."""
     now = time.time()
     utility = webconfig.utility_windows()
-    windows = tmux_status.read_windows(session)
-    activity = window_activity(session)
+    if screens is None:
+        windows = tmux_status.read_windows(session)
+        activity = window_activity(session)
+    else:   # one tmux call gives the activity too
+        windows = tmux_status.read_windows(session, screens)
+        activity = {w.index: w.active_at for w in windows}
     records = claude_records(windows)
     rows = []
     for w in sorted(windows, key=lambda w: w.index):
@@ -301,18 +316,87 @@ def snapshot(session):
     }
 
 
-def main():
-    session = os.environ.get('SWARM_TMUX_SESSION', tmux_status.SESSION)
+def answer(session, screens=None):
+    """(exit code, JSON text) of one snapshot. An error is an answer too."""
     if not SESSION_RE.match(session):
-        print(json.dumps({'ok': False, 'error': 'bad SWARM_TMUX_SESSION'}))
-        return 2
+        return 2, json.dumps({'ok': False, 'error': 'bad SWARM_TMUX_SESSION'})
     try:
-        data = snapshot(session)
+        return 0, json.dumps(snapshot(session, screens))
     except Exception as e:  # e.g. tmux.TmuxError: no such session
-        print(json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}', 'session': session}))
-        return 1
-    json.dump(data, sys.stdout)
+        return 1, json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}', 'session': session})
+
+
+class Sources:
+    """The files that this process loaded once: the Python files of the tangentswarm checkout and
+    the config file (many module constants come from it). changed() is True when one of them is
+    not the file that was loaded."""
+
+    def __init__(self, started=STARTED, files=None):
+        self.started, self.files = started, files or self.loaded
+        self.stamps = {}
+        self.changed()
+
+    @staticmethod
+    def loaded():
+        from tangentswarm import config
+        roots = tuple(os.path.join(os.path.realpath(d), '') for d in (webconfig.SRC, webconfig.REPO))
+        found = {os.path.realpath(f) for f in (getattr(m, '__file__', None) for m in list(sys.modules.values())) if f}
+        return {f for f in found if f.startswith(roots)} | {str(config.path())}
+
+    @staticmethod
+    def stamp(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size, st.st_ino
+
+    def changed(self):
+        """A file seen for the first time counts as changed when it was written after the start:
+        the import may have read the file before that write."""
+        out = False
+        for path in self.files():
+            stamp = self.stamp(path)
+            if path not in self.stamps:
+                self.stamps[path] = stamp
+                if stamp and self.started - START_SLACK <= stamp[0] / 1e9 <= time.time():
+                    self.stamps[path] = 'newer than the start'
+            out = out or stamp != self.stamps[path]
+        return out
+
+
+def restart():
+    """Replace this process with a new one of the same command. It answers the request that is
+    already read (--answer). stdin and stdout stay open."""
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), '--serve', '--answer'])
+
+
+def serve(session, requests, out, pending=False, sources=None, restart=restart):
+    """One snapshot line on out for each line of requests, until requests ends. pending: a request
+    was read before the restart."""
+    screens = tmux_status.ScreenCache()
+    sources = sources or Sources()
+    while pending or requests.readline():
+        if not pending and sources.changed():
+            return restart()
+        pending = False
+        try:
+            out.write(answer(session, screens)[1] + '\n')
+            out.flush()
+        except BrokenPipeError:   # the server is gone
+            return 0
     return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    session = os.environ.get('SWARM_TMUX_SESSION', tmux_status.SESSION)
+    if '--serve' in argv:
+        out, sys.stdout = sys.stdout, sys.stderr   # a stray print must not break the line protocol
+        return serve(session, sys.stdin, out, pending='--answer' in argv)
+    code, text = answer(session)
+    sys.stdout.write(text)
+    return code
 
 
 if __name__ == '__main__':

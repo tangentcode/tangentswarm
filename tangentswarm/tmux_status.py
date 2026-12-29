@@ -149,6 +149,7 @@ class Window:
     pr: object = None   # the open PR of the branch on the board, or None
     draft: bool = False
     card: str = ''      # its board column
+    active_at: object = None   # unix second of the window's last output (ScreenCache reads only)
 
     @property
     def ticket(self):
@@ -181,7 +182,8 @@ def window_rows(panes, screens):
         rows.append(Window(index=index, name=p['window_name'], pane=p['pane_id'],
                            command=p['current_command'], cls=cls,
                            activity=last_activity(screen, cls), path=p.get('current_path', ''),
-                           panes=len(group), pid=p.get('pid') or 0))
+                           panes=len(group), pid=p.get('pid') or 0,
+                           active_at=p.get('window_activity')))
     return rows
 
 
@@ -237,8 +239,70 @@ def add_idle_info(windows, table=None, sess=None, cards=None, git=git_of, now=No
     return windows
 
 
-def read_windows(session):
-    """Read every window of the tmux session. Raises tmux.TmuxError if it does not exist."""
+class ScreenCache:
+    """The plain screens of the panes, kept between reads (tangentswarm #966): only a pane that
+    can have changed is captured again. For a long-running reader (dump_status.py --serve).
+
+    tmux sets window_activity on each output of a pane, but only as a whole second. So a kept
+    screen is used again only when both are true:
+
+    - The key of the pane is the same: its window, process, command, size and cursor, and the
+      window_activity.
+    - The capture started in a later second than that window_activity. An output after the
+      capture then gives a new window_activity. An output in the second of the capture can hide
+      behind the same number, so such a screen is captured again on the next read.
+
+    A step of the system clock drops every kept screen, because the seconds are then not in order.
+    Not for concurrent callers: one reader owns one cache."""
+
+    CLOCK_STEP = 0.5   # s between the wall clock and the monotonic clock that count as a step
+
+    def __init__(self, clock=time.time, mono=time.monotonic):
+        self.clock, self.mono = clock, mono
+        self.kept = {}      # pane id: (key, second the capture started, screen)
+        self.offset = None  # wall clock minus monotonic clock at the last read
+
+    @staticmethod
+    def key(p):
+        return tuple(p.get(k) for k in ('window_id', 'pid', 'current_command', 'width', 'height',
+                                        'cursor_x', 'cursor_y', 'window_activity'))
+
+    def _check_clock(self):
+        offset = self.clock() - self.mono()
+        if self.offset is not None and abs(offset - self.offset) > self.CLOCK_STEP:
+            self.kept = {}
+        self.offset = offset
+
+    def screens(self, panes):
+        """{pane id: plain screen} of the live panes, '' for one that cannot be read. panes are
+        tmux.list_panes(fields=tmux.SCREEN_FIELDS) dicts, read just before."""
+        self._check_clock()
+        out, kept = {}, {}
+        for p in panes:
+            if p.get('dead'):
+                continue
+            pane, key = p['pane_id'], self.key(p)
+            old = self.kept.get(pane)
+            if old and old[0] == key and p.get('window_activity') is not None and old[1] > p['window_activity']:
+                kept[pane] = old
+            else:
+                at = int(self.clock())   # before the capture: a later output is never older
+                try:
+                    kept[pane] = (key, at, strip_escapes(tmux.capture_pane(pane)))
+                except tmux.TmuxError:   # not kept: the next read tries again
+                    out[pane] = ''
+                    continue
+            out[pane] = kept[pane][2]
+        self.kept = kept   # a closed pane is forgotten
+        return out
+
+
+def read_windows(session, cache=None):
+    """Read every window of the tmux session. Raises tmux.TmuxError if it does not exist.
+    With a ScreenCache, only the panes that can have changed are captured."""
+    if cache is not None:
+        panes = tmux.list_panes(session, fields=tmux.SCREEN_FIELDS)
+        return add_idle_info(window_rows(panes, cache.screens(panes)))
     panes = tmux.list_panes(session)
     screens = {}
     for p in panes:
