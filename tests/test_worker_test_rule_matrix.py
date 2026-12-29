@@ -104,3 +104,14 @@ def test_the_brief_and_the_relays_say_the_one_rule():
 def test_a_given_relay_text_is_kept_as_is():
     """A caller that passes its own relay (the smoke reject) is not replaced by the default."""
     assert place_send_back(text='custom relay') == ['custom relay']
+
+
+def test_every_brief_says_that_a_slot_wait_is_not_a_question():
+    """tangentswarm #909: a platform and a Project 6 brief; a cloud agent has no test slot."""
+    from tangentswarm import tslaunch
+    import inspect
+    text = launcher.brief_text(746, 't', 'b', 750)
+    assert runners.SLOT_RULE in text and runners.NO_DECISION_RULE in text
+    cloud = launcher.brief_text(746, 't', 'b', 750, runner='cloud')
+    assert runners.SLOT_RULE not in cloud and runners.NO_DECISION_RULE in cloud
+    assert inspect.getsource(tslaunch).count('{runners.SLOT_RULE} {runners.NO_DECISION_RULE}') == 2

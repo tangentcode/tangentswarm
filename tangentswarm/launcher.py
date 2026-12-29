@@ -103,7 +103,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
         f"post on GitHub: no gh comments or reviews, and no PR edits except the PR body text described "
         f"below; just commit and push to {branch}. Do not rebase and do not "
         f"force-push. {updaterule.MERGE_RULE} Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
-        f"header. {runners.TEST_RULE} Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
+        f"header. {runners.TEST_RULE} {runners.SLOT_RULE} {runners.NO_DECISION_RULE} Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
         f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {NO_UI_RULE} {DRIVER_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "
         "(kill the pids you started): the handoff does not run while one is left in your worktree. "

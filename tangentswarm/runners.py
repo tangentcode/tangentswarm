@@ -46,6 +46,12 @@ REPORT_RULE = (
 TEST_RULE = ("Run only the exact test files you add or change, through ~/bin/test-slot, never the "
              "whole suite.")
 
+# tangentswarm #909: three workers ended a turn on "I do not need a decision from Michal" while
+# their tests waited for the slot, and the cards went to Needs Input.
+SLOT_RULE = ("A wait for the test slot is not a reason to stop or to report, and it is not a question: wait until "
+             "the run ends, then go on.")
+NO_DECISION_RULE = "Do not write about decisions that you do not need."
+
 # (local text, cloud text). {pr} is the PR number. Each local text must appear word for word in
 # the text it is for (tests/test_runners.py checks every pair against the real brief and relay).
 SWAPS = (
@@ -65,6 +71,7 @@ SWAPS = (
     (TEST_RULE,
      "Run only the exact test files you add or change, with the repo's own test command on your "
      "VM, never the whole suite."),
+    (SLOT_RULE, "Wait until your test run ends, then go on."),
     # launcher.brief_text: the last step
     ("call report_status(state='done', pr={pr}, window=<your window>) and end your turn.",
      CLOUD_DONE + "."),
