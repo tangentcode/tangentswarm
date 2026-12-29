@@ -340,6 +340,8 @@ tangentswarm/
   fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
   selfparked.py    act on an In Progress card whose worker stopped by itself, and tell SwarmBot (#928)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
+  ghhelper.py      the persistent minbot read helper: one process as minbot, on a Unix socket (docs/gh-helper.md, #969)
+  ghclient.py      the gh shim: read-only `gh api` calls to that helper, everything else to the real gh (#969)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
   scheduledci.py   swarm-scheduled-ci: the nightly and weekly dictation runs of platform main (#839)

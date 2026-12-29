@@ -1,0 +1,16 @@
+# minbot-gh-helper: the socket of the minbot read helper (tangentswarm #969).
+# A SYSTEM unit. systemd owns the socket, so a request waits while the helper restarts.
+# Only memnar (the group) and minbot can connect. Install: docs/gh-helper.md (needs root).
+[Unit]
+Description=Socket of the persistent minbot GitHub read helper (tangentswarm #969)
+
+[Socket]
+ListenStream=/run/minbot-gh/helper.sock
+SocketUser=minbot
+SocketGroup=memnar
+SocketMode=0660
+DirectoryMode=0755
+Backlog=256
+
+[Install]
+WantedBy=sockets.target
