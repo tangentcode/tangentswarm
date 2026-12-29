@@ -8,6 +8,7 @@ import pytest
 
 from tangentswarm import agent_report, board, closeanswer as C, colsweep, eventdb, kept as K, stophook, watchdog as WD
 from tangentswarm import webhook as W
+from tangentswarm import gqlmeter, ghretry
 from test_closed_issue_matrix import ACTIVE, BACKLOG, METH, P4, P6, PLAT, TS, World, _ex
 from test_stophook import G, run
 from test_watchdog import T0, Rig, _snap, snap_node
@@ -244,6 +245,47 @@ def test_an_answer_after_the_head_was_handled_still_closes(start):
     assert stop(start)[1][0] == CLOSE_ARGV
 
 
+CHANGES = {  # what comes during the backoff after a rate limit -> is the PR still closed
+    'nothing': (lambda pr, c: None, True),
+    'a push': (lambda pr, c: pr.update(headRefOid='b' * 40), False),
+    'changed files': (lambda pr, c: pr.update(changedFiles=1), False),
+    'a newer answer': (lambda pr, c: pr['comments']['nodes'].append(said('Answer: build it here.', at=1)), False),
+    'a newer question': (lambda pr, c: pr['comments']['nodes'].append(question(7, at=1)), False),
+    'a question not posted yet': (lambda pr, c: eventdb.log_event(agent_report.EVENT, source='mcp',
+                                                                  action='needs-input', pr=7), False),
+    'a done report': (lambda pr, c: eventdb.log_event(agent_report.EVENT, source='mcp', action='done', pr=7), False),
+    'a hold': (lambda pr, c: c.update(name=board.BLOCKED, optionId=board.OPTION.get(board.BLOCKED)), False),
+    'somebody closed it': (lambda pr, c: pr.update(state='CLOSED'), False),
+}
+
+
+@pytest.mark.parametrize('case', CHANGES)
+def test_a_retry_of_the_close_checks_every_reason_again(case):
+    """Codex on PR #989: the retry after a rate limit looked only at the column."""
+    change, closed = CHANGES[case]
+    head, tries, calls = 'a' * 40, [], []
+    pr, status = pr_node([question(7), said(CLOSE7)], head=head), {'name': board.IN_PROGRESS}
+
+    def sh(argv):
+        if argv == CLOSE_ARGV:
+            tries.append(1)
+            if len(tries) == 1:
+                raise gqlmeter.RateLimited('API rate limit exceeded')
+        calls.append(argv)
+
+    def gql(q, **v):
+        return {'repository': {'pullRequest': pr}} if q == C.CLOSE_Q else {'node': {'fieldValueByName': status}}
+
+    def go():
+        return C.honor({'gql': gql}, PLAT, 7, 'ITEM7', head, sh, lambda t: t, sleep=lambda s: change(pr, status))
+    if closed:
+        assert 'Closed the pull request' in go() and calls[0] == CLOSE_ARGV
+    else:
+        with pytest.raises(ghretry.Stale):
+            go()
+        assert calls == [] and len(tries) == 1
+
+
 def test_a_dry_run_closes_nothing(start):
     line, calls, _, _ = stop(start, dry=True)
     assert calls == [] and 'would close it' in line
@@ -334,6 +376,60 @@ def test_an_old_answer_does_not_hold_the_issue_after_a_newer_pr(monkeypatch):
     assert col(w) == BACKLOG
 
 
+HOLDS, WRONG = 'Close {} without merging. Keep #1408 open.', 'Close {} without merging. It is wrong.'
+
+
+@pytest.mark.parametrize('event', [PR, NEW])
+@pytest.mark.parametrize('old, new, last, want', [
+    (HOLDS, WRONG, NEW, BACKLOG), (WRONG, HOLDS, NEW, board.DISCUSS),
+    (HOLDS, WRONG, PR, board.DISCUSS), (WRONG, HOLDS, PR, BACKLOG)])
+def test_the_order_of_the_close_events_does_not_matter(event, old, new, last, want, monkeypatch):
+    """Codex on PR #989: a late close event of an older PR brought back its old hold. The PR that
+    closed last decides, for each event and for the sweep."""
+    def make():
+        w = world(prs=[(PR, 'CLOSED'), (NEW, 'CLOSED')])
+        w.comments = {PR: [said(old.format('#1413'))], NEW: [said(new.format('#1447'), at=5)]}
+        base = w.gql
+
+        def gql(q, **v):
+            d = base(q, **v)
+            if q == C.CLOSE_Q:
+                d['repository']['pullRequest']['closedAt'] = ago(1 if v['n'] == last else 100)
+            return d
+        w.gql = gql
+        return w
+    w = make()
+    close(w, _ex(w, monkeypatch), event)
+    assert col(w) == want
+    w = make()
+    line = C.sweep_hold(w.gql, None, PLAT, ISSUE, w.item(PLAT, ISSUE), P4,
+                        lambda c, b, to: w.move_card(None, c['item'], to, n=c['n'], repo=PLAT, frm=c['col']))
+    assert bool(line) is (want == board.DISCUSS) and col(w) == (want if line else ACTIVE)
+
+
+@pytest.mark.parametrize('change', [dict(col=BACKLOG), dict(state='CLOSED'), dict(prs=[(PR, 'CLOSED'), (NEW, 'OPEN')]),
+                                    dict(prs=[(PR, 'CLOSED'), (NEW, 'CLOSED')])])
+@pytest.mark.parametrize('how', ['event', 'sweep'])
+def test_an_issue_that_changed_during_the_reads_is_not_moved(change, how, monkeypatch):
+    w = world()
+    real = C.kept
+    monkeypatch.setattr(C, 'kept', lambda *a: (real(*a), w.issues[(PLAT, ISSUE)].update(change))[0])
+    if how == 'event':
+        close(w, _ex(w, monkeypatch))
+    else:
+        assert C.sweep_hold(w.gql, None, PLAT, ISSUE, w.item(PLAT, ISSUE), P4, lambda *a: pytest.fail('moved'))
+    assert w.moves == []
+
+
+def test_an_issue_that_left_discuss_during_the_block_is_not_moved(monkeypatch):
+    from tangentswarm import blocked
+    w = world(body='Close #1413 without merging. Hold #1408. Blocked by #1415.')
+    monkeypatch.setattr(blocked, 'blocker_states', lambda gql, rs: {r: 'OPEN' for r in rs})
+    monkeypatch.setattr(blocked, 'hold', lambda *a, **kw: w.issues[(PLAT, ISSUE)].update(col=ACTIVE))
+    close(w, _ex(w, monkeypatch))
+    assert col(w) == ACTIVE and w.moves == [(ACTIVE, board.DISCUSS)]
+
+
 def test_a_failed_move_or_read_does_not_send_it_to_backlog(monkeypatch):
     w = world()
     ex = _ex(w, monkeypatch)
@@ -399,5 +495,13 @@ def test_the_column_sweep_holds_it(b, repo, monkeypatch):
     w = world(b, repo, col=board.IN_PROGRESS)
     c = colsweep.read_card(w.gql, w.item(repo, ISSUE), b)
     moves = []
-    line = colsweep.act(w.gql, c, b, colsweep.decide(c), True, lambda x, to, b: moves.append(to), None, lambda *a: None)
-    assert moves == [board.DISCUSS] and 'keeps the issue open' in line
+    log = []
+
+    def act():
+        return colsweep.act(w.gql, c, b, colsweep.decide(c), True, lambda x, to, b: moves.append(to), None,
+                            lambda t, c: log.append(t))
+    line = act()
+    assert moves == [board.DISCUSS] and 'keeps the issue open' in line and log == [line]
+    monkeypatch.setattr(C, 'sweep_hold', lambda *a: 'changed since the read: not moved')
+    act()
+    assert log == [line]  # a move that was not made is not recorded

@@ -34,7 +34,7 @@ CLOSE_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT)  # anothe
 
 _COMMENTS = 'nodes{author{__typename login} body createdAt url}'
 CLOSE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
- number state headRefOid comments(last:50){%s} %s
+ number state closedAt headRefOid comments(last:50){%s} %s
  closingIssuesReferences(first:10){nodes{number repository{nameWithOwner} comments(last:50){%s}}}}}}""" % (
     _COMMENTS, stacked.FIELDS, _COMMENTS)
 
@@ -195,13 +195,17 @@ def close_answer(pr, repo, n):
 
 
 def kept(gql, repo, issue, prs):
-    """The answer on a closed PR of prs (numbers) that closes it without merging and keeps issue
-    repo#issue open, with its 'pr', or None. The newest answer that speaks about the issue decides.
-    A closing note with no word about the issue is passed over; a newer formal answer is not."""
-    said = []
-    for n in {int(p) for p in prs if p}:
-        said += [dict(a, pr=n) for a in answers(read(gql, repo, n), repo, n)[0]]
-    for a in sorted(said, key=lambda a: a['at'], reverse=True):
+    """The answer that closes a PR without merging and keeps issue repo#issue open, with its 'pr',
+    or None. prs: every closed PR of the issue. Only the one that closed last counts, whichever close
+    event is handled (Codex on PR #989: a late event of an older PR brought back its old hold). On
+    it, the newest answer that speaks about the issue decides. A closing note with no word about the
+    issue is passed over; a newer formal answer is not."""
+    reads = {n: read(gql, repo, n) for n in {int(p) for p in prs if p}}
+    if not reads:
+        return None
+    last = max(reads, key=lambda n: (reads[n].get('closedAt') or '', n))
+    said = [dict(a, pr=last) for a in answers(reads[last], repo, last)[0]]
+    for a in reversed(said):
         keep = keeps_open(a['text'], repo, issue)
         if keep is False:
             return None
@@ -242,10 +246,18 @@ def block(gql, sh, repo, n, item, b, a, move):
         if not c or c['state'] != 'OPEN' or c['col'] != board.DISCUSS:
             return f'{name} left {board.DISCUSS}: not blocked'
         blocked.hold(repo, n, named, f"{why(a)[0].upper()}{why(a)[1:]}. {a['url']}".strip(), gql=gql, sh=sh)
+        c = colsweep.read_card(gql, item, b)  # AGENTS.md class 1: the hold took time
+        if not c or c['state'] != 'OPEN' or c['col'] != board.DISCUSS:
+            return f'{name} has the link and the label, but it left {board.DISCUSS}: not moved'
         move(c, b, board.BLOCKED)
         return f"moved {name} {board.DISCUSS} -> {board.BLOCKED}: blocked by {', '.join(map(blocked.ref, named))}"
     except Exception as e:
         return f'{name} is held in {board.DISCUSS}; the block failed: {type(e).__name__}: {str(e)[:160]}'
+
+
+def basis(c):
+    """What a decision about issue card c rests on: its state, its column and the state of its PRs."""
+    return c and (c['state'], c['col'], sorted((p, s) for p, s, _, _ in c['prs']))
 
 
 def sweep_hold(gql, sh, repo, n, item, b, move, dry=False):
@@ -257,9 +269,12 @@ def sweep_hold(gql, sh, repo, n, item, b, move, dry=False):
     gone = [p for p, s, _, _ in (c or {}).get('prs') or [] if s == 'CLOSED']
     if not gone or c['state'] != 'OPEN' or any(s == 'OPEN' for _, s, _, _ in c['prs']):
         return None
-    a = kept(gql, repo, n, [max(gone)])
+    a = kept(gql, repo, n, gone)
     if not a:
         return None
+    before, c = basis(c), colsweep.read_card(gql, item, b)  # AGENTS.md class 1: the reads took time
+    if basis(c) != before:
+        return f'{repo}#{n} changed since the read: not moved; the next pass looks again'
     to = hold_col(c)
     if not b.option.get(to):
         return f"{repo}#{n} stays in {c['col']}: {why(a)}; Project {b.number} has no {to} column"
@@ -296,24 +311,36 @@ def honor(g, repo, n, item, head, sh, say, dry=False, sleep=time.sleep, tree=Non
     """The worker of PR repo#n stopped at head with no done report. When the newest answer says to
     close the PR without merging and the PR has only its Start commit, close it. Returns the line to
     log (then there is no handoff), or None. A failed read or close raises, so the next Stop or the
-    pane watcher tries again; the PR is not marked ready."""
+    pane watcher tries again; the PR is not marked ready.
+
+    Codex on PR #989: every reason for the close is read again before each retry after a rate limit
+    (ghretry.Stale when one is gone), not only the column: a push or a newer answer stops it."""
     from . import advance, agent_report, ghretry
-    if agent_report.pending_input(n):  # a newer question, not posted yet
+
+    def due():
+        """(the state of the PR, the answer) when the close is right now, else None."""
+        if agent_report.pending_input(n):  # a newer question, not posted yet
+            return None
+        pr = read(g['gql'], repo, n)
+        if pr.get('headRefOid') != head or not advance.empty_diff(pr) or not advance.start_only(pr):
+            return None
+        a = close_answer(pr, repo, n)
+        if not a or reported_done(n, _epoch(a['at']), tree):
+            return None
+        if pr.get('state') == 'OPEN' and board.item_column(g, item) not in CLOSE_COLS:
+            return None  # the handoff handles a held card and a card that a person moved
+        return pr.get('state'), a
+
+    now = ghretry.retry(due, sleep)
+    if not now:
         return None
-    pr = ghretry.retry(lambda: read(g['gql'], repo, n), sleep)
-    if pr.get('headRefOid') != head or not advance.empty_diff(pr) or not advance.start_only(pr):
-        return None
-    a = close_answer(pr, repo, n)
-    if not a or reported_done(n, _epoch(a['at']), tree):
-        return None
-    if pr.get('state') != 'OPEN':
-        return say(f"#{n} is {str(pr.get('state')).lower()} already, as {a['who']} answered: no handoff")
-    col = board.item_column(g, item)  # AGENTS.md class 1: right before the close
-    if col not in CLOSE_COLS:
-        return None  # the handoff handles a held card and a card that a person moved
+    state, a = now
+    if state != 'OPEN':
+        return say(f"#{n} is {str(state).lower()} already, as {a['who']} answered: no handoff")
     if dry:
         return say(f"#{n}: {a['who']} answered to close it without merging: would close it (dry run)")
-    ghretry.retry(lambda: sh(['gh', 'pr', 'close', str(n), '-R', repo]), sleep, still=board.still_in(g, item, CLOSE_COLS))
+    ghretry.retry(lambda: sh(['gh', 'pr', 'close', str(n), '-R', repo]), sleep,
+                  still=lambda: (due() or ('',))[0] == 'OPEN')
     note = ''
     try:  # the close is done: a lost comment does not undo it
         ghretry.comment(sh, repo, n, f"{CLOSE_MARK}\nClosed without merging, as {a['who']} answered"

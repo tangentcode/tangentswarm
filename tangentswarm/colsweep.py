@@ -306,7 +306,8 @@ def act(gql, c, b, d, apply, move, close, record):
             # tangentswarm #987: the answer that closed its last PR keeps it open: a hold column
             line = closeanswer.sweep_hold(gql, None, c['repo'], c['n'], c['item'], b, lambda x, y, col: move(x, col, y))
             if line:
-                record(f"{line} ({rule})", c)
+                if line.startswith('moved '):  # AGENTS.md class 3: only a move that was made
+                    record(f"{line} ({rule})", c)
                 return f"{line} ({rule})"
             # tangentswarm #981: a hold written since the read
             if not kept.unless_held(c['repo'], c['n'], lambda: move(fresh, to, b))[0]:

@@ -254,14 +254,15 @@ def _settle(gql, repo, n, item, b, move, launching, closed, dry):
             live = not over()
         if launching(c):
             return f'{name}: a launch is in flight: left alone', None
-        # tangentswarm #987: only the PR that closed now and the newest one: an answer on an older
-        # PR was for an older attempt
-        said = closeanswer.kept(gql, repo, n, {closed, max(closes)}) if closes else None
+        # tangentswarm #987: the answer on the PR that closed last, whichever event this is
+        said, before = closeanswer.kept(gql, repo, n, closes), closeanswer.basis(c)
         c = colsweep.read_card(gql, item, b)  # AGENTS.md class 1: the reads above took time
         why = stop(c)
         if why:
             end()
             return why, None
+        if closeanswer.basis(c) != before:  # another PR closed since: its own event or the sweep decides
+            return f'{name}: its PRs changed during the reads: left alone', None
         to = closeanswer.hold_col(c) if said else board.BACKLOG
         because = closeanswer.why(said) if said else 'no open PR closes it or keeps its work'
         if not b.option.get(to):
