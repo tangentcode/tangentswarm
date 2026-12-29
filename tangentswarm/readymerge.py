@@ -25,6 +25,9 @@ The merge, on a fresh read, in this order:
      (statematrix.pr_problem, tangentswarm #243), on the same read.
   6. `gh pr merge --merge --match-head-commit <staged head>`, then a new read must show the PR
      MERGED at that head. It never waits on any other PR in Ready or Human Review.
+     tangentswarm #977: for a tangentswarm PR the deploy's test suite must have passed on this
+     head merged onto the main of now (mergesuite). No result yet: it stays in Ready, and the run
+     starts. A failed suite is a failed test run (self.red, below).
   7. After the merge: the head branch is deleted (a branch of this repo only, never main). The
      merge event does the rest, as for every merge: swarm-webhook closes the issues, moves the
      cards to Done, runs the cascade (so the next PR may enter Merging) and the worker cleanup
@@ -410,23 +413,33 @@ class ReadyMerge:
         if why:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         self.resolve_passed()
-        try:
-            self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
-        except Exception as e:
-            return self.result('refused', f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}")
-        why = self.confirm_merged(staged_at)
+        from . import mergesuite
+        with mergesuite.merging(self.repo, self.n, staged_at) as moved:  # tangentswarm #977: until main has it
+            if moved:
+                self.wait = True
+                return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {moved}: it stays in Ready")
+            why = self.late_problem(staged_at) if mergesuite.applies(self.repo) else None
+            if why:
+                return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: not merged; "
+                                              "the next sweep reads it again")
+            try:
+                self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
+            except Exception as e:
+                return self.result('refused', f"gh pr merge failed: {type(e).__name__}: {str(e)[:200]}")
+            why = self.confirm_merged(staged_at)
         if why:
             return self.result('queued', why)
         self.note(f"merged {self.repo}#{self.n} at {staged_at[:8]} to {self.base()}")
         self.after_merge(pr, staged_at)
         return self.result('merged')
 
-    def merge_problem(self, pr):
+    def merge_problem(self, pr, suite=True):
         """Why it may not merge now, or None. UNKNOWN mergeable is read again; each read
         is checked again in full, the state-matrix rule and the blocked label too
         (tangentswarm #243, #245). tangentswarm #586: on a board without staging a head that
         conflicts with the base is read before the plain checks (self.conflict): it cannot
-        merge whatever they say, and it must not wait in Ready for one of them."""
+        merge whatever they say, and it must not wait in Ready for one of them. suite False:
+        without the deploy's test suite, which the caller has read under the merge lock (#977)."""
         for i in range(MERGEABLE_TRIES):
             why = self.first_problem(pr)
             if why:
@@ -435,7 +448,7 @@ class ReadyMerge:
             if why:
                 return why
             if pr.get('mergeable') == 'MERGEABLE':
-                return None
+                return self.suite_problem(pr) if suite else None
             if pr.get('mergeable') != 'UNKNOWN' or i + 1 == MERGEABLE_TRIES:
                 break
             self.sleep(MERGEABLE_WAIT)
@@ -444,6 +457,38 @@ class ReadyMerge:
         if pr.get('mergeable') == 'CONFLICTING':
             return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
         return f"GitHub does not confirm that it merges cleanly (mergeable {pr.get('mergeable')})"
+
+    def late_problem(self, staged_at):
+        """Why the PR may not merge any more, or None: a fresh read of its card, its record and
+        every blocker, after the wait for the merge lock and the read of main (Codex on PR #980:
+        a `blocked` label or a review thread that came meanwhile changes neither the head nor
+        main). It is a wait: the next sweep judges the new reason, and sends it back if needed."""
+        _, col = self.ex.card_direct(self.n)
+        pr = self.read()
+        if col != board.READY or pr.get('state') != 'OPEN':
+            self.wait = self.gone = True
+            return f"it is {(pr.get('state') or 'not readable').lower()} in {col or 'no column'} now"
+        rec = staged(self.repo, self.n)
+        if (pr.get('headRefOid') or '') != staged_at or rec.get('head') != staged_at:
+            why = f"the head or its staged record changed (the head is {(pr.get('headRefOid') or '?')[:8]})"
+        elif rec.get('to') != board.READY and approved_head(self.repo, self.n) != staged_at:
+            why = 'its approval from Human Review is gone'
+        else:
+            why = self.merge_problem(pr, suite=False)
+        self.wait = True
+        return why
+
+    def suite_problem(self, pr):
+        """tangentswarm #977: why the deploy's test suite does not let this head merge, or None.
+        The last check, because it starts a run of some minutes: only a PR that passes every
+        other check gets one. A failed suite is rework, as red CI is (self.red, #531)."""
+        from . import mergesuite
+        head = pr.get('headRefOid') or ''
+        kind, why, rec = mergesuite.problem(self.repo, self.n, head, dry=self.dry)
+        self.wait = kind == 'wait'
+        if kind == 'red':
+            self.red = [mergesuite.red(self.repo, head, rec)]
+        return why or None
 
     def first_problem(self, pr):
         """The checks of read pr that come before the plain checks, in order, or None: the

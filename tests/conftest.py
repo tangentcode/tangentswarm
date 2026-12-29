@@ -288,6 +288,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, 'start', lambda sha, pr=None, **kw: started.append((sha, pr)) or f"started {sha[:8]}")
     monkeypatch.setattr(deploy, 'STARTED', started, raising=False)
     monkeypatch.setattr(deploy, 'REAL_START', _REAL_DEPLOY_START, raising=False)
+    # tangentswarm #977: the pre-merge suite gate is off in a test of another rule, and never a real
+    # systemd-run or ls-remote. tests/test_mergesuite_matrix.py turns it on with fakes.
+    from tangentswarm import mergesuite
+    monkeypatch.setattr(mergesuite, 'REAL_APPLIES', mergesuite.applies, raising=False)
+    monkeypatch.setattr(mergesuite, 'applies', lambda repo: False)
     from tangentswarm import stagingdeploy  # tangentswarm #136: never a real sudo systemctl start in a test
     staged = []
     monkeypatch.setattr(stagingdeploy, 'REAL_START', _REAL_STAGING_START, raising=False)

@@ -337,6 +337,7 @@ tangentswarm/
   swarm_state.py   swarm-status deltas         (scialect swarm.mts)
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
+  mergesuite.py    the deploy's test suite on a PR head merged onto main, before the merge (#977)
   fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
   selfparked.py    act on an In Progress card whose worker stopped by itself, and tell SwarmBot (#928)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
@@ -1881,6 +1882,27 @@ at load for a `merge` value that is not `"script"` or `"bot"`, for `"bot"` with 
 `owner_bot`, and for `"script"` on a "manager" flow board with no staging (the script does
 not run there, so nobody would merge).
 
+**The deploy's test suite runs before the merge (tangentswarm #977).** A tangentswarm PR merges
+only when the full suite passed on its head merged onto the `main` of now
+(`tangentswarm.mergesuite`). It is the tree that the merge makes, so it is the tree that the deploy
+tests. The run uses the deploy's own code: the same command, knobs, timeouts and scratch worktree,
+with no service setting and no live config. Both merge paths need it: the Ready merge, and a done
+report or `MERGE-READY`.
+
+- The run starts when a PR passes every other check. The PR waits in Ready. A done report moves
+  the card there. One suite runs at a time, in its own user unit. At its end it queues a Ready sweep.
+- Pass: the sweep merges. The merge holds a lock and reads `main` again. When `main` moved, the
+  suite runs again. Then it reads the card and every merge blocker again, right before the merge.
+- Fail: the PR goes back to In Progress with the end of the log. When the deploy says that `main`
+  itself fails, the PR only waits.
+- A run that hangs, breaks or dies is started again, `SWARM_MERGE_SUITE_TRIES` (2) times. Then the
+  board's bot gets one exception, and a new run starts every `SWARM_MERGE_SUITE_RETRY` s (1800).
+- Cost (the deploy units of 2026-12-29): about 7 CPU minutes on one core, and 0.9 GB at the peak.
+- A merge by hand on GitHub does not go through this check.
+
+`python -m tangentswarm.mergesuite status` prints the last run of each PR. The log of a failed run
+is in `~/.local/state/swarm-flow/merge-suite/`.
+
 **Protected branch names are per repo (tangentswarm #563).** A protected name is never the
 head of a PR: the handoff (the Stop hook, the MCP `handoff` tool, a done report) refuses a
 worktree on it. On `tangentcode/platform` the list is `main`, `work`, `deploy`, `pages-site`,
@@ -2487,7 +2509,9 @@ on the success path (`tangentswarm.p6merge`, tangentswarm #89). The worker's
 the exact head: the PR is open, not a draft and on main; Codex is clean on the head (a
 completed review-state summary with both findings flags false); no unresolved review
 thread (an outdated one counts unless the worker replied); required CI is green; GitHub
-says MERGEABLE. Then it runs `gh pr merge --merge --match-head-commit <sha>`, moves the PR
+says MERGEABLE. A tangentswarm PR also needs the deploy's test suite to pass on the head merged
+onto `main` (tangentswarm #977, "The plain Ready merge"); without a result the PR goes to Ready,
+and the Ready sweep merges it. Then it runs `gh pr merge --merge --match-head-commit <sha>`, moves the PR
 card and the closed issue cards to Done, runs the merge cleanup (below: the worker ends with
 `/exit`, its windows close, a clean worktree and its local branch are removed), writes a `p6-merge` events row,
 tells swarmbot that a tangentswarm deploy is needed (only a note), and sends MethBot one
