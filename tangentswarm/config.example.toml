@@ -216,6 +216,10 @@ runner_retry_max = 3
 # suites: the scripts/affected-tests groups to run (the ones GitHub Merging runs). A repo that is
 # not named runs every group.
 suites = { "tangentcode/platform" = ["vitest", "api-docs", "rs", "ptw-ref", "ci", "mna", "mna-app", "mna-diagram", "auth", "auth-postgres"] }
+# full_only: the groups of suites that only a full run of main runs, never the Merging run of a PR
+# (tangentswarm #918). The nightly run (swarm-scheduled-ci) runs them, also when suites does not name
+# them. Unset: mna-app and mna-diagram. A PR run also never runs the whole Vitest suite.
+full_only = { "tangentcode/platform" = ["mna-app", "mna-diagram"] }
 # postgres_groups: a group that runs a second time on a throwaway Postgres 17 server, which the
 # runner starts and stops (tangentswarm #838): group = [name of the Postgres group, variable that
 # gets the URL of the server].
@@ -398,6 +402,10 @@ display_timezone = "America/New_York"
 # The tmux windows that are no agent (tangentswarm #895): the Table view does not show them as an
 # interactive session. The Merge Queue window is always left out.
 # utility_windows = ["claude-swarm-shells"]
+# The record of the last hourly full CI run of main (tangentswarm #918), a JSON file that the runner
+# on this host writes. The page shows it at the top, and shows nothing when there is no file. Unset:
+# ~/.local/state/<name of the staged repo>-full-ci/last-run.json
+# full_ci_run = "~/.local/state/platform-full-ci/last-run.json"
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
 # Account limits (the usage strip). Commands without a path are looked up on PATH. The strip
 # shows only the accounts that are configured on this host (tangentswarm #659). A configured

@@ -19,7 +19,7 @@ import sys
 import time
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import launchstatus, livestate, mergequeue, slots, tmux_status  # noqa: E402
+from tangentswarm import fullci, launchstatus, livestate, mergequeue, slots, tmux_status  # noqa: E402
 
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.parked_dir() or ''
@@ -297,6 +297,7 @@ def snapshot(session):
         'parked': parked_sessions(),
         'merge_queue': merge_queue(rows),
         'launcher': launchstatus.status(),   # #904: the start headroom and the held launches
+        'full_ci': fullci.status(),          # #918: the last hourly full CI run of main
     }
 
 

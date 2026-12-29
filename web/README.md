@@ -465,6 +465,14 @@ move an issue card.
   `/status/api/windows`: `{headroom, held, error}` (`tangentswarm/launchstatus.py`). It reads
   `tslaunch-held.json`, and what is still in the old `p6launch-held.json` (#905). When the headroom or
   the held queue cannot be read, the indicator says "unknown".
+- The full CI (tangentswarm #918, `src/full-ci.ts`) is on the top line in every view, after the
+  launcher status: the result of the last hourly full CI run of `main`, its commit and the time it
+  ended, for example `full CI: pass fd4117c2 Dec 29, 12:19 AM ET`. A red run names its red suites. A
+  click shows a line below the header with the commit, each suite with its result and time, the
+  error and the path of the log. The hourly run tests `main` only when it has new merges, so the
+  result can be some hours old. The data is `full_ci` of `/status/api/windows`
+  (`tangentswarm/fullci.py`), read from the record of the runner (`[web] full_ci_run`). With no record
+  nothing is shown; a record that cannot be read shows as "unknown".
 - `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
@@ -632,7 +640,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/launch-status.test.mts` (the launcher status, #904), `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/launch-status.test.mts` (the launcher status, #904), `web/src/full-ci.test.mts` (the hourly full CI, #918), `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),

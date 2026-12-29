@@ -9,7 +9,8 @@ Rules:
   - A run tests the head of origin main with the local Merging runner (localtests.run_once): its
     worktree, packages, test-slot jobs, leftover cleanup and runner.lock. So it never runs at the
     same time as a Merging run: the later of the two waits for the lock.
-  - Every suite of the repo runs, not only the affected ones, and a red suite does not stop the
+  - Every suite of the repo runs, not only the affected ones, also those that a PR run leaves out
+    ([staging_tests] full_only, #918), and a red suite does not stop the
     others, as with three separate workflows. A configured suite that main no longer has is an
     error, not a silent gap. What the workflows did beyond the Merging suites is here too:
     the docs build, dist/gs for the render tests, no skipped rs or ptw-ref test, the release
@@ -107,12 +108,15 @@ def groups(job: str, repo: str, mod, wt: Path, log_fp) -> list:
 def nightly_groups(repo: str, mod, wt: Path) -> list:
     table = mod.suites(mod.python(wt))
     every = [mod.full_group(['scheduled']), *(mod.Group(n, *t[:3]) for n, t in table.items())]
+    every = localtests.add_postgres_groups(repo, every)
     want = localtests.suites(repo)
-    out, _ = localtests.pick_groups(repo, localtests.add_postgres_groups(repo, every))
+    if want is not None:  # #918: also the groups that the runs of PRs leave to the full run
+        want = tuple(dict.fromkeys([*want, *localtests.full_only(repo)]))
+    out = [g for g in every if want is None or g.name in want]
     gone = [n for n in want or () if n not in {g.name for g in out}]
     if gone:
         raise localtests.SetupError(f"{localtests.RUNNER_SCRIPT} on main has no suite {', '.join(gone)}: "
-                                    'correct [staging_tests] suites')
+                                    'correct [staging_tests] suites or full_only')
     for g in out:
         if g.name == 'api-docs':  # its tests are in the full vitest run; web.yml builds the docs
             g.argv = ['npm', 'run', 'api-docs']

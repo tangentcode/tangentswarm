@@ -16,6 +16,7 @@ import { effectiveStatus } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { heldHtml, launchIndicator } from './launch-status.ts';
+import { fullCiHtml, fullCiIndicator } from './full-ci.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -210,6 +211,7 @@ function showWindows(data) {
   render(data);
   mqChanged();
   paintLaunch();
+  paintFullCi();
 }
 
 async function refresh() {
@@ -567,6 +569,25 @@ function paintLaunch() {
   if (heldDrawn !== html) launchHeldEl.innerHTML = heldDrawn = html;   // else a tooltip or a focus stays
   launchHeldEl.hidden = !html;
 }
+
+// ---- the last hourly full CI run of main (#918) -----------------------------------------------
+const fullCiEl = document.querySelector('#full-ci');
+const fullCiDetailEl = document.querySelector('#full-ci-detail');
+let fullCiOpen = false;
+let fullCiDrawn = '';
+
+function paintFullCi() {
+  const s = fullCiIndicator(last && last.full_ci);
+  const html = s ? fullCiHtml(last.full_ci) : '';
+  fullCiEl.hidden = !s;
+  fullCiEl.className = `full-ci ${s ? s.cls : ''}`;
+  fullCiEl.textContent = s ? s.text : '';
+  fullCiEl.title = s ? s.title : '';
+  if (fullCiDrawn !== html) fullCiDetailEl.innerHTML = fullCiDrawn = html;
+  fullCiDetailEl.hidden = !(fullCiOpen && html);
+  fullCiEl.setAttribute('aria-expanded', String(!fullCiDetailEl.hidden));
+}
+fullCiEl.addEventListener('click', () => { fullCiOpen = !fullCiOpen; paintFullCi(); });
 
 // A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
 function iconClick(e) {
@@ -1427,6 +1448,7 @@ eventsToggleEl.addEventListener('click', () => (eventsEl ? closeEvents() : openE
 onDisplayTz(() => {
   if (last) render(last);
   paintLaunch();   // the backoff times (#904)
+  paintFullCi();   // the end of the full CI run (#918)
   if (boardsData) renderBoards();
   drawHist();
   loadTranscript('reload');   // only when a transcript is open
@@ -1469,5 +1491,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#launch-held', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#launch-held', '#full-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();
