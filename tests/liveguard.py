@@ -13,6 +13,9 @@ write raises PermissionError and is recorded; the conftest fails the test that m
 (new_failure). Writes in the checkout, the Python prefix, the temp dir and the deploy's
 test-watch file are allowed.
 
+tangentswarm #952: a run also never reads the real config.toml (deny_reads). That guard is on
+from the start of tests/conftest.py, also while the test modules are imported.
+
 It sees only this process. A child process gets HOME from the test (tmp_path/home), so its
 default paths are not the live ones.
 """
@@ -26,6 +29,7 @@ ACTIVE = [False]
 HOME = [None]       # the real home dir of the run (realpath, with a trailing os.sep)
 ALLOW = []          # dirs under HOME that a test may write in
 ALLOW_FILES = []    # files a test may write, with any suffix (the test-watch file: .stack, .<pid>.tmp)
+DENY_READ = []      # the real config files: no open at all, during a test or outside one
 _installed = [False]
 
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
@@ -35,6 +39,7 @@ PATH_ARGS = {
     'os.mkdir': (0,), 'os.truncate': (0,), 'os.chmod': (0,), 'os.chown': (0,), 'os.utime': (0,),
     'shutil.rmtree': (0,), 'shutil.copyfile': (1,), 'shutil.move': (1,),
 }
+READ_CONFIG = 'read of the real config'  # the event name of a refused open of DENY_READ
 EVENTS = frozenset(PATH_ARGS) | {'open', 'sqlite3.connect'}
 
 
@@ -79,7 +84,20 @@ def _writes(event, args):
     return paths
 
 
+def _denied_read(args):
+    """The real path of a file of DENY_READ that this open names, else None."""
+    if not DENY_READ or not args or isinstance(args[0], int):
+        return None
+    rp = _real(args[0])
+    return rp if rp in DENY_READ else None
+
+
 def _hook(event, args):
+    if event == 'open':
+        path = _denied_read(args)
+        if path:
+            REFUSED.append((CURRENT[0], READ_CONFIG, path))
+            raise PermissionError(f"tangentswarm #952: the test run opened the real config: {path}")
     if not ACTIVE[0] or event not in EVENTS:
         return
     try:
@@ -99,9 +117,34 @@ def install(home, allow=(), allow_files=()):
     HOME[0] = None if real == os.sep else real + os.sep  # no home (a service with HOME=/): no guard
     ALLOW[:] = [os.path.realpath(a) for a in allow if a]
     ALLOW_FILES[:] = [os.path.realpath(f) for f in allow_files if f]
+    _add_hook()
+
+
+def _add_hook():
     if not _installed[0]:
         sys.addaudithook(_hook)
         _installed[0] = True
+
+
+def real_configs(home, env, checkout):
+    """The config.toml files that a tangentswarm process of the caller would read
+    (tangentswarm.config.path): the default one under home, and the ones that the caller's
+    variables name. A file in the checkout (config.example.toml) is not a real config."""
+    found = [os.path.join(home, '.config', 'tangentswarm', 'config.toml')]
+    if env.get('XDG_CONFIG_HOME'):
+        found.append(os.path.join(env['XDG_CONFIG_HOME'], 'tangentswarm', 'config.toml'))
+    if env.get('TANGENTSWARM_CONFIG_DIR'):
+        found.append(os.path.join(env['TANGENTSWARM_CONFIG_DIR'], 'config.toml'))
+    if env.get('TANGENTSWARM_CONFIG'):
+        found.append(os.path.expanduser(env['TANGENTSWARM_CONFIG']))
+    root = os.path.realpath(checkout) + os.sep
+    return [p for p in dict.fromkeys(_real(f) for f in found) if p and not p.startswith(root)]
+
+
+def deny_reads(paths):
+    """Refuse each open of these files from now on, also outside a test."""
+    DENY_READ[:] = [_real(p) for p in paths]
+    _add_hook()
 
 
 def default_allow(checkout):
@@ -126,6 +169,10 @@ def new_failure(seen):
     if not new:
         return None
     lines = [f"  {ev} {p}" for _, ev, p in new[:20]]
+    if all(ev == READ_CONFIG for _, ev, _ in new):
+        return ("tangentswarm #952: this test run opened the real config.toml (refused). A test uses "
+                "config.example.toml (tests/conftest.py), or writes its own with the cfg fixture.\n"
+                + '\n'.join(lines))
     return ("tangentswarm #530: this test wrote the live swarm state (refused). Keep its paths in "
             "tmp_path (tests/conftest.py isolated_state), and never call monkeypatch.undo(): it "
             "undoes that isolation too.\n" + '\n'.join(lines))

@@ -299,6 +299,11 @@ directory of the run while a test runs (outside the checkout, the Python prefix 
 dir), and fails the test that made it. Never call `monkeypatch.undo()`: it undoes that
 isolation too. Use `monkeypatch.context()` for a scoped patch, or set the attribute back.
 
+**No test may read the real `config.toml`** (tangentswarm #952). The suite runs with
+`config.example.toml`; a test that needs other values writes its own config with the `cfg` fixture.
+`tests/liveguard.py` refuses each open of the real file, also while the test modules are imported,
+and the run fails.
+
 The deploy's test run has a hard timeout (`SWARM_DEPLOY_TEST_TIMEOUT`, 900 s) and a per-test
 timeout (`SWARM_DEPLOY_PER_TEST_TIMEOUT`, 300 s): `tests/testwatch.py` writes the running test to
 a file, and the deploy dumps the stacks, kills every process of the run, and names the test.

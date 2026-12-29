@@ -24,6 +24,11 @@ os.environ.update(TEST_KNOBS)
 # the private infra config: the tests use the placeholders of config.example.toml, never the real file
 os.environ['TANGENTSWARM_CONFIG'] = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                  'tangentswarm', 'config.example.toml')
+# tangentswarm #952: fail loudly when anything in this process opens the real config. On before the
+# first tangentswarm import, because modules read the config when they are imported.
+import liveguard  # noqa: E402
+liveguard.deny_reads(liveguard.real_configs(REAL_HOME, {**os.environ, 'TANGENTSWARM_CONFIG': '', **SCRUBBED_ENV},
+                                            CHECKOUT))
 
 
 from tangentswarm import deploy as _deploy  # noqa: E402
@@ -425,7 +430,6 @@ import realtmux  # noqa: E402
 import realcalls  # noqa: E402
 import testwatch  # noqa: E402
 import threadguard  # noqa: E402
-import liveguard  # noqa: E402
 REAL_CALLS_SEEN = [0]
 LIVE_SEEN = [0]
 LIVE_LATE = []  # refusals that came after their test's check (a later fixture teardown)

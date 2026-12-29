@@ -48,6 +48,7 @@ def runner(monkeypatch, tmp_path, groups, parallel=2, avail=None, slot=False):
     monkeypatch.setattr(L, '_load_affected_tests', lambda w: mod)
     monkeypatch.setattr(L, '_wake_cascade', lambda *a: None)
     monkeypatch.setattr(L, 'suites', lambda repo: None)
+    monkeypatch.setattr(L, 'full_only', lambda repo: ())  # tangentswarm #952: every fake group runs, whatever the config drops
     monkeypatch.setattr(L, 'parallel_groups', lambda: parallel)
     floor = L.parallel_mem_floor()
     monkeypatch.setattr(L, 'mem_available', lambda: floor + (1 << 30) if avail is None else avail)
