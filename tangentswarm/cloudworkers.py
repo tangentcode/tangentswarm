@@ -156,6 +156,44 @@ def can_take(repo, branch=None, n=None):
     return bool(_of(TAKES, repo, branch, n))
 
 
+def owns(repo, n):
+    """True when the relays of the PR belong to a cloud worker, also one that maybe runs (UNSURE): no
+    local session may take them."""
+    return bool(_of(TAKES + (UNSURE,), repo, n=n))
+
+
+def blocks_wake(repo, branch):
+    """Why a parked local session of the branch must not be resumed, or None."""
+    r = next(iter(_of(TAKES + (UNSURE,), repo, branch)), None)
+    return r and f"{key(repo, r['pr'])} has a {r['agent']} cloud worker ({r['status']}): no local session is resumed"
+
+
+def release_for_local(repo, n):
+    """Before a local worker starts on the PR: None when no cloud run can still push to its branch (an
+    idle worker is forgotten: the local one takes its place), else why not. One that maybe runs
+    (UNSURE, QUIET) raises: a person looks at it and drops it. Under the worker's lock, so no
+    relay starts a turn between the check and the drop."""
+    k = key(repo, n)
+    with _lock(k):
+        r = record(repo, n)
+        if not r:
+            return None
+        if r['status'] in (UNSURE, QUIET_S):
+            raise RuntimeError(_look(r))
+        if r['status'] in LIVE:
+            return f"a cloud worker of PR #{n} runs"
+        if r.get('pending'):
+            return f"the cloud worker of PR #{n} has a follow-up to get"
+        drop(repo, n)
+        return None
+
+
+def _look(r):
+    k = key(r['repo'], r['pr'])
+    return (f"the {r['agent']} cloud worker of {k} may still run ({r['status']}: {r.get('last') or 'no answer'}): "
+            f"look at it, then run `swarm-cloud-workers drop {k}`")
+
+
 def live_branches():
     """{(repo, branch)} of the cloud runs that work now."""
     return {(r['repo'], r['branch']) for r in _of(LIVE)}
@@ -327,15 +365,19 @@ class Host:
     def ask(self, repo, n, question):
         """Hand a question on as the local needs_input tool does: a PR comment and the owner bot."""
         from . import alerts, worker_mcp
-        failed = worker_mcp.p6_log_question(repo, n, question)
+        failed = worker_mcp.p6_log_question(repo, n, question)  # once per question, as the wake is
         sent = alerts.tell_owner_bot('needs-input', repo, n, question=question)
         if not (sent is True or sent == 'already sent'):
             raise RuntimeError(f"the owner bot was not woken: {sent}")
-        return "question handed on" + (f" (its comment failed: {failed})" if failed else '')
+        if failed:  # the owner bot has it; the next try posts only the comment
+            raise RuntimeError(f"the comment with the question was not posted: {failed}")
+        return "question handed on"
 
     def done(self, repo, n, head):
         from . import p6merge
-        res = p6merge.run(repo, n, head, 'done')
+        res = p6merge.run(repo, n, head, 'done')  # never raises: the result says if it was handled
+        if not (res.get('merged') or res.get('ready') or res.get('waiting') or res.get('methbot') is True):
+            raise RuntimeError(str(res.get('why') or 'the done report was not handled'))
         return 'merged' if res.get('merged') else str(res.get('why') or 'handed off')
 
     def tell_owner(self, repo, n, head, name, reason):
@@ -399,8 +441,10 @@ def _spawn(host, r, text, thread=None):
     try:
         host.spawn(unit, codex_argv(r.get('env'), thread), str(base), host.cwd(r['repo']))
     except subprocess.TimeoutExpired:
-        pass  # the unit can run: the poll reads its log and its state
-    return dict(unit=unit, base=str(base), run_at=host.now())
+        slow = True  # the unit can still start: the poll reads its log and its state
+    else:
+        slow = None
+    return dict(slow=slow, unit=unit, base=str(base), run_at=host.now())
 
 
 # -- start -------------------------------------------------------------------------------------
@@ -414,12 +458,14 @@ def start(repo, pr, branch, issue, agent, env, text, host=None):
     with _lock(k):
         old = record(repo, pr)
         if old and old['status'] == UNSURE:
-            raise RuntimeError(f"an earlier start of the {old['agent']} cloud worker of {k} gave no answer, so a "
-                               f"session may run: look at it, then run `swarm-cloud-workers drop {k}`")
+            raise RuntimeError(_look(old))
         if old and old['status'] in TAKES:
             return dict(old, already=True)
+        now = pull(host, repo, pr)
+        if now['state'] != 'open':
+            raise RuntimeError(f"{k} is not open: no cloud worker is started")
         r = dict(repo=repo, pr=int(pr), branch=branch, issue=int(issue) if issue else None, agent=agent, env=env,
-                 status=STARTING, at=host.now(), start_head=pull(host, repo, pr)['head'], sent=text[-SENT_MAX:])
+                 status=STARTING, at=host.now(), start_head=now['head'], sent=text[-SENT_MAX:])
         _rw(lambda d: d.__setitem__(k, r))
         try:
             got = _start_codex(host, r, text) if agent == 'codex' else _start_claude(host, r, text)
@@ -453,7 +499,7 @@ def _start_codex(host, r, text):
         run = read_run(got['base'])
         if run['thread']:
             return dict(got, thread=run['thread'], status=RUNNING)
-        if not alive:
+        if not alive and not got['slow']:
             raise RuntimeError(f"codex exec --cloud started no thread: {run['error'] or 'no output'}")
         if host.now() >= end:
             return got  # STARTING: the poll reads the thread id when it comes
@@ -516,7 +562,7 @@ def tell(repo, n, text, host=None):
     with _lock(k):
         r = record(repo, n)
         if not r or r['status'] not in TAKES:
-            return False, f"{k}: no cloud worker takes a follow-up" + (f" (it is {r['status']})" if r else '')
+            return False, _look(r) if r and r['status'] == UNSURE else f"{k}: no cloud worker takes a follow-up"
         text = cloud_text(text, r['agent'])
 
         def add(d):
@@ -524,12 +570,22 @@ def tell(repo, n, text, host=None):
             if text not in q:  # the same relay twice (a repeated event) is one text
                 q.append(text)
         _rw(add)
-        return True, _flush(host, k)
+        note = _flush(host, k)
+        return record(repo, n) is not None, note  # no record: the PR is closed
+
+
+def _closed(host, k, r):
+    """Read right before each send: a note when the PR is closed (the worker is then forgotten), or
+    None when it is open. Raises when the PR cannot be read."""
+    if pull(host, r['repo'], r['pr'])['state'] == 'open':
+        return None
+    drop(r['repo'], r['pr'])
+    return f"{k}: the PR is closed: its cloud worker is forgotten and gets nothing more"
 
 
 def _flush(host, k):
     """Send the queued texts of worker k when it can take them now. Under its lock. A text leaves the
-    queue only when its send went out."""
+    queue only when its send went out. A worker of a closed PR is forgotten."""
     r = records().get(k) or {}
     q = list(r.get('pending') or [])
     if not q:
@@ -540,6 +596,9 @@ def _flush(host, k):
         return _resume(host, k, '\n\n'.join(q), pending=q)
     for t in q:
         try:
+            gone = _closed(host, k, r)
+            if gone:
+                return gone
             _claude_call(host, r['repo'], claude_argv(None, session=r['thread']), t)
         except Exception as e:
             _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
@@ -558,6 +617,9 @@ def _resume(host, k, text, pending=()):
     until the run shows its thread, so a refused resume puts them back."""
     r = records()[k]
     try:
+        gone = _closed(host, k, r)
+        if gone:
+            return gone
         got = _spawn(host, r, text, thread=r['thread'])
     except Exception as e:
         _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
@@ -606,9 +668,6 @@ def _poll_codex(host, k):
         if r['status'] == LOST:
             if now < float(r.get('retry_at') or 0):
                 return None
-            if pull(host, r['repo'], r['pr'])['state'] != 'open':  # read right before the resume
-                drop(r['repo'], r['pr'])
-                return f"{k}: the PR is closed: its cloud worker is forgotten"
             q = list(r.get('pending') or [])
             text = ("The connection between the swarm and your run ended before your turn did. Go on with your work "
                     "from where you stopped. When it is done already, end your run again with the same final "
@@ -624,22 +683,50 @@ def _poll_codex(host, k):
         _post_thread(host, k)
         if run['end'] != 'completed':
             return None if alive and not run['end'] else _lost(host, k, r, run)
+        if now < float(r.get('hand_at') or 0) and not r.get('pending'):
+            return None  # the last handoff failed: it waits for its next try
         r = _update(k, status=HANDING, handing_at=now)
     # outside the lock: the handoff can relay to this worker (the text is then queued)
     try:
         note, state = _finish(host, r, run['message'])
     except Exception as e:
-        with _lock(k):
-            _update(k, status=RUNNING, handing_at=None)  # the next pass reads the same log again
-        return f"{k}: the end of its run was not handed on: {type(e).__name__}: {str(e)[:200]}"
+        return _not_handed(host, k, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
     with _lock(k):
         if state == 'gone':
             drop(r['repo'], r['pr'])
         else:
-            _update(k, status=FINISHED, handing_at=None, tries=None, checked=now, last=note[:300])
+            _update(k, status=FINISHED, handing_at=None, hands=None, hand_at=None, tries=None, checked=now,
+                    last=note[:300])
             note += '; ' + _flush(host, k) if (records().get(k) or {}).get('pending') else ''
     _event('finished', r, note)
     return note
+
+
+def _not_handed(host, k, message, why):
+    """The end of a turn was not handed on. It is tried again, each time after a longer wait: the run
+    stays RUNNING and the same log is read again. After MAX_TRIES the owner bot is told, and only
+    then is the worker idle. A follow-up that waits goes first when the turn asked nothing: the end
+    of the next turn is reported in place of this one."""
+    from .cursor_workers import question_of
+    with _lock(k):
+        r = records().get(k)
+        if not r:
+            return None
+        hands = int(r.get('hands') or 0) + 1
+        idle = dict(status=FINISHED, handing_at=None, hands=None, hand_at=None, tries=None, last=why[:300])
+        if r.get('pending') and not question_of(message):
+            _update(k, **idle)
+            return f"{k}: the end of its run was not handed on ({why}); {_flush(host, k)}"
+        _update(k, status=RUNNING, handing_at=None, hands=hands, last=why[:300],
+                hand_at=host.now() + min(RETRY, POLL_EVERY * 2 ** min(hands - 1, 10)))
+        if hands < MAX_TRIES:
+            return f"{k}: the end of its run was not handed on (try {hands} of {MAX_TRIES}): {why}"
+        # raises when the bot cannot be told: the state above then tries it all again
+        host.tell_owner(r['repo'], r['pr'], pull(host, r['repo'], r['pr'])['head'], f"handoff:{r.get('unit')}",
+                        f"the codex cloud worker of {k} ended its run, but the swarm could not hand it on after "
+                        f"{hands} tries: {why}. Its last message: {message[:600] or '(none)'}")
+        _update(k, **idle)
+        return f"{k}: the end of its run was not handed on: the owner bot was told: {why}"
 
 
 def _finish(host, r, message):
@@ -673,6 +760,9 @@ def _lost(host, k, r, run):
     if r.get('thread') and tries < MAX_TRIES:
         _update(k, status=LOST, tries=tries, retry_at=now + RETRY, last=why[:300])
         return f"{k}: its cloud run stopped ({why[:200]}); resumed after {RETRY} s ({tries} of {MAX_TRIES})"
+    gone = _closed(host, k, r)
+    if gone:
+        return gone
     host.tell_owner(r['repo'], r['pr'], pull(host, r['repo'], r['pr'])['head'], f"failed:{r.get('unit')}",
                     f"the codex cloud worker of {k} failed and is not resumed again: {why[:600]}")
     _update(k, status=FAILED, tries=tries, last=why[:300])
@@ -699,10 +789,13 @@ def _poll_claude(host, k):
         now = host.now()
         if r['status'] == STARTING:  # the start died between the claim and the answer
             if now - float(r.get('at') or 0) > 2 * CALL_TIMEOUT:
+                host.tell_owner(r['repo'], r['pr'], r['start_head'], 'unsure', _look(r))  # first: a fail is tried again
                 _update(k, status=UNSURE, last='the start died before its answer')
             return None
         _post_thread(host, k)
         sent = _flush(host, k) if r.get('pending') else None
+        if not records().get(k):
+            return sent  # the PR is closed
         if now - float(r.get('checked') or 0) < CLAUDE_EVERY:
             return sent
         pr = pull(host, r['repo'], r['pr'])
@@ -801,7 +894,8 @@ def main(argv=None, out=print):
         print('swarm-cloud-workers: name the PR as owner/repo#PR', file=sys.stderr)
         return 2
     if a.cmd == 'drop':
-        out(f"{a.pr}: " + ('dropped' if drop(m[1], m[2]) else 'no cloud worker'))
+        with _lock(a.pr):  # never while a poll or a relay works on it
+            out(f"{a.pr}: " + ('dropped' if drop(m[1], m[2]) else 'no cloud worker'))
         return 0
     ok, note = tell(m[1], m[2], ' '.join(a.text))
     out(note)

@@ -289,6 +289,7 @@ def test_a_handoff_that_fails_is_tried_again(what):
     h.fail[what] = RuntimeError('HTTP 502')
     assert 'not handed on' in C.poll(h)[0] and C.record(TS, PR)['status'] == C.RUNNING
     h.fail.clear()
+    h.t += C.RETRY
     C.poll(h)
     assert len(h.dones) + len(h.asked) == 1 and C.record(TS, PR)['status'] == C.FINISHED
 
@@ -327,6 +328,62 @@ def test_a_merged_pr_ends_the_worker():
     assert C.records() == {} and h.dones == []
 
 
+REAL = {'merged': (dict(merged=True), True), 'held for review': (dict(merged=False, ready=True), True),
+        'to Ready': (dict(merged=False, waiting=True), True), 'owner bot told': (dict(merged=False, methbot=True), True),
+        'owner bot not told': (dict(merged=False, methbot=False, why='x'), False),
+        'hold stopped': (dict(merged=False, ready=False, why='card move failed'), False),
+        'run failed': (dict(merged=False, why='the merge run failed'), False)}
+
+
+@pytest.mark.parametrize('case', REAL)
+def test_a_done_report_that_nobody_handled_raises(monkeypatch, case):
+    res, handled = REAL[case]
+    monkeypatch.setattr(M, 'run', lambda *a, **kw: res)
+    if handled:
+        assert C.Host().done(TS, PR, H1)
+    else:
+        with pytest.raises(RuntimeError):
+            C.Host().done(TS, PR, H1)
+
+
+def test_a_question_whose_comment_failed_raises_after_the_bot_has_it(monkeypatch):
+    from tangentswarm import worker_mcp
+    told = []
+    monkeypatch.setattr(worker_mcp, 'p6_log_question', lambda *a: 'HTTP 502')
+    monkeypatch.setattr(alerts, 'tell_owner_bot', lambda *a, **kw: told.append(a) or True)
+    with pytest.raises(RuntimeError, match='HTTP 502'):
+        C.Host().ask(TS, PR, 'Which?')
+    assert len(told) == 1
+
+
+def test_a_handoff_that_never_works_is_told_and_only_then_idle(monkeypatch):
+    monkeypatch.setattr(C, 'MAX_TRIES', 2)
+    h = Host()
+    codex(h)
+    h.pr['head'] = H1
+    h.end(say('ok'), DONE)
+    h.fail.update(done=RuntimeError('card move failed'), owner=RuntimeError('no bot'))
+    for _ in range(3):  # the owner bot cannot be told either: it is tried again
+        C.poll(h)
+        assert C.record(TS, PR)['status'] == C.RUNNING
+        h.t += C.RETRY
+    del h.fail['owner']
+    C.poll(h)
+    C.poll(h)
+    assert len(h.told) == 1 and 'card move failed' in h.told[0][2] and C.record(TS, PR)['status'] == C.FINISHED
+
+
+def test_findings_that_wait_go_before_the_retry_of_a_failed_handoff():
+    h = Host()
+    codex(h)
+    C.tell(TS, PR, 'Fix P1', host=h)
+    h.pr['head'] = H1
+    h.end(say('ok'), DONE)
+    h.fail['done'] = RuntimeError('Codex findings came')
+    C.poll(h)
+    assert h.spawns[-1][1] == 'Fix P1' and C.record(TS, PR)['status'] == C.RUNNING
+
+
 # -- follow-ups --------------------------------------------------------------------------------
 
 def test_a_follow_up_waits_for_the_turn_and_goes_once():
@@ -350,6 +407,48 @@ def finished(h):
     h.pr['head'] = H1
     h.end(say('ok'), DONE)
     C.poll(h)
+
+
+@pytest.mark.parametrize('agent', ['codex', 'claude'])
+@pytest.mark.parametrize('by', ['tell', 'poll'])
+def test_no_follow_up_goes_to_the_worker_of_a_closed_pr(agent, by):
+    """The PR closes after the worker went idle, and before the timed prune."""
+    h = Host()
+    finished(h) if agent == 'codex' else claude(h)
+    before = len(h.spawns + h.calls)
+    if by == 'poll':  # the text was queued while the PR was open
+        C._update(KEY, pending=['Late'])
+    h.pr['state'] = 'closed'
+    if by == 'tell':
+        assert C.tell(TS, PR, 'Late', host=h)[0] is False
+    else:
+        C.poll(h)
+    assert len(h.spawns + h.calls) == before and C.records() == {}
+
+
+@pytest.mark.parametrize('agent', ['codex', 'claude'])
+def test_a_follow_up_is_kept_when_the_pr_cannot_be_read(agent, monkeypatch):
+    h = Host()
+    finished(h) if agent == 'codex' else claude(h)
+    before = len(h.spawns + h.calls)
+    with monkeypatch.context() as m:
+        def down(*a):
+            raise RuntimeError('HTTP 502')
+        m.setattr(C, 'pull', down)
+        ok, note = C.tell(TS, PR, 'Fix P1', host=h)
+    assert ok and 'queued' in note and len(h.spawns + h.calls) == before
+    h.up = True
+    C.poll(h)
+    assert len(h.spawns + h.calls) == before + 1
+
+
+@pytest.mark.parametrize('agent', [codex, claude])
+def test_no_worker_starts_on_a_closed_pr(agent):
+    h = Host()
+    h.pr['state'] = 'closed'
+    with pytest.raises(RuntimeError, match='not open'):
+        agent(h)
+    assert h.spawns == h.calls == [] and C.records() == {}
 
 
 def test_a_follow_up_that_was_not_started_stays_queued():
@@ -559,6 +658,65 @@ def test_a_card_with_no_cloud_label_any_more_gets_a_local_worker_after_the_run(t
     C.poll(w.host)
     w.launcher().run()
     assert len(w.starts) == 1 and not C.can_take(TS, n=PR)
+
+
+@pytest.mark.parametrize('status', [C.UNSURE, C.QUIET_S])
+def test_no_local_worker_starts_or_wakes_while_a_cloud_run_is_uncertain(tmp_path, envs, monkeypatch, status):
+    w = existing(tmp_path)
+    claude(w.host)
+    C._update(KEY, status=status)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='swarm-cloud-workers drop'):
+            w.launcher().run()
+    assert w.starts == [] and C.record(TS, PR)['status'] == status
+    monkeypatch.setattr(C, 'Host', lambda: w.host)
+    C._update(KEY, status=C.UNSURE)
+    monkeypatch.setattr(slots, '_tell_p6', lambda *a, **kw: pytest.fail('a local session got the relay'))
+    ok, note = slots.tell_p6(TS, PR, 'b1', 'Fix P1')
+    assert not ok and 'swarm-cloud-workers drop' in note
+    C.main(['drop', KEY], out=lambda s: None)
+    w.launcher().run()
+    assert len(w.starts) == 1
+
+
+@pytest.mark.parametrize('status', [C.RUNNING, C.FINISHED, C.QUIET_S, C.UNSURE, C.FAILED])
+def test_a_parked_local_session_is_not_resumed_beside_a_cloud_worker(monkeypatch, status):
+    codex(Host())
+    C._update(KEY, status=status)
+    woken = []
+    monkeypatch.setattr(parking, 'find_of_pr', lambda **kw: {'pane': '%1', 'repo': TS, 'branch': 'b1'})
+    out = parking.execute({'mode': 'wake', 'repo': TS, 'pr': PR, 'branch': 'b1'}, find_worker=lambda *a: (None, 'none'),
+                          wake_fn=lambda pane: woken.append(pane) or (True, 'woken'))
+    assert out['ok'] and bool(woken) == (status == C.FAILED)
+    assert C.blocks_wake(METH, 'b1') is None  # class 4
+
+
+def test_every_wake_of_a_pane_checks_for_a_cloud_worker(monkeypatch):
+    codex(Host())
+    monkeypatch.setattr(parking, 'find', lambda **kw: {'pane': '%1', 'repo': TS, 'branch': 'b1', 'session': 's'})
+    monkeypatch.setattr(parking, 'resumable', lambda rec: True)
+    ops = type('Ops', (), {'agent': lambda self, pane: (None, None)})()
+    ok, note = parking._wake('%1', ops, None, None, None, None, 0, None)
+    assert not ok and 'codex cloud worker' in note
+
+
+def test_a_start_that_died_is_told_and_then_uncertain():
+    h = Host()
+    claude(h)
+    C._update(KEY, status=C.STARTING, thread=None)
+    h.t += 2 * C.CALL_TIMEOUT + 1
+    h.fail['owner'] = RuntimeError('no bot')
+    C.poll(h)
+    assert C.record(TS, PR)['status'] == C.STARTING
+    h.fail.clear()
+    C.poll(h)
+    assert C.record(TS, PR)['status'] == C.UNSURE and len(h.told) == 1
+
+
+def test_a_unit_that_starts_late_is_not_started_twice():
+    h = Host(log='', alive=False)
+    h.fail['spawn'] = subprocess.TimeoutExpired('systemd-run', 60)
+    assert codex(h)['status'] == C.STARTING and codex(h)['already']
 
 
 def test_a_lost_run_of_a_closed_pr_is_not_resumed():

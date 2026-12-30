@@ -1104,11 +1104,9 @@ class TSLauncher:
     def start(self, pr, branch, wt, path):
         window = self.window(pr, branch)
         from . import cloudworkers, workerprocs
-        if cloudworkers.running(self.repo, n=pr):  # tangentswarm #1030: the `cloud` label was taken off
-            return self.note(f"no start: a cloud worker of PR #{pr} runs")
-        if cloudworkers.can_take(self.repo, n=pr):  # it is idle, and this worker takes its place
-            cloudworkers.drop(self.repo, pr)
-            self.note(f"the idle cloud worker of PR #{pr} gets no more follow-ups")
+        why = cloudworkers.release_for_local(self.repo, pr)  # tangentswarm #1030: the `cloud` label was taken off
+        if why:
+            return self.note(f"no start: {why}")
         if self.resend_brief(pr, path):  # tangentswarm #549: the worker runs and has no brief
             return
         why = (self._refuse or workerprocs.refuse_second_claude)(str(wt))

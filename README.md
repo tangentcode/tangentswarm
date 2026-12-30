@@ -1227,6 +1227,11 @@ and a person, and it refuses `-p`.
   same thread, at most `SWARM_CLOUD_TRIES` times. No command reads the state of a Claude session, so
   its PR is read: a PR that is ready is a finished turn, a `NEEDS-INPUT` comment is a question, and
   a draft PR with no change for `SWARM_CLOUD_QUIET` s (6 h) is told to the owner bot.
+- A done report or a question that was not handled is tried again, each time after a longer wait. After
+  `SWARM_CLOUD_TRIES` tries the owner bot is told.
+- A Claude start with no answer (`UNSURE`) or a quiet session (`QUIET`) may still run. No local worker
+  starts or resumes on its branch until a person looks at it and runs `swarm-cloud-workers drop`.
+- The PR is read right before each start and each follow-up. A closed PR gets neither.
 - The sanity check, the idle sweep and the parking code count a cloud run as a live worker.
 - At Done, the `cloud` and `agent:<name>` labels come off. The Agent field stays.
 
