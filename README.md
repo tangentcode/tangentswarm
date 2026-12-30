@@ -2461,6 +2461,33 @@ Every `SWARM_TMUX_RECOVER_EVERY` seconds (default 15) swarm-promoted checks the 
 
 It works the same when a person made the new server.
 
+#### The tmux server at boot (tangentswarm #1023)
+
+`deploy/swarm-tmux.service` starts with the user manager, before swarm-promoted. It starts
+`swarm-workers.slice` and makes the tmux server and the `agents` session with the same step
+(`python -m tangentswarm.tmuxrecover`). The first check of swarm-promoted then keeps the wakes of
+the workers that ended with the machine. `SWARM_TMUX_RECOVER=0` does not turn this unit off:
+disable the unit. After a failure it tries again, up to 4 starts in 5 minutes.
+
+Install, once per host (a human does it, after the live checkout has this code):
+
+```sh
+# a host that has swarm-workers.slice keeps its own file and limits (cp -n)
+cp -n deploy/swarm-workers.slice ~/.config/systemd/user/
+cp deploy/swarm-tmux.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now swarm-tmux.service
+loginctl enable-linger "$USER"   # the user manager starts at boot, with no login
+```
+
+Check after a reboot, before any launch:
+
+```sh
+systemctl --user is-active swarm-workers.slice   # active
+tmux list-windows -t agents                      # the window "shell"
+journalctl --user -b -u swarm-tmux               # made the agents session in a new tmux server
+```
+
 No code of the package signals process group 1 or lower (`proc.signal_group`): that reaches every
 process of the user, also systemd and tmux. The tests refuse it too (`tests/liveguard.py`), and they
 refuse `systemctl --user exit` and `kill` (`tests/realcalls.py`).

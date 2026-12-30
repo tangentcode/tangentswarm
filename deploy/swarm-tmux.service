@@ -1,0 +1,27 @@
+# swarm-tmux: at boot, start swarm-workers.slice, the tmux server and its agents session, before
+# swarm-promoted (tangentswarm #1023). No AI tokens. The server runs in a scope of its own
+# (tmuxrecover.create), so the end or a stop of this unit does not end it. A start when the session
+# is there changes nothing. It has no RemainAfterExit: a later start by hand runs it again.
+# Install: README, "The tmux server at boot" (needs Michal's OK).
+[Unit]
+Description=swarm-tmux: start the worker slice and the tmux agents session at boot (tangentswarm #1023)
+Wants=swarm-workers.slice
+After=swarm-workers.slice
+Before=swarm-promoted.service swarm-webhook.service
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+# the panes of the new server get this PATH: keep it equal to the PATH of swarm-promoted
+Environment=PATH=%h/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.tmuxrecover
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

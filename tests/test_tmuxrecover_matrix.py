@@ -7,9 +7,11 @@ column cells, the head of Ready and the other flags all take the same path. The 
   - tmux: up; no server; a server without the session; a new server that a person made; no answer;
   - the worker: live at the end; parked before it; running again; its worktree gone; no PR;
   - the board of the worker: platform (Project 4: the revive queue), Project 6 (a held wake);
+  - the boot unit (#1023, tmuxrecover.start): before the first check, at the same time, failed;
   - SWARM_TMUX_RECOVER on and off; the GitHub pause on (test_ghpause_matrix: OTHER_LOOPS)."""
 import fcntl
 import types
+from pathlib import Path
 
 import pytest
 
@@ -362,6 +364,94 @@ def test_the_held_wake_opens_a_new_window(w):
     sp = TP.NewShellSP()
     ok, note = parking.wake(parking.find(cwd=wt)['pane'], ops=ops, sp=sp, host=TP.FakeHost(ops))
     assert ok and 'new pane %77' in note and [s[1] for s in sp.shells] == [wt]
+
+
+# -- at boot: swarm-tmux.service (tangentswarm #1023) ------------------------------------------------
+
+BOOT = [
+    # (name, what happened, a session is made, in a new server)
+    ('no server', lambda t: t.die(), True, True),
+    ('no agents session', lambda t: t.sessions.remove('agents'), True, False),
+    ('up', lambda t: None, False, False),
+]
+
+
+@pytest.mark.parametrize('name,event,made,server', BOOT, ids=[r[0] for r in BOOT])
+def test_the_boot_unit_makes_what_is_missing_once(w, name, event, made, server):
+    event(w.tmux)
+    for _ in range(2):  # a second start changes nothing
+        R.start(run=w.tmux, out=w.said.append)
+    assert 'agents' in w.tmux.sessions and len(w.tmux.made_with()) == len(w.said) == int(made)
+    assert [('systemd-run' in a[:3]) for a in w.tmux.made_with()] == [server] * int(made)
+
+
+@pytest.mark.parametrize('repo', [slots.REPO, TS])
+def test_the_first_check_after_the_boot_unit_wakes_the_workers(w, repo):
+    """The boot unit leaves the record of the old server, so check() still sees a new one."""
+    wt = w.worker(repo=repo)
+    w.outage()
+    w.tmux.now = T0 + 60
+    R.start(run=w.tmux, out=w.said.append)
+    assert not parking.pending() and not slots.load().get('queued')
+    assert w.check(T0 + 75) == 'recovered' and len(w.tmux.made_with()) == 1
+    assert parking.find(cwd=wt)['session'] == SID
+    assert list(slots.load()['queued'] if repo == slots.REPO else parking.pending()) == \
+        (['73'] if repo == slots.REPO else [f'{TS}#73'])
+
+
+def test_the_boot_unit_frees_the_old_pane_ids_before_any_wake(w):
+    """Class 1: a wake can come between the boot unit and the first check. A start that made the
+    session and then failed does it at its next run."""
+    wt = w.worker()
+    parking.append('park', session=SID, pane='%0', cwd=wt, branch='fix-x', repo=TS, at='2026-12-29 21:00:00 UTC')
+    w.tmux.restart(T0)  # the session is there already
+    R.start(run=w.tmux, out=w.said.append)
+    assert parking.find(pane='%0') is None and parking.find(cwd=wt)['pane'] == R.GONE + SID
+
+
+def test_a_boot_unit_that_fails_exits_1_and_the_next_start_does_it(w, monkeypatch, capsys):
+    """Classes 3 and 6: nothing is recorded, and the lock is free again."""
+    monkeypatch.setattr(R.start, '__defaults__', (w.tmux, *R.start.__defaults__[1:]))
+    w.tmux.die()
+    w.tmux.broken = True
+    assert R.main() == 1 and 'Failed to connect to bus' in capsys.readouterr().err
+    assert not R.STATE.exists()
+    w.tmux.broken = False
+    assert R.main() == 0 and w.tmux.sessions == ['agents']
+
+
+@pytest.mark.parametrize('ends', [True, False])
+def test_the_boot_unit_waits_for_a_check_that_runs(w, monkeypatch, ends):
+    """Class 2: the daemon makes the session at the same time. The boot unit makes no second one."""
+    monkeypatch.setattr(R, 'LOCK_WAIT', 3)
+    w.tmux.die()
+    R.STATE.parent.mkdir(parents=True, exist_ok=True)
+    t = [0.0]
+    with open(R.STATE.with_name(R.STATE.name + '.lock'), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+
+        def sleep(s):
+            assert not w.tmux.calls
+            t[0] += s
+            if ends and t[0] >= 1:
+                w.tmux.restart(T0)
+                fcntl.flock(f, fcntl.LOCK_UN)
+        go = lambda: R.start(run=w.tmux, out=w.said.append, sleep=sleep, clock=lambda: t[0])  # noqa: E731
+        if ends:
+            go()
+        else:
+            with pytest.raises(RuntimeError, match='another check holds'):
+                go()
+    assert not w.tmux.made_with()
+
+
+def test_the_units_start_the_slice_and_tmux_with_the_user_manager_before_the_daemon():
+    deploy = Path(R.__file__).parents[1] / 'deploy'
+    lines = (deploy / 'swarm-tmux.service').read_text().splitlines()
+    assert {f'Wants={tmux.SLICE}', f'After={tmux.SLICE}', 'WantedBy=default.target', 'Type=oneshot'} <= set(lines)
+    assert any(x.startswith('Before=') and 'swarm-promoted.service' in x for x in lines)
+    assert any(x.startswith('ExecStart=') and x.endswith(f'-m {R.__name__}') for x in lines)
+    assert '[Slice]' in (deploy / tmux.SLICE).read_text().splitlines()
 
 
 # -- the daemon -----------------------------------------------------------------------------------

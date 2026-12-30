@@ -1,0 +1,12 @@
+# swarm-workers.slice: every worker process runs here (tmux.SLICE). swarm-tmux.service starts it at
+# boot (tangentswarm #1023). The limits are for tcode (4 CPUs, 7.8G RAM): set them for another host.
+# Install: README, "The tmux server at boot".
+[Unit]
+Description=Bounded swarm worker workloads
+
+[Slice]
+MemoryHigh=6G
+MemoryMax=6656M
+MemorySwapMax=1G
+CPUQuota=250%
+TasksMax=1024
