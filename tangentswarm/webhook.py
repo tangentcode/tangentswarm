@@ -406,15 +406,32 @@ MOVES_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner
 
 SWARM_MARK = '<!-- swarm-'  # tangentswarm #651: every marker the swarm puts in its own comments
 
+# tangentswarm #1024 (platform #1415): a bot that writes a note by hand with Michal's login
+# ends it with NOTE_MARK. NOTE_RULE tells it so, in each text that puts a bot to work.
+NOTE_MARK = '<!-- swarm-note -->'
+NOTE_RULE = (f"End each status note that you post on GitHub with the line `{NOTE_MARK}`, so the swarm does not "
+             f"take it for {localcfg.HUMAN}'s words. Do not put that line on a `MERGE-READY` or `@codex review` "
+             "comment, on an answer to a question, or on a decision that you relay.")
+# The first words of the swarm notes that were posted as tangentstorm before they had a marker
+NOTE_OPENINGS = ('Held first start: ', 'Closed by the column sweep (tangentswarm #265)',
+                 'The hourly sweep moved this plan from Active to Backlog')
+
+
+def old_note(body):
+    """True for a swarm note from before it had a marker (NOTE_OPENINGS, tangentswarm #1024)."""
+    b = body or ''
+    return SWARM_MARK not in b and b.lstrip().startswith(NOTE_OPENINGS)
+
 
 def ours(body):
     """A comment the swarm itself posted (as tangentstorm through gh): never relayed back,
     never a Michal comment. tangentswarm #651: any `<!-- swarm-...` marker counts (the
-    swarm-covered comment had no entry in OUR_MARKS and woke a false TRIAGE handoff)."""
+    swarm-covered comment had no entry in OUR_MARKS and woke a false TRIAGE handoff).
+    tangentswarm #1024: so does an old note without a marker (NOTE_OPENINGS)."""
     from .readysweep import is_note  # tangentswarm #441: the Ready sweep's card note
     b = body or ''
     return (b.strip().lower() == '@codex review' or SWARM_MARK in b or any(m in b for m in OUR_MARKS)
-            or is_note(b))
+            or is_note(b) or old_note(b))
 
 
 def worker_status(body):
@@ -3371,8 +3388,8 @@ class Executor:
             return
         url = f'https://github.com/{self.repo}/issues/{n}'
         why = (f"new issue {self.repo}#{n} ({how}) is in Triage on Project {self.board_.number} without "
-               f"{board.HUMAN_REVIEW_LABEL}: triage it (approve it into Backlog, or not): {url}"
-               + (f". {intake.tell(verdict)}" if verdict else ''))
+               f"{board.HUMAN_REVIEW_LABEL}: triage it (approve it into Backlog, or not): {url}. "
+               + (f"{intake.tell(verdict)} " if verdict else '') + NOTE_RULE)
         from . import alerts
         bot = alerts.exception_bot(self.repo)
         res = (self.triage_tell or alerts.tell_methbot)('triage', self.repo, n, reason=why, bot=bot) \

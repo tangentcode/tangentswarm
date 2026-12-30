@@ -57,6 +57,9 @@ HOURS = float(_config.get('sitting', 'hours', default=24))
 EVERY = int(os.environ.get('SWARM_SITTING_EVERY', '3600'))
 WAITING, ANSWERED = 'waiting', 'answered'
 LEVEL = {WAITING: 0, ANSWERED: 1}
+# The state value of a reported answer. A plain ANSWERED in the state is from before tangentswarm
+# #1024, when an unmarked swarm note counted as an answer: only such a record can be wrong.
+CHECKED = 'answered-checked'
 
 _COMMENTS = "comments(last:30){nodes{author{login} body createdAt url}}"
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
@@ -83,6 +86,25 @@ def is_answer(c, since):
     t = ts(c.get('createdAt'))
     return (t is not None and t > since and login(c.get('author')) == MICHAL
             and not ours(c.get('body')) and not worker_status(c.get('body')))
+
+
+def note_first(comments, since):
+    """True when the first comment that the rule before tangentswarm #1024 took for Michal's
+    answer is an unmarked swarm note: a plain ANSWERED record of this stay is then wrong."""
+    from .webhook import MICHAL, login, old_note
+    said = [c for c in comments if is_answer(c, since)
+            or (login(c.get('author')) == MICHAL and old_note(c.get('body')) and (ts(c.get('createdAt')) or 0) > since)]
+    first = min(said, key=lambda c: c.get('createdAt') or '', default=None)
+    return first is not None and old_note(first.get('body'))
+
+
+def recorded(value, c):
+    """The level that the state value of card c stands for (-1: not reported)."""
+    if value == CHECKED:
+        return LEVEL[ANSWERED]
+    if value == ANSWERED and note_first(c['comments'], c['since']):
+        return LEVEL[WAITING]
+    return LEVEL.get(value, -1)
 
 
 def cards_from_board(gql, b, org=None):
@@ -222,7 +244,7 @@ def report(found, read, now, apply=False, send=None, path=None, hours=None):
     path = path or state_path()
     with _locked(path) as d:
         old = d['reported']
-        new = [c for c in found if LEVEL[c['level']] > LEVEL.get(old.get(key(c)), -1)]
+        new = [c for c in found if LEVEL[c['level']] > recorded(old.get(key(c)), c)]
         if not new:
             lines = [f"{len(found)} card(s) past {HOURS if hours is None else hours:g} h, nothing new"]
         else:
@@ -237,10 +259,15 @@ def report(found, read, now, apply=False, send=None, path=None, hours=None):
                 return lines
         if not apply:
             return lines
-        cur = {key(c): c['level'] for c in found}
+        cur = {key(c): c for c in found}
         # forget the cards that left (only on the boards read), keep the rest, mark the new
         keep = {k: v for k, v in old.items() if k in cur or int(k.split(':', 1)[0]) not in read}
-        keep.update({key(c): c['level'] for c in new})
+        for k, c in cur.items():
+            # Only a wrong record from before #1024 goes down. The cards were read before the lock,
+            # so a card read as waiting may be older than an answer that another run reported.
+            if keep.get(k) == ANSWERED and recorded(ANSWERED, c) == LEVEL[WAITING]:
+                keep[k] = WAITING
+        keep.update({key(c): CHECKED if c['level'] == ANSWERED else c['level'] for c in new})
         if keep != old:
             d['reported'] = keep
             _save(path, d)

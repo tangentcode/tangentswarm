@@ -272,6 +272,7 @@ def pr_brief_text(repo, pr, branch, wt, b=None):
     when no launch brief of the PR is found. The PR is the task: it may close no issue, or name
     its issue in another repo, so no issue number is made up from the PR number."""
     from .gatechecks import AFTER_REPORT_RULE
+    from .webhook import NOTE_RULE
     b = b or board.for_repo(repo) or board.DEFAULT
     return (
         f"# {repo} PR #{int(pr)}: a worker start on the PR\n\n"
@@ -287,6 +288,7 @@ def pr_brief_text(repo, pr, branch, wt, b=None):
         "turn: the swarm relays the Codex review to you and resumes you.\n"
         "4. When Codex is clean on the current head, report done through the swarm MCP (handoff).\n\n"
         f"{CLOSING_RULE}\n\n"
+        f"{NOTE_RULE}\n\n"
         "Do not ask questions in the pane. Ask only through the swarm MCP needs_input tool. "
         + AFTER_REPORT_RULE + "\n")
 
@@ -315,6 +317,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
     """on: (PR, branch) that the PR builds on (tangentswarm #164), or None."""
     from . import edgecases, updaterule
     from .gatechecks import AFTER_REPORT_RULE
+    from .webhook import NOTE_RULE
     name = repo.split('/')[1]
     b = b or board.for_repo(repo) or board.DEFAULT
     base = on[1] if on else b.base_for(repo)
@@ -350,7 +353,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
         "services or ~/bin. Card moves are done from outside. Do not ask questions in the pane. Ask "
-        "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n\n"
+        f"questions only through the swarm MCP needs_input tool. Write plain, short sentences. {NOTE_RULE}\n\n"
         f"{AFTER_REPORT_RULE}\n"
         + edgecases.brief_section()
         + matrix_part(repo, title, spec)
@@ -1913,10 +1916,11 @@ def held_prs_file():
 
 
 def held_comment(repo, n, why, window, wt):
+    from .webhook import NOTE_MARK  # tangentswarm #1024: posted as tangentstorm, not Michal's words
     return (f"Held first start: tslaunch made this PR, its card and the worktree `{wt}`, then the "
             f"worker gate held the start ({why}). No worker runs yet. {repo}#{n} is in the held "
             f"queue; when a slot is free it starts in the window `{window}` in the same worktree, "
-            f"with this PR. The `{HELD_LABEL}` label comes off then.")
+            f"with this PR. The `{HELD_LABEL}` label comes off then.\n\n{NOTE_MARK}")
 
 
 def held_label(rec):

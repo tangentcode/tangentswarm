@@ -303,9 +303,10 @@ def default_move(g, sh=None):
 def default_close(sh=None):
     def close(c, why):
         from . import tick
+        from .webhook import NOTE_MARK
         (sh or (lambda argv: tick.sh(argv, check=True)))(
             ['gh', 'issue', 'close', str(c['n']), '-R', c['repo'], '--reason', 'completed', '--comment',
-             f"Closed by the column sweep (tangentswarm #265): {why}."])
+             f"Closed by the column sweep (tangentswarm #265): {why}.\n\n{NOTE_MARK}"])
     return close
 
 

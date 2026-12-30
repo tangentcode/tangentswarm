@@ -1,5 +1,9 @@
 """tangentswarm #182: flag cards that sit too long in Needs Input, Triage, Discuss or Human Review."""
-from tangentswarm import board, sitting
+import json
+
+import pytest
+
+from tangentswarm import board, sitting, tslaunch, webhook
 from tangentswarm import watchdog as WD
 
 H = 3600
@@ -124,6 +128,103 @@ def test_only_michals_own_new_comment_is_an_answer():
         assert not sitting.is_answer(c, since), c['body']
     assert sitting.is_answer(comment('Yes.', since + H), since)
     assert sitting.is_answer(comment('Yes.', since + H, who='TangentStorm'), since)
+
+
+# tangentswarm #1024: notes of the swarm that were posted with Michal's login
+SWEEP_NOTE = ('The hourly sweep moved this plan from Active to Backlog at 6:02 AM ET because no open PR closes it.\n\n'
+              'It is now in Discuss, which the launcher does not pick.')  # platform #1415: no marker
+
+
+def seed(reported):
+    """Write the state file as an earlier run left it. Returns its path."""
+    path = sitting.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'reported': reported}))
+    return path
+
+
+@pytest.mark.parametrize('note', [
+    f'The card is in Discuss on purpose.\n\n{webhook.NOTE_MARK}',
+    SWEEP_NOTE,
+    tslaunch.held_comment('tangentcode/tangentswarm', 7, 'the cap', 'w', '/wt'),
+    tslaunch.held_comment('tangentcode/tangentswarm', 7, 'the cap', 'w', '/wt').replace(webhook.NOTE_MARK, ''),
+    f'Held first start: {tslaunch.OLD_NAME} made this PR, its card and the worktree `/wt`, then the worker gate held the start.',
+    'Closed by the column sweep (tangentswarm #265): merged PR #400 closes it.',
+])
+def test_a_swarm_note_with_michals_login_is_no_missed_answer(note):
+    s = Sent()
+    run(Gql({4: [node(1415, board.DISCUSS, T0, kind='Issue', comments=[comment(note, T0 + H)])]}), T0 + 26 * H, s)
+    assert len(s.bodies) == 1 and 'platform#1415 t1415: in Discuss for 1d 2h.' in s.bodies[0]
+    assert 'missed' not in s.bodies[0] and 'answered' not in s.bodies[0]
+
+
+@pytest.mark.parametrize('words', [
+    'Start the child issues first.',
+    f'> {SWEEP_NOTE.splitlines()[0]}\n\nMove it back to Active.',  # he quotes the note
+    'Why did the hourly sweep move this plan?',
+])
+def test_michals_own_comment_after_a_swarm_note_is_a_missed_answer(words):
+    s = Sent()
+    run(Gql({4: [node(1415, board.DISCUSS, T0, kind='Issue', comments=[
+        comment(SWEEP_NOTE, T0 + H), comment(words, T0 + 2 * H)])]}), T0 + 26 * H, s)
+    assert '1 with an answer from Michal that the swarm missed' in s.bodies[0]
+    assert f'https://x/c{int(T0 + 2 * H)}' in s.bodies[0]  # his comment, not the note
+
+
+def test_a_note_recorded_as_an_answer_does_not_hide_a_later_real_answer():
+    """State from before #1024: sitting.json says "answered" for a card that had only a note."""
+    s, note = Sent(), comment(SWEEP_NOTE, T0 + H)
+    card = node(1415, board.DISCUSS, T0, kind='Issue', comments=[note])
+    k = sitting.key(sitting.cards_from_board(Gql({4: [card]}), board.DEFAULT)[0])
+    path = seed({k: sitting.ANSWERED})
+    run(Gql({4: [card]}), T0 + 26 * H, s)
+    assert s.bodies == []  # no second report of the same stay
+    assert json.loads(path.read_text())['reported'] == {k: sitting.WAITING}
+    real = node(1415, board.DISCUSS, T0, kind='Issue', comments=[note, comment('Do A.', T0 + 27 * H)])
+    run(Gql({4: [real]}), T0 + 28 * H, s)
+    assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+def test_a_real_answer_after_a_note_recorded_as_an_answer_is_reported_on_the_first_run():
+    s = Sent()
+    g = Gql({4: [node(1415, board.DISCUSS, T0, kind='Issue', comments=[
+        comment(SWEEP_NOTE, T0 + H), comment('Do A.', T0 + 2 * H)])]})
+    k = sitting.key(sitting.cards_from_board(g, board.DEFAULT)[0])
+    seed({k: sitting.ANSWERED})
+    run(g, T0 + 26 * H, s)
+    run(g, T0 + 27 * H, s)
+    assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+@pytest.mark.parametrize('before', [[], [comment(SWEEP_NOTE, T0 + H)]], ids=['no note', 'old note'])
+def test_a_stale_read_does_not_lower_an_answer_that_another_run_reported(before):
+    """Codex on PR #1028: the cards are read before the lock. Run A reads "waiting", run B reports
+    the answer, then A takes the lock with its old read. The next run must not report again."""
+    def read(*more):
+        g = Gql({4: [node(1, board.NEEDS_INPUT, T0, comments=[*before, *more])]})
+        return sitting.stuck(sitting.cards_from_board(g, board.DEFAULT), T0 + 30 * H, 24)
+    s, old, new = Sent(), read(), read(comment('A.', T0 + 26 * H))
+    for found in (new, old, new):
+        sitting.report(found, {4}, T0 + 30 * H, apply=True, send=s, hours=24)
+    assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+def test_an_old_record_of_a_real_answer_is_not_reported_again():
+    """A plain "answered" record with no swarm note behind it is right: no repeat, also when a
+    read does not show the answer or a note came after it."""
+    s, ans = Sent(), comment('A.', T0 + H)
+    cards = [node(1, board.NEEDS_INPUT, T0, comments=cs) for cs in ([ans], [], [ans, comment(SWEEP_NOTE, T0 + 2 * H)])]
+    k = sitting.key(sitting.cards_from_board(Gql({4: cards[:1]}), board.DEFAULT)[0])
+    seed({k: sitting.ANSWERED})
+    for c in cards + cards[:1]:
+        run(Gql({4: [c]}), T0 + 26 * H, s)
+    assert s.bodies == [] and json.loads(sitting.state_path().read_text())['reported'] == {k: sitting.ANSWERED}
+
+
+def test_the_worker_briefs_tell_a_worker_to_mark_its_notes():
+    repo = 'tangentcode/tangentswarm'
+    for text in (tslaunch.brief_text(repo, 7, 'Fix', 'b', 12, '/w'), tslaunch.pr_brief_text(repo, 12, 'b', '/w')):
+        assert webhook.NOTE_RULE in text
 
 
 def test_a_card_reported_as_waiting_is_reported_once_more_when_michal_answers():

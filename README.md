@@ -1300,8 +1300,14 @@ no new PR. When the answer names an open blocker ("blocked by #1415", "until #14
 issue gets the "Blocked by" link and the `blocked` label, and goes to Blocked. An answer that asks
 for a new worker or PR holds nothing. To end the hold in Discuss, move the card to Backlog.
 
-Every comment that the swarm posts carries a `<!-- swarm-...` marker. The webhook reads such a
-comment as the swarm's own: never as a Michal comment, an answer or a triage wake.
+A comment that the swarm posts carries a `<!-- swarm-...` marker. The webhook and the
+sitting-cards check read such a comment as the swarm's own: never as a Michal comment, an answer
+or a triage wake. A bot or a worker that writes a status note by hand with Michal's login ends it
+with `<!-- swarm-note -->`; the triage wake and the worker briefs say so (`webhook.NOTE_RULE`,
+tangentswarm #1024). `webhook.NOTE_OPENINGS` matches the known notes from before the marker by their
+first words. Two kinds of comment have no marker on purpose: "Sent back from Ready", because the
+relay to the worker skips a marked comment, and an answer that the swarm API posts for an owner bot,
+because it is an answer.
 
 ### Cloud worker model: model:<name> (tangentswarm #256)
 
