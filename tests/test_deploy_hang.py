@@ -354,3 +354,24 @@ def test_the_suite_env_keeps_no_live_setting_but_gets_the_watch_file(tmp_path, m
     assert rc == 0 and cur == str(tmp_path / 'c') and len(tag) == 32
     assert env == before  # the caller's env is not changed
     assert not Path(f"{tmp_path / 'c'}{D.STACK_SUFFIX}").exists()  # no stack file is left
+
+
+def test_a_suite_that_a_signal_ended_is_no_red_main_and_has_a_limit_of_tries(tmp_path, monkeypatch):
+    """tangentswarm #1013: no 'tests failed' for a run that has no result. Nothing is deployed."""
+    from tangentswarm import mergesuite
+
+    class Killed(Fake):
+        def __call__(self, argv, cwd=None, env=None, timeout=None, watch=None):
+            if [str(a) for a in argv][1:3] == ['-m', 'pytest']:
+                Path(watch['current']).write_text(HUNG + '\n')
+                return -9, '....'
+            return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 2)
+    fake = Killed()
+    row, reports = deploy(fake, tmp_path=tmp_path)
+    assert row['tests'] == 'timeout' and fake.head == OLD
+    assert 'SIGKILL' in row['detail'] and HUNG in row['detail'] and len(reports) == 1
+    assert row in D.read_log() and not mergesuite.main_red(NEW)
+    assert not D.tried(NEW)
+    deploy(fake, tmp_path=tmp_path)
+    assert D.tried(NEW)  # not again and again

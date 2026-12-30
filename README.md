@@ -1939,7 +1939,8 @@ report or `MERGE-READY`.
 - A merge by hand on GitHub does not go through this check.
 
 `python -m tangentswarm.mergesuite status` prints the last run of each PR. The log of a failed run
-is in `~/.local/state/swarm-flow/merge-suite/`.
+is in `~/.local/state/swarm-flow/merge-suite/`. A suite that a signal ended has no result:
+it runs again, and the PR is not sent back. The log names the signal and the test that ran (#1013).
 
 **Protected branch names are per repo (tangentswarm #563).** A protected name is never the
 head of a PR: the handoff (the Stop hook, the MCP `handoff` tool, a done report) refuses a
