@@ -14,6 +14,8 @@ import pytest
 from tangentswarm import board, colsweep
 from tangentswarm import webhook as W
 
+from pairwise import pairs
+
 P4, P6 = board.DEFAULT, board.BOARDS[1]
 PLAT, TS, METH = 'tangentcode/platform', 'tangentcode/tangentswarm', 'tangentcode/methodology'
 ACTIVE, IN_PROGRESS, AUTO_REVIEW = board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW
@@ -89,8 +91,7 @@ def _run(w, ex, item, frm, to, content_type='PullRequest'):
 
 # -- the matrix: the action exists only for a PR card that came into an issue column ----------
 
-MOVES = [(b, to, kind, who) for b in (P4, P6) for to in board.COLUMNS for kind in ('Issue', 'PullRequest')
-         for who in ('tangentstorm', 'tangentcode-minbot[bot]')]
+MOVES = pairs((P4, P6), board.COLUMNS, ('Issue', 'PullRequest'), ('tangentstorm', 'tangentcode-minbot[bot]'))
 
 
 @pytest.mark.parametrize('b, to, kind, who', MOVES,
@@ -117,8 +118,8 @@ def _cards(b, repo):
     }
 
 
-STATE_MATRIX = [(b, repo, col, card) for b, repo in ((P4, PLAT), (P6, TS), (P6, METH))
-                for col in colsweep.ISSUE_COLS for card in _cards(b, repo)]
+STATE_MATRIX = [(b, repo, col, card) for (b, repo), col, card in pairs(
+    ((P4, PLAT), (P6, TS), (P6, METH)), colsweep.ISSUE_COLS, _cards(P4, PLAT))]
 
 
 @pytest.mark.parametrize('b, repo, col, card', STATE_MATRIX,

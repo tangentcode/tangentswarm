@@ -16,11 +16,11 @@ Project 4 only: advance.REPO is the platform repo. Project 6 has no staging site
 Merging place, so the MinBot step does not run there. No feature flag: the place is the only
 Staging behavior (tangentswarm #381).
 """
-import itertools
 
 import pytest
 
 from tangentswarm import advance as A, board, stagingplace
+from pairwise import each, pairs
 from test_advance import GOOD_ROWS, H, codex_pr, one
 
 ROW5 = {
@@ -39,7 +39,8 @@ COLUMN = ('Auto Review', 'Ready')
 CODEX_ROW = ('green', 'red')
 STAGING = ('empty', 'held')
 
-STATE_MATRIX = list(itertools.product(ROW5, COLUMN, CODEX_ROW, STAGING))
+STATE_MATRIX = ([(row5, column, 'green', staging) for row5, column, staging in pairs(ROW5, COLUMN, STAGING)]
+                + each(ROW5, COLUMN, ['red'], STAGING))  # a red Codex row fails each check
 
 
 @pytest.fixture

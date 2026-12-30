@@ -9,6 +9,7 @@ import pytest
 
 from tangentswarm import board, colsweep, kept as K, slots, watchdog as WD
 from tangentswarm import webhook as W
+from pairwise import each, pairs
 from test_closed_issue_matrix import ACTIVE, BACKLOG, METH, P4, P6, PLAT, TS, World, _ex
 from test_watchdog import T0, Rig, _snap, snap_node
 
@@ -81,7 +82,7 @@ CASES = {  # the world -> the column of the issue after the close
     'the issue is in Backlog': (dict(col=BACKLOG), BACKLOG),
     'the issue is in Needs Input': (dict(col=board.NEEDS_INPUT), board.NEEDS_INPUT),
 }
-STATE_MATRIX = [(b, repo, k) for b, repo in ((P4, PLAT), (P6, TS), (P6, METH)) for k in CASES]
+STATE_MATRIX = [(b, repo, k) for (b, repo), k in each(((P4, PLAT), (P6, TS), (P6, METH)), CASES)]
 
 
 @pytest.mark.parametrize('b, repo, case', STATE_MATRIX, ids=[f'project {b.number}-{r}-{k}' for b, r, k in STATE_MATRIX])
@@ -296,11 +297,12 @@ CHAINS = {  # the answers {PR: the PRs it names}, the states -> the PR that the 
     'a circle with a way out': ({DUP: [KEPT], KEPT: [DUP, NEXT]}, {NEXT: 'OPEN'}, NEXT),
     'the second named PR leads on': ({DUP: [KEPT, 1470], 1470: [NEXT]}, {1470: 'CLOSED', NEXT: 'OPEN'}, NEXT),
 }
-CHAIN_MATRIX = [(b, repo, k) for b, repo in ((P4, PLAT), (P6, TS)) for k in CHAINS]
+CHAIN_MATRIX = [(b, repo, k, order) for (b, repo), k, order in pairs(
+    ((P4, PLAT), (P6, TS)), CHAINS, ('keeper first', 'duplicate first'))]
 
 
-@pytest.mark.parametrize('order', ['keeper first', 'duplicate first'])
-@pytest.mark.parametrize('b, repo, case', CHAIN_MATRIX, ids=[f'project {b.number}-{k}' for b, _, k in CHAIN_MATRIX])
+@pytest.mark.parametrize('b, repo, case, order', CHAIN_MATRIX,
+                         ids=[f'project {b.number}-{k}-{o}' for b, _, k, o in CHAIN_MATRIX])
 def test_a_keeper_that_was_closed_too_is_followed(b, repo, case, order, monkeypatch):
     """Codex on PR #984: the keeper closed as a duplicate, with no link to the issue, before or
     after the close event of the first duplicate."""

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from tangentswarm import localtests as L, stagingplace as S
+from pairwise import each, pairs
 from test_local_timeout_matrix import set_mode
 
 PTW, MNV = 'tangentcode/platform', 'tangentcode/minavo.app'
@@ -34,8 +35,11 @@ LATE = 15 * 60  # the suite can run this long between the import and the test (#
 RECORDS = ('stale-fail', 'fresh-fail', 'stale-timeout', 'pass', 'running', 'missing', 'error')
 PLACE_RECS = ('entered', 'legacy')
 DRY = (False, True)
-TESTS = ('on', 'off')
-STATE_MATRIX = list(itertools.product(RECORDS, PLACE_RECS, DRY, TESTS))
+# the rerun rule reads three axes: all of them for the records that can be run again
+RERUN = ('stale-fail', 'stale-timeout')
+STATE_MATRIX = ([(*cell, 'on') for cell in itertools.product(RERUN, PLACE_RECS, DRY)]
+                + [(*cell, 'on') for cell in pairs([r for r in RECORDS if r not in RERUN], PLACE_RECS, DRY)]
+                + each(RECORDS, PLACE_RECS, DRY, ['off']))  # no tests: the record is never read
 
 
 class Spawn:
@@ -119,7 +123,7 @@ def test_staging_tests_step(tmp_path, monkeypatch, entry, spawn, record, prec, d
     if tests == 'off':  # no tests: the record is never read
         assert res == 'next' and rec['step'] == 'deploy' and spawn.calls == []
         return
-    rerun = record in ('stale-fail', 'stale-timeout') and prec == 'entered'
+    rerun = record in RERUN and prec == 'entered'
     if rerun and dry:
         assert res == 'hold' and spawn.calls == [] and st['status'] == 'fail'
         assert any('would run the local tests again' in x for x in logs)

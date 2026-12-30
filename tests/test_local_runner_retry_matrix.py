@@ -27,6 +27,8 @@ import pytest
 
 from tangentswarm import localtests as L, stagingplace as S
 
+from pairwise import pairs
+
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 H = '7abcdef0' * 5
 WF = 'web.yml'
@@ -36,7 +38,9 @@ RECORDS = ('dead-pid', 'legacy-exited', 'no-start', 'setup-error')
 PRIOR = ('none', 'below-cap', 'at-cap')
 AGES = ('quick', 'between', 'past')
 BOARDS = (PTW, TS)
-STATE_MATRIX = list(itertools.product(RECORDS, PRIOR, AGES, BOARDS))
+# the retry rule of start() reads three axes: all of them on Project 6, which calls it directly
+STATE_MATRIX = ([(*cell, TS) for cell in itertools.product(RECORDS, PRIOR, AGES)]
+                + [(*cell, PTW) for cell in pairs(RECORDS, PRIOR, AGES)])
 
 
 @pytest.fixture

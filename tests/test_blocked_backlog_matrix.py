@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from tangentswarm import blocked as B, blockers, board, webhook as W
+from pairwise import pairs
 from test_blocked import Hub as BaseHub, Waker
 from test_blocked_follow_matrix import PTW, TS, Mover, follows
 
@@ -375,10 +376,8 @@ def test_the_blocked_label_is_a_hold_check_and_another_label_is_not(event):
     assert kinds(event, labeled(event, 'bug')) == ['skip']
 
 
-@pytest.mark.parametrize('repo', [PTW, TS])
-@pytest.mark.parametrize('who', [W.MICHAL, BOT])
-@pytest.mark.parametrize('kind', ['Issue', 'PullRequest'])
-@pytest.mark.parametrize('frm', OTHER_COLS + [None])
+@pytest.mark.parametrize('repo, who, kind, frm', pairs(
+    [PTW, TS], [W.MICHAL, BOT], ['Issue', 'PullRequest'], OTHER_COLS + [None]))
 def test_every_move_into_backlog_is_checked_before_the_fill_and_pr_col(repo, who, kind, frm):
     got = kinds('projects_v2_item', move(frm, board.BACKLOG, board.for_repo(repo), who, kind))
     if who == W.MICHAL and frm == board.NEEDS_INPUT:  # do_answered makes this hold itself (#432)

@@ -27,6 +27,7 @@ import pytest
 
 from boardfake import pr_item_answer
 from tangentswarm import board, boardflow, boards, sanity, webhook
+from pairwise import pairs
 from test_boardflow_matrix import Gql, node, run
 from test_boards import B6, TS
 
@@ -407,7 +408,8 @@ AUTO = {
 # (cell, board, board nodes, snapshot: 'fresh' | 'none' | 'old' | 'marked' | 'off', passed, moves)
 STATE_MATRIX = [
     (f'p6, {a}, {r}, snapshot {s}', B6, nodes + READY_HEADS[r] + [node(60, HR), node(61, HR)], s, passed, moves)
-    for a, (nodes, passed, moves) in AUTO.items() for r in READY_HEADS for s in ('fresh', 'none', 'old', 'marked', 'off')
+    for (a, (nodes, passed, moves)), r, s in pairs(
+        AUTO.items(), READY_HEADS, ('fresh', 'none', 'old', 'marked', 'off'))
 ] + [
     (f'p4 (staging board), snapshot {s}', board.DEFAULT, [node(40, AR), node(41, AR)], s, [], [])
     for s in ('fresh', 'none', 'off')

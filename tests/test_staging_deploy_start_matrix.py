@@ -22,6 +22,8 @@ import pytest
 
 from tangentswarm import flow, promoted as P, stagingdeploy
 
+from pairwise import each
+
 UNIT = 'deploy-hook-reconcile.service'
 ARGV = ('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', UNIT)
 
@@ -80,7 +82,8 @@ WATCH = [
     ('behind work', ['a' * 40, 'b' * 40], 'c' * 40, True),
     ('project 6: no ptw site', [None, None], 'c' * 40, False),
 ]
-WATCH_ROWS = [(*w, r, fl) for w, r, fl in itertools.product(WATCH, RESULTS, FLAGS)]
+WATCH_ROWS = [(*w, r, fl) for w in WATCH  # w[3]: it starts, so the result and the flag count
+              for r, fl in (itertools.product if w[3] else each)(RESULTS, FLAGS)]
 
 
 @pytest.mark.parametrize('cell,shas,work,starts,result,flag', WATCH_ROWS)

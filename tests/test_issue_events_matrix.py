@@ -9,22 +9,21 @@ import pytest
 
 from tangentswarm import eventdb
 
+from pairwise import each
+
 WEB_SERVER = Path(__file__).resolve().parents[1] / 'web' / 'server'
 NOW = 1_800_000_000.0
 P4 = 'tangentcode/platform'
 P6 = 'tangentcode/tangentswarm'
 
-# (board repo, column, the signal of a move into it)
-STATE_MATRIX = [
-    (repo, col, sig)
-    for repo in (P4, P6)
-    for col, sig in [
-        ('Triage', 'input'), ('Discuss', 'input'), ('Backlog', 'wait'), ('Todo', 'wait'), ('Blocked', 'blocked'), ('Parked', 'blocked'), ('Needs Input', 'input'),
-        ('In Progress', 'dev?'), ('Active', 'dev?'), ('Auto Review', 'review?'), ('Pending', 'tests'),
-        ('Staging', 'ci'), ('Merging', 'ci'), ('Ready', 'wait'), ('Human Review', 'input'), ('Final Review', 'wait'),
-        ('Done', 'end'), ('Some New Column', ''),
-    ]
+# (column, the signal of a move into it)
+SIGNALS = [
+    ('Triage', 'input'), ('Discuss', 'input'), ('Backlog', 'wait'), ('Todo', 'wait'), ('Blocked', 'blocked'), ('Parked', 'blocked'), ('Needs Input', 'input'),
+    ('In Progress', 'dev?'), ('Active', 'dev?'), ('Auto Review', 'review?'), ('Pending', 'tests'),
+    ('Staging', 'ci'), ('Merging', 'ci'), ('Ready', 'wait'), ('Human Review', 'input'), ('Final Review', 'wait'),
+    ('Done', 'end'), ('Some New Column', ''),
 ]
+STATE_MATRIX = [(repo, *row) for repo, row in each((P4, P6), SIGNALS)]
 
 
 @pytest.fixture
@@ -58,8 +57,8 @@ def by_hand(st, col, now):
     st.add('handled', 'h', 'projects_v2_item', p, decisions=['skip'], now=now + 1)
 
 
-@pytest.mark.parametrize('repo,col,want', STATE_MATRIX)
-def test_a_move_by_hand_into_each_column_on_each_board(ie, tmp_path, repo, col, want):
+@pytest.mark.parametrize('col,want', SIGNALS)  # an item move names no board
+def test_a_move_by_hand_into_each_column(ie, tmp_path, col, want):
     db = tmp_path / 'e.sqlite'
     by_hand(eventdb.EventStore(db), col, NOW - 60)
     out = io.StringIO()

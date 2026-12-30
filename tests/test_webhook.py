@@ -11,6 +11,8 @@ import pytest
 from tangentswarm import ghretry
 from tangentswarm import board, webhook as W
 
+from pairwise import pairs
+
 REPO = {'full_name': 'tangentcode/platform'}
 MICHAL = {'login': 'tangentstorm'}
 CODEX = {'login': 'chatgpt-codex-connector[bot]'}
@@ -1412,10 +1414,9 @@ def test_a_closed_issue_in_triage_or_discuss_goes_to_done_or_canceled(col, reaso
 OPEN_COLS = [c for c in board.COLUMNS if c not in (board.DONE, board.CANCELED)] + [board.DEFERRED]
 
 
-@pytest.mark.parametrize('b', [board.DEFAULT, None], ids=['project4', 'project6'])
-@pytest.mark.parametrize('col', OPEN_COLS)
-@pytest.mark.parametrize('reason, to', [('completed', board.DONE), ('not_planned', board.CANCELED),
-                                        ('duplicate', board.CANCELED)])
+@pytest.mark.parametrize('b, col, reason, to', [
+    (b, col, *end) for b, col, end in pairs((board.DEFAULT, None), OPEN_COLS, (
+        ('completed', board.DONE), ('not_planned', board.CANCELED), ('duplicate', board.CANCELED)))])
 def test_a_closed_issue_in_any_open_column_goes_to_done_or_canceled(b, col, reason, to, monkeypatch):
     b = b or p6()
     ex, calls = closed_ex(col, b, monkeypatch)

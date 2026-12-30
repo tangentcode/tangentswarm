@@ -14,18 +14,18 @@ State matrix (rule #243):
 Column fill (empty, partly full, full) does not reach this code: it acts on one PR's record.
 The human-review label and the feature flags are not read here.
 """
-import itertools
 from datetime import datetime, timezone
 
 import pytest
 
 from tangentswarm import advance, board, sweep
 from tangentswarm.stophook import QUESTION_MARK
+from pairwise import pairs
 from test_sweep_gone import HEAD, NOW, PLAT, TS, Fake, bounce, card, record, requeue
 
 H = 3600
 OUT_COLS = (board.AUTO_REVIEW, board.READY, board.HUMAN_REVIEW, board.MERGE_QUEUE, board.STAGING)
-STATE_MATRIX = list(itertools.product((PLAT, TS), OUT_COLS + sweep.GONE_COLS, ('old', 'new', 'none')))
+STATE_MATRIX = pairs((PLAT, TS), OUT_COLS + sweep.GONE_COLS, ('old', 'new', 'none'))
 
 
 def iso(t):

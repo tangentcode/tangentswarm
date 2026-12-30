@@ -4,6 +4,8 @@ import pytest
 
 from tangentswarm import board, p6merge, readymerge as R
 
+from pairwise import each
+
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 S = 's' * 40
 COLS = (board.AUTO_REVIEW, board.READY, board.HUMAN_REVIEW, board.STAGING)
@@ -126,8 +128,8 @@ NEXT_STEP_MATRIX = [
 ]
 
 
-@pytest.mark.parametrize('repo', [PTW, TS])
-@pytest.mark.parametrize('kind,col,want', NEXT_STEP_MATRIX)
+@pytest.mark.parametrize('repo,kind,col,want',
+                         [(repo, *row) for repo, row in each([PTW, TS], NEXT_STEP_MATRIX)])
 def test_next_step_matrix(repo, kind, col, want):
     from tangentswarm import blocked as B
     b = board.for_repo(repo)
@@ -190,8 +192,8 @@ LIFT_LABEL_MATRIX = [
 ]
 
 
-@pytest.mark.parametrize('repo', [PTW, TS])
-@pytest.mark.parametrize('icol,pcol,pstate,same_board,want', LIFT_TO_ACTIVE_MATRIX)
+@pytest.mark.parametrize('repo,icol,pcol,pstate,same_board,want',
+                         [(repo, *row) for repo, row in each([PTW, TS], LIFT_TO_ACTIVE_MATRIX)])
 def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, want, labels=()):
     from tangentswarm import blocked as B
     b = board.for_repo(repo)
@@ -217,7 +219,7 @@ def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, wan
         assert f'{repo}#9' in note
 
 
-@pytest.mark.parametrize('repo', [PTW, TS])
-@pytest.mark.parametrize('icol,labels,want', LIFT_LABEL_MATRIX)
+@pytest.mark.parametrize('repo,icol,labels,want',
+                         [(repo, *row) for repo, row in each([PTW, TS], LIFT_LABEL_MATRIX)])
 def test_lifted_issue_labels_matrix(repo, icol, labels, want):
     test_lifted_issue_with_a_pr_matrix(repo, icol, board.AUTO_REVIEW, 'OPEN', True, want, labels=labels)

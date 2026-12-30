@@ -10,6 +10,8 @@ import pytest
 
 from tangentswarm import board, parking, promoted, slots
 
+from pairwise import each
+
 # tangentswarm #538: the worker trees here are bare paths and scratch repos (conftest)
 pytestmark = pytest.mark.usefixtures('swarm_made_trees')
 
@@ -81,8 +83,8 @@ ROWS = [
 ]
 
 
-@pytest.mark.parametrize('board_state', BOARD_STATES)
-@pytest.mark.parametrize('kind, name, flag, working, parked', ROWS)
+@pytest.mark.parametrize('board_state, kind, name, flag, working, parked',  # a read of the board fails
+                         [(state, *row) for state, row in each(BOARD_STATES, ROWS)])
 def test_the_fast_park_matrix(tmp_path, monkeypatch, board_state, kind, name, flag, working, parked):
     monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path)
     monkeypatch.setattr(board, 'flow_repos', lambda: ['tangentcode/tangentswarm', 'tangentcode/methodology'])

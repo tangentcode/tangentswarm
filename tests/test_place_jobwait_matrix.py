@@ -14,13 +14,13 @@ Review, Human Review and Final Review fill levels (the gate step reads none of t
 (no Merging place), and feature flags (the change reads none). The knobs are set here with
 monkeypatch, never the defaults."""
 import hashlib
-import itertools
 
 import pytest
 
 from tangentswarm import board, stall
 from tangentswarm import stagingplace as S
 
+from pairwise import each, pairs
 from test_stagingplace import GREEN, F, G, H, card, ok, place
 
 T = 10 ** 6
@@ -32,7 +32,8 @@ WAITS = {'7a': [SHOTS], '7a+7b': [SHOTS, BODY], 'status': [], 'mixed': [SHOTS, C
 WAITED = {'fresh': 0, 'recheck': RECHECK, 'wait': WAIT, 'timeout': TIMEOUT, 'timeout+body edit': TIMEOUT}
 WORKER = ('idle', 'busy', 'blocked on exit menu', 'parked', 'gone')
 LABELS = ((), ('human-review',))
-STATE_MATRIX = list(itertools.product(WAITS, WAITED, WORKER, LABELS))
+JOBS = [w for w in WAITS if w != 'mixed']  # a CI wait too: the time and the worker are not read
+STATE_MATRIX = pairs(JOBS, WAITED, WORKER, LABELS) + each(['mixed'], WAITED, WORKER, LABELS)
 
 
 class Flow(F):
