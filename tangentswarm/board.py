@@ -1112,7 +1112,8 @@ def still_in(g, item, cols):
     return lambda: item is None or item_column(g, item) in cols
 
 
-def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None, sleep=None, expect=None):
+def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None, sleep=None, expect=None,
+              no_status=False):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
@@ -1143,7 +1144,9 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     is tried again after a short wait (cardmove.DAEMON_WAIT, MOVE_SLEEP); other errors are
     raised at once. Before that retry the card's column is read again (item_column): a card
     already in col is not moved again, and a card that left frm (or the column read after the
-    first limit) is not moved (cardmove.Changed, a ghretry.Stale; Codex on PR #301)."""
+    first limit) is not moved (cardmove.Changed, a ghretry.Stale; Codex on PR #301).
+    no_status (tangentswarm #1018): the caller read the card with an empty Status, so a card
+    that has a Status before the retry is not moved (frm None alone means: not known)."""
     from . import cardmove, eventdb
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
@@ -1156,7 +1159,7 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
         if sleep is None:
             cardmove.retry(lambda: _move(g, item, col, sh, b), cardmove.DAEMON_WAIT, MOVE_SLEEP[0],
                            read=lambda: item_column(g, item, sh, b), target=col,
-                           start=cardmove.UNSET if frm is None else frm)
+                           start=cardmove.UNSET if frm is None and not no_status else frm)
         else:
             from . import ghretry
             still = still_in(g, item, (*expect, col)) if expect else None

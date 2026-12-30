@@ -347,6 +347,7 @@ class Promoter:
         self.dry = dry_run
         self.last_main = None  # main SHA the last main-merge recheck ran for
         self.last_hr = None    # Human Review count at the last check
+        self.last_empty = None  # tangentswarm #1018: the read time of the last board read empty_status did
         self.cascade_at = 0.0  # when this daemon last queued a cascade (an empty Human Review, a timed pull re-check)
         self.net_kicked, self.net_pending = {}, []  # tangentswarm #754: MinBot safety-net records (net_due)
         self.last_deploy = None  # the staging .deploy-sha values at the last check
@@ -1267,9 +1268,24 @@ class Promoter:
         only when the cache is stale, dirty or due for its sync. Never raises."""
         from . import boardcache
         try:
-            boardcache.snapshot(self.g['gql'])
+            self.empty_status(boardcache.snapshot(self.g['gql']))
         except Exception as e:
             say(f"board resync: {type(e).__name__}: {str(e)[:160]}")
+
+    def empty_status(self, snap):
+        """tangentswarm #1018: an open issue that the board read shows with an empty Status (its
+        opened delivery was lost) goes to Triage (colsweep.repair_empty). Once for each board
+        read: a move that failed is tried again after the next one, and by the column sweep."""
+        from . import boardcache, colsweep
+        if self.dry or snap.get('at') == self.last_empty:
+            return
+        items = [it['id'] for it, _ in boardcache.open_issues(snap) if boardcache.col(it) is None]
+        lines = colsweep.repair_empty(self.g['gql'], items, board.DEFAULT, g=self.g)
+        if lines is None:  # the column sweep runs now: look again at the next check
+            return
+        self.last_empty = snap.get('at')
+        for line in lines:
+            say(f"board sync: {line}")
 
     def side_work(self, cols):
         """(main SHA, main moved, queued requests): the work of a check that is not a card

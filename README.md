@@ -2812,6 +2812,10 @@ A scripted sweep (no LLM) of every swarm board (never a board with `flow = "mana
 watchdog runs it with its hourly sweep (`SWARM_SWEEP_EVERY`). It puts each card that sits in
 a column it does not belong in into a valid column:
 
+- An open issue with an empty Status goes to Triage, the column a new issue gets
+  (tangentswarm #1018). A card that came on the board less than `SWARM_NEW_ISSUE_GRACE`
+  seconds ago waits for the next pass. On Project 4, `swarm-promoted` also does this after
+  each board sync. A card that has a Status is never moved by this rule.
 - An open issue in Blocked without the `blocked` label goes to Triage. An open issue in Blocked
   with the label waits there for its blockers (tangentswarm #432). An open issue in Canceled
   stays there: Michal can cancel an issue and leave it open (tangentswarm #753).
