@@ -1094,7 +1094,7 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
 
     Returns {pulled: [repo#n], failed: [str], note: str, ran: bool}; ran is False when the
     lock was busy (another pull runs) or the live count could not be read."""
-    from . import tslaunch
+    from . import tslaunch, workeragent
     live = live or (lambda: live_workers(exclude=finishing()))
     inflight = inflight or tslaunch.in_flight
     launch = launch or tslaunch_queue
@@ -1116,21 +1116,24 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         def free_now():
             n = live()
             q = inflight()
-            free, why = p6cap.headroom(live=lambda: n, queued=len(q), host=host)
-            return n, q, free, why
+            here = q - tslaunch.cloud_flying()  # tangentswarm #1030: a cloud launch takes no slot
+            free, why = p6cap.headroom(live=lambda: n, queued=len(here), host=host)
+            return n, q, here, free, why
         try:
-            n, queued, free, why = free_now()
+            n, queued, here, free, why = free_now()
         except Exception as e:  # fail closed: no count, no launch
             res['note'] = f"Backlog pull: cannot count the live workers ({type(e).__name__}: {str(e)[:120]}): none pulled"
             return res
         if free <= 0:
             res.update(ran=True, note=f"Backlog pull: {why}: none pulled")
             return res
-        issues = (backlog or (lambda: backlog_issues(gql, b)))()
+        # tangentswarm #1030: a card for a cloud or another agent is never a pick for this host (cloud_pull)
+        issues = [i for i in (backlog or (lambda: backlog_issues(gql, b)))()
+                  if workeragent.is_local_default(i.get('labels'), i.get('agent'))]
         # before the counts, which are read right before the picks
         fields, unread = held_fields(fresh or (lambda recs: tslaunch.read_pick(recs, gql=gql) if gql else {})) \
             if issues else ({}, '')
-        n, queued, free, why = free_now()  # again: the Backlog read can take seconds
+        n, queued, here, free, why = free_now()  # again: the Backlog read can take seconds
         # tangentswarm #189: an issue with an open blocker is not picked (cached reads, and no
         # read past the last pick); the launch reads its blockers again before it makes anything
         from . import blockers, covered
@@ -1152,7 +1155,7 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             free_issues = covered.uncovered(free_issues, lambda i: i['repo'], out=has_pr.append)
         picks = blockers.unblocked(free_issues, lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         try:
-            picks, behind = behind_held(picks, n, queued, host, fields)
+            picks, behind = behind_held(picks, n, here, host, fields)
         except Exception as e:  # fail closed, as for the counts above
             res['note'] = f"Backlog pull: cannot read the held launches ({type(e).__name__}: {str(e)[:120]}): none pulled"
             return res
@@ -1189,6 +1192,40 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         return res
 
 
+def cloud_pull(issues, launch=None, inflight=None, backoff=None, told=None, lock_wait=PULL_LOCK_WAIT,
+               lock_path=None):
+    """Queue the launch of each Backlog issue that asks for a cloud worker or another agent than the
+    local Claude (tangentswarm #1030). These take no worker slot, so the worker cap, the memory and
+    the load do not hold them. A card whose route is not set up is queued once: the launch reads the
+    card again and puts the one comment on it (told: that comment is there). The blockers and the
+    covered check hold them as they hold a local pick. issues: a function that reads the Backlog; it
+    runs under the pull lock, so a card that another pull started is not seen here again. Returns the
+    repo#n that were queued."""
+    from . import blockers, cloudworkers, covered, tslaunch, workeragent
+    with p6cap.slot(timeout=lock_wait, path=lock_path or pull_lock_path()) as got:  # one pull at a time
+        if not got:
+            raise RuntimeError('another pull is running')
+        rows = [i for i in issues() if not workeragent.is_local_default(i.get('labels'), i.get('agent'))]
+        if not rows:
+            return []
+        skip = set((inflight or tslaunch.in_flight)()) | set((backoff or tslaunch.backing_off)())
+        want = []
+        for i in rows:
+            agent, cloud = workeragent.route(i.get('labels'), i.get('agent'))
+            if (i['repo'], int(i['number'])) in skip:
+                continue
+            if workeragent.not_set_up(agent, cloud, board.for_repo(i['repo']), i['repo']) \
+                    and (told or cloudworkers.told_waiting)(i['repo'], i['number'], agent, cloud):
+                continue
+            want.append(i)
+        want = covered.uncovered(want, lambda i: i['repo']) if want else []
+        want = blockers.unblocked(want, lambda i: i['repo'], limit=len(want)) if want else []
+        for i in want:
+            (launch or (lambda i: tslaunch.queue(i['repo'], i['number'], i.get('title') or '', by='pull',
+                                                 cloud=True)))(i)
+        return [f"{i['repo']}#{i['number']}" for i in want]
+
+
 def held_fields(fresh):
     """({key: pick fields}, note) of the waiting held launches, read now with fresh (Codex on PR
     #963: a label or a title changed after the hold). A failed read gives {} and a note: the
@@ -1213,7 +1250,7 @@ def behind_held(picks, n, queued, host=None, fields=None):
     from . import slowtrack, tslaunch
     if not picks:
         return picks, []
-    held = [r for r in tslaunch.held_waiting() if (r['repo'], int(r['issue'])) in queued]
+    held = [r for r in tslaunch.held_waiting() if (r['repo'], int(r['issue'])) in queued and not r.get('cloud')]
     if not held:
         return picks, []
     keys = []
@@ -1263,8 +1300,21 @@ def pull_all(gql, why='', out=print, boards=None, read=None, **kw):
     if not flow:
         return True
     names = ', '.join(str(b.number) for b in flow)
+    cloud_ok = True
     if 'backlog' not in kw:
-        kw['backlog'] = lambda: cross_board_backlog(gql, flow, out=out, read=read)
+        rows = []  # the read of cloud_pull, for the local pull right after it: one read a pull
+
+        def read_all():
+            rows[:] = [cross_board_backlog(gql, flow, out=out, read=read)]
+            return rows[0]
+        kw['backlog'] = lambda: rows.pop() if rows else read_all()
+        try:  # tangentswarm #1030: first, and also with no free slot (the Backlog is cached: #568)
+            got = cloud_pull(read_all, **{k: kw[k] for k in ('launch', 'inflight', 'lock_wait', 'lock_path') if k in kw})
+            if got:
+                out(f"Backlog pull: queued {', '.join(got)} (cloud or another agent: no worker slot)")
+        except Exception as e:
+            out(f"Backlog pull: the cloud cards were not pulled ({type(e).__name__}: {str(e)[:200]})")
+            cloud_ok = False
     try:
         res = backlog_pull(flow[0], gql, **kw)
     except Exception as e:
@@ -1273,7 +1323,7 @@ def pull_all(gql, why='', out=print, boards=None, read=None, **kw):
     if res['pulled'] or res['failed'] or not res['ran']:
         out(f"{res['note']} (boards {names}{', ' + why if why else ''})"
             + (f"; not queued: {', '.join(res['failed'])}" if res['failed'] else ''))
-    return bool(res['ran'] and not res['failed'])
+    return bool(res['ran'] and not res['failed'] and cloud_ok)
 
 
 live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one cap check
@@ -1282,6 +1332,7 @@ live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one 
 # one board item with its issue: the same fields in the board read and in a one-item read (#902)
 ISSUE_FIELDS = """ updatedAt isArchived
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
+  agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}
   content{__typename ...on Issue{number state title updatedAt body subIssuesSummary{total} repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}}}"""
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
@@ -1356,7 +1407,8 @@ def _backlog_rows(recs, b, slow):
         names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
         due, ms = board.soonest_due([c.get('milestone') or {}])
         out.append(dict(number=c['number'], repo=repo, title=c.get('title') or '', item=it['id'],
-                        labels=names, ft=board.starts_first(names, c.get('title')), due=due, milestone=ms))
+                        labels=names, ft=board.starts_first(names, c.get('title')), due=due, milestone=ms,
+                        agent=(it.get('agent') or {}).get('name')))
     from . import slowtrack
     return slowtrack.order(out, lambda i: board.pick_key(i, None), slow)
 

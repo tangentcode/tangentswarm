@@ -28,6 +28,12 @@ picks (workeragent.from_labels). An agent the swarm cannot run yet is refused be
 is made (workeragent.refuse), with every reason. The agent is in the draft PR body ("Worker
 agent: <name>"), its label is copied to the PR, and it is in the launch's event row.
 
+The Agent field and the `cloud` label (tangentswarm #1030, methodology #456): the Agent field of the
+card picks the agent, and an agent:<name> label is the fallback. With `cloud`, the worker runs in
+the cloud of its vendor (cloudworkers): the same branch, draft PR, cards and brief, but no
+worktree, no window, no admission, no worker cap and no load gate. A card whose route is not set
+up stays in Backlog with one comment (workeragent.NotSetUp).
+
 An issue and the PR that fixes it are always in the same repo (tangentswarm #114: a closing
 link works only within one repo, so tangentswarm #107 stayed open in Active after its PR,
 methodology #111, merged). The launch is refused, and says why, when it is asked for a PR in
@@ -164,9 +170,15 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
    ...on Issue{state title body subIssuesSummary{total} labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
-    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
+    agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}}}}
    ...on PullRequest{state title headRefName labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
-    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
+    agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}}"""
+
+# tangentswarm #1030: the Agent field of one card, for a card that projectItems leaves out (#544)
+AGENT_Q = """query($id:ID!){node(id:$id){...on ProjectV2Item{
+  agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}}}}"""
 
 
 PR = 'pr'  # tangentswarm #474: the kind of a launch keyed by its open PR, not by an issue
@@ -549,7 +561,7 @@ class TSLauncher:
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
                  hold=None, fails=0, by=None, allow=None, pending=None, pending_agent=None, send=None,
-                 stuck=None, trust_tell=None):
+                 stuck=None, trust_tell=None, cloud_host=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -569,6 +581,9 @@ class TSLauncher:
         self.spec = ''  # the issue body, read at launch
         self.agent = None  # the worker agent, from the issue's agent:<name> label (tangentswarm #231)
         self.labelled = False  # the issue has an agent label (it is copied to the PR)
+        self.cloud = False     # tangentswarm #1030: the card has the `cloud` label
+        self.agent_field = None  # its Agent field, copied to the PR card
+        self._cloud_host = cloud_host  # tests: the processes of cloudworkers
         self._check_agent = check_agent
         self._running = running  # pane -> the registered agent in its foreground, or None
         # tangentswarm #549: the record of a worker with no brief (its file, the read of its
@@ -891,7 +906,7 @@ class TSLauncher:
             self.note(f"draft PR #{pr} exists")
             self.pr = int(pr)
             return pr
-        body = f'Fixes #{self.n}\n\nWorker agent: {self.agent}'
+        body = f'Fixes #{self.n}\n\nWorker agent: {self.agent}' + (' (cloud)' if self.cloud else '')
         if self.on:
             body += '\n\n' + stacked.body_note(self.repo, self.on[0], self.on[1], branch)
         url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', self.base(),
@@ -908,11 +923,26 @@ class TSLauncher:
         """Copy the issue's agent label to the PR (REST: `gh pr edit` fails on the Projects
         classic deprecation). Claude with no label gets none."""
         from . import workeragent
-        if self.agent == workeragent.DEFAULT and not self.labelled:
+        labels = [workeragent.label_of(self.agent)] if self.labelled else []
+        if self.cloud:  # tangentswarm #1030: a rework start of the PR reads it there
+            labels.append(workeragent.CLOUD_LABEL)
+        for label in labels:
+            self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels', '-f', f'labels[]={label}'])
+            self.note(f"label {label} on PR #{pr}")
+
+    def agent_card(self, item, pr):
+        """Copy the Agent field of the issue card to the PR card (tangentswarm #1030). A failed copy is
+        a note: the field on the issue is the request."""
+        if not self.agent_field:
             return
-        label = workeragent.label_of(self.agent)
-        self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels', '-f', f'labels[]={label}'])
-        self.note(f"label {label} on PR #{pr}")
+        try:
+            self.note(f"PR #{pr}: " + runnerfield.copy_option(self.gql, self.board.id, item, workeragent.AGENT_FIELD,
+                                                              self.agent_field))
+        except Exception as e:
+            self.note(f"PR #{pr}: {workeragent.AGENT_FIELD} not set ({type(e).__name__}: {str(e)[:120]})")
+
+    def runner_name(self):
+        return f'{self.agent}-cloud' if self.cloud else runnerfield.TMUX
 
     def fast_track(self, pr):
         """Copy a fast-track label from the issue to its PR (tangentswarm #155), whoever put
@@ -939,6 +969,7 @@ class TSLauncher:
             self.move(item, board.IN_PROGRESS, pr, 'pr')
         self.note(f"PR #{pr} card in In Progress")
         items = {pr: item}
+        self.agent_card(item, pr)
         _, item, col = self.issue_item(self.n)
         if item and col == board.BACKLOG:
             self.move(item, board.ACTIVE, self.n, 'issue')
@@ -947,8 +978,8 @@ class TSLauncher:
             self.note(f"issue #{self.n} has no Project {self.board.number} card")
         if item:
             items[self.n] = item
-        worker = runnerfield.tmux_worker(self.window(pr, branch)) if branch else None
-        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, list(items), runnerfield.TMUX,
+        worker = runnerfield.tmux_worker(self.window(pr, branch)) if branch and not self.cloud else None
+        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, list(items), self.runner_name(),
                                       worker, items=items))
 
     def add_card(self, pr):
@@ -1038,9 +1069,44 @@ class TSLauncher:
         board.mark_tree(path)
         return path
 
+    def start_cloud(self, pr, branch, path):
+        """tangentswarm #1030: the start of a cloud worker, in place of start(). A worker of the PR that
+        is there already gets a given brief as a follow-up (rework goes back to the same thread)."""
+        from . import cloudworkers, workerprocs
+        wt = self.worktree_path(branch)
+        why = (self._refuse or workerprocs.refuse_second_claude)(str(wt)) if self.wt_branch(wt) is not None else None
+        if why:  # never a cloud worker beside a local one on the same branch
+            return self.note(f"no cloud start: {why}")
+        issue = None if self.kind == PR else self.n
+        comments = ''
+        if issue:
+            try:
+                comments = self.sh(['gh', 'issue', 'view', str(issue), '--repo', self.repo, '--comments'])
+            except Exception as e:  # the brief has the issue text; the worker can read the rest
+                self.note(f"the issue comments were not read for the brief ({type(e).__name__})")
+        text = cloudworkers.brief(self.repo, self.n, pr, branch, Path(path).read_text(), self.agent, comments)
+        rec = cloudworkers.start(self.repo, pr, branch, issue, self.agent,
+                                 self.board.cloud_env_for(self.repo, self.agent), text, host=self._cloud_host)
+        if rec.get('already'):
+            if not self.brief_file:
+                return self.note(f"PR #{pr} has a {rec['agent']} cloud worker already ({rec['status']}): no start")
+            ok, said = cloudworkers.tell(self.repo, pr, Path(path).read_text(), host=self._cloud_host)
+            if not ok:
+                raise RuntimeError(said)
+            return self.note(said)
+        thread = rec.get('thread')
+        if thread:
+            self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, [pr], self.runner_name(),
+                                          rec.get('url') or thread))
+        return self.note(f"started a {self.agent.capitalize()} cloud worker on {branch} ("
+                         + (f"thread {thread}" if thread else 'its thread id is not known yet') + ")")
+
     def start(self, pr, branch, wt, path):
         window = self.window(pr, branch)
-        from . import workerprocs
+        from . import cloudworkers, workerprocs
+        why = cloudworkers.release_for_local(self.repo, pr)  # tangentswarm #1030: the `cloud` label was taken off
+        if why:
+            return self.note(f"no start: {why}")
         if self.resend_brief(pr, path):  # tangentswarm #549: the worker runs and has no brief
             return
         why = (self._refuse or workerprocs.refuse_second_claude)(str(wt))
@@ -1133,10 +1199,29 @@ class TSLauncher:
         """The worker agent of the issue (raises workeragent.UnsupportedAgent: nothing is made)."""
         from . import workeragent
         labels = [x.get('name') for x in ((node.get('labels') or {}).get('nodes') or [])]
-        self.agent = workeragent.from_labels(labels)
-        self.labelled = any((x or '').lower().startswith(workeragent.LABEL_PREFIX) for x in labels)
-        (self._check_agent or workeragent.refuse)(self.agent)
-        self.note(f"worker agent {self.agent}")
+        self.agent_field = self.read_agent_field(node)
+        self.agent, self.cloud = workeragent.route(labels, self.agent_field)
+        # a label that the field overrules is not copied to the PR
+        self.labelled = workeragent.label_of(self.agent) in {(x or '').strip().lower() for x in labels}
+        if self.cloud:
+            why = workeragent.not_set_up(self.agent, True, self.board, self.repo)
+            if why:
+                raise workeragent.NotSetUp(why)
+        else:
+            (self._check_agent or workeragent.refuse)(self.agent)
+        self.note(f"worker agent {self.agent}{' (cloud)' if self.cloud else ''}")
+
+    def read_agent_field(self, node):
+        """The Agent field of the node's card on this board, or None (tangentswarm #1030)."""
+        for it in (node.get('projectItems') or {}).get('nodes') or []:
+            if ((it.get('project') or {}).get('id')) == self.board.id:
+                return (it.get('agent') or {}).get('name')
+        from . import boards
+        if not boards.cross_owner(self.board, self.repo):
+            return None
+        item, _ = self.board_item(self.n)
+        d = self.gql(AGENT_Q, id=item) if item else None
+        return (((d or {}).get('node') or {}).get('agent') or {}).get('name')
 
     # -- the run ----------------------------------------------------------------------------
     def run(self):
@@ -1190,7 +1275,15 @@ class TSLauncher:
         except covered.Covered:
             drop_held(self.repo, self.n)  # #651: its card is in Needs Input; the answer releases it
             raise
-        self.pick_agent(node)
+        try:
+            self.pick_agent(node)
+        except workeragent.NotSetUp:
+            drop_held(self.repo, self.n)  # tangentswarm #1030: the pull picks it once its route is set up
+            raise
+        if self.cloud:  # tangentswarm #1030: it uses nothing of this host: no admission, cap or load gate
+            self.make(node)
+            drop_held(self.repo, self.n)
+            return
         ok, why = (self._admit or admit)()
         if not ok:
             raise Deferred(f"memory or CPU admission holds the start ({why}); "
@@ -1251,6 +1344,8 @@ class TSLauncher:
             kw['allow'] = self.allow  # tangentswarm #465: his override, only for those blockers
         if self.kind:
             kw['kind'] = self.kind  # tangentswarm #474: a held PR launch starts on the PR again
+        if self.cloud:
+            kw['cloud'] = True  # tangentswarm #1030: it waits for no slot
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
                              at=self.held_at, pick=self.pick, **kw)
@@ -1350,9 +1445,10 @@ class TSLauncher:
             # tangentswarm #372: the worktree before the draft PR. A worktree that cannot be
             # made then leaves no PR in In Progress with no worker: only the pushed branch,
             # which a run again reuses (owner: its tip is the start commit)
-            wt = self.worktree(branch)
+            wt = None if self.cloud else self.worktree(branch)  # tangentswarm #1030: a cloud worker has its own clone
             self.made_wt = wt
-            self.note(f"worktree {wt}")
+            if wt:
+                self.note(f"worktree {wt}")
             pr = self.draft_pr(branch)
             if not self.made_pr and self.stop_if_held(pr, 'card move'):
                 return
@@ -1360,6 +1456,11 @@ class TSLauncher:
             self.fast_track(pr)
             self.cards(pr, branch)
             path = self.brief(pr, branch)
+            if self.cloud:
+                if not self.stop_if_held(pr, 'start'):
+                    self.start_cloud(pr, branch, path)
+                    self.unmark_held(pr)
+                return
             self.made = (pr, branch, wt)
             # Codex on PR #336: the steps above take seconds (git, GitHub, cards, the worktree), and
             # memory or load can go tight meanwhile. Read the gate again right before the start. A
@@ -1493,6 +1594,10 @@ class TSPRLauncher(TSLauncher):
         if not branch:
             raise RuntimeError(f"{self.repo}#{self.n} is not an open PR with a head branch: no worker start")
         self.pick_agent(node)
+        if self.cloud:  # tangentswarm #1030: as in TSLauncher.launch
+            self.make_on(branch)
+            drop_held(self.repo, self.n)
+            return
         ok, why = (self._admit or admit)()
         if not ok:
             raise Deferred(f"memory or CPU admission holds the start ({why}); PR {self.repo}#{self.n} "
@@ -1519,6 +1624,12 @@ class TSPRLauncher(TSLauncher):
         if self.stop_if_held(self.n, 'worktree'):
             return
         try:
+            if self.cloud:
+                self.made_branch = branch
+                self.runner(branch)
+                self.start_cloud(self.n, branch, self.brief(self.n, branch))
+                self.unmark_held(self.n)
+                return
             wt = self.worktree(branch)
             self.made_branch, self.made_wt = branch, wt
             self.note(f"worktree {wt}")
@@ -1545,8 +1656,8 @@ class TSPRLauncher(TSLauncher):
         _, item, _ = self.issue_item(self.n)
         if not item:
             return self.note(f"PR #{self.n} has no Project {self.board.number} card")
-        worker = runnerfield.tmux_worker(self.window(self.n, branch))
-        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, [self.n], runnerfield.TMUX, worker,
+        worker = None if self.cloud else runnerfield.tmux_worker(self.window(self.n, branch))
+        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, [self.n], self.runner_name(), worker,
                                       items={self.n: item}))
 
 
@@ -1558,15 +1669,16 @@ UNBLOCKED = 'unblocked'
 
 
 def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None,
-          allow=None, kind=None):
+          allow=None, kind=None, cloud=False):
     """Queue one launch for the swarm-promoted daemon (spool op 'tslaunch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
     starts with, in place of the launch brief (the idle sweep, tangentswarm #250). by: 'pull'
     when the Backlog pull asked for it (tangentswarm #420: a failed one then tells MethBot even
     with no merge). kind PR (tangentswarm #474): n is an open PR with no closing issue, and its
-    worker starts on the PR's own branch (TSPRLauncher); brief is then required. Returns the
-    request id."""
+    worker starts on the PR's own branch (TSPRLauncher); brief is then required. cloud: the card
+    asks for a worker that is not on this host (tangentswarm #1030), so the request counts as no
+    start here (startgate, cloud_flying); the launch reads the card again. Returns the request id."""
     from . import spool
     if kind == PR and not brief:
         raise ValueError(f"a launch of PR {repo}#{n} needs a brief: the PR has no issue to read the spec from")
@@ -1583,6 +1695,8 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, hel
         extra['by'] = by
     if allow:
         extra['allow'] = sorted(set(allow))
+    if cloud:
+        extra['cloud'] = True
     res = (submit or spool.submit)('tslaunch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
@@ -1606,6 +1720,13 @@ def in_flight(spool_dir=None, held_path=None):
     """{(repo, issue)} of the queued or running tslaunch requests, and of the launches the
     worker cap holds (tangentswarm #285: each one waits for a slot)."""
     return spooled(spool_dir) | {(r['repo'], int(r['issue'])) for r in held(held_path).values()}
+
+
+def cloud_flying(spool_dir=None, held_path=None):
+    """{(repo, issue)} of the launches in flight that take no worker slot (tangentswarm #1030)."""
+    from . import spool
+    recs = [d for d in spool.in_flight(ops=('tslaunch',), spool=spool_dir)] + list(held(held_path).values())
+    return {(d.get('repo'), int(d.get('issue') or 0)) for d in recs if d.get('cloud')}
 
 
 # -- the held queue: launches the worker cap held (tangentswarm #285) ------------------------
@@ -1742,7 +1863,7 @@ def _read_pick(recs, field, gql):
 
 
 def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None,
-         fails=0, not_before=None, by=None, allow=None, kind=None):
+         fails=0, not_before=None, by=None, allow=None, kind=None, cloud=False):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
     (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
     (pick_fields), read at this launch; a launch held again keeps the newest ones.
@@ -1766,6 +1887,8 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['kind'] = kind or old.get('kind')  # tangentswarm #474: a PR launch stays one
         if allow or old.get('allow'):
             rec['allow'] = sorted(set(allow or old.get('allow')))
+        if cloud:
+            rec['cloud'] = True  # tangentswarm #1030: retry_held starts it with no free slot
         f = max(int(fails or 0), int(old.get('fails') or 0))
         if f:
             rec['fails'] = f
@@ -2060,8 +2183,9 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
         if not d:
             return []
         spool_now = (flying or spooled)()
-        free, why = p6cap.headroom(live=live, queued=len(spool_now), host=host)
-        if free <= 0 and any((r.get('repo'), int(r.get('issue') or 0)) not in spool_now for r in d.values()):
+        free, why = p6cap.headroom(live=live, queued=len(spool_now - cloud_flying(held_path=os.devnull)), host=host)
+        if free <= 0 and any((r.get('repo'), int(r.get('issue') or 0)) not in spool_now and not r.get('cloud')
+                             for r in d.values()):
             out(f"held launches: none queued: {why}")
         done = []
         for k, rec in held_order(d.items(), picks):
@@ -2071,18 +2195,19 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
                 continue
             if float(rec.get('not_before') or 0) > now:
                 continue  # a launch incomplete waits for its retry time (tangentswarm #372)
-            if free <= 0:
-                break
+            if free <= 0 and not rec.get('cloud'):  # tangentswarm #1030: a cloud launch needs no slot
+                continue
             try:
                 queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
                       pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'),
-                      fails=rec.get('fails'), by=rec.get('by'), allow=rec.get('allow'), kind=rec.get('kind'))
+                      fails=rec.get('fails'), by=rec.get('by'), allow=rec.get('allow'), kind=rec.get('kind'),
+                      **({'cloud': True} if rec.get('cloud') else {}))
             except Exception as e:  # kept: the next pass tries again
                 out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
                 continue
             d.pop(k)
             done.append(k)
-            free -= 1
+            free -= 0 if rec.get('cloud') else 1
         return done
     done = _held_rw(path, run) if held(path) else []
     for k in done:
@@ -2213,6 +2338,19 @@ def execute(req, launcher=None, tell=None, alert=None):
     except Parked as e:  # tangentswarm #606: parked in Needs Input, MethBot told once: no retry
         eventdb.log_event('tslaunch', source='tslaunch', action='parked', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'parked': str(e)}
+    except workeragent.NotSetUp as e:  # tangentswarm #1030: it stays in Backlog, with one comment
+        if req.get('kind') == PR:
+            why = f"{type(e).__name__}: {str(e)[:300]}"
+            eventdb.log_event('tslaunch', source='tslaunch', action='failed', pr=n, repo=repo, error=why)
+            return {'ok': False, 'issue': n, 'repo': repo, 'error': why, 'methbot': 'None'}
+        eventdb.log_event('tslaunch', source='tslaunch', action='no-route', pr=n, repo=repo, notes=[str(e)])
+        from . import cloudworkers
+        out = {'ok': True, 'issue': n, 'repo': repo, 'no_route': str(e)}
+        try:
+            cloudworkers.tell_waiting(repo, n, lz.agent, lz.cloud, str(e), sh=getattr(lz, '_sh', None))
+        except Exception as e2:  # not marked: the next pull asks again, and the comment goes then
+            out['comment_failed'] = f"{type(e2).__name__}: {str(e2)[:200]}"
+        return out
     except AtCap as e:  # tangentswarm #285: kept in the held queue; no MethBot exception
         eventdb.log_event('tslaunch', source='tslaunch', action='held', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'held': str(e)}

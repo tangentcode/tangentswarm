@@ -110,6 +110,18 @@ def _per_repo(value, repos):
     return {r: str(value) for r in repos} if value else {}
 
 
+def _cloud_env(value, repos, number):
+    """{repo: {agent: environment id}} of a board's cloud_env key (tangentswarm #1030). A wrong shape
+    raises: a typo must not silently leave the cards of a repo in Backlog."""
+    ok = isinstance(value or {}, dict) and all(
+        r in repos and isinstance(v, dict) and all(a in ('codex', 'claude') and isinstance(i, str) and i.strip()
+                                                   for a, i in v.items()) for r, v in (value or {}).items())
+    if not ok:
+        raise ValueError(f"board {number}: cloud_env must be a table {{repo of the board: {{codex or claude: "
+                         f"environment id}}}} (got {value!r})")
+    return {r: {a: i.strip() for a, i in v.items()} for r, v in (value or {}).items()}
+
+
 class Board:
     """One project board the swarm runs (tangentswarm #45, Michal 2026-11-15 7:20 PM ET: the
     same flow on Project 4 with platform and on Project 6 with tangentswarm and
@@ -150,6 +162,9 @@ class Board:
                    every repo of the board. Default: none.
       name         the board's display name on the swarm page switcher (tangentswarm #216;
                    default: its repo names, for example "tangentswarm + methodology").
+      cloud_env    tangentswarm #1030: the cloud environments of the repos, {repo: {agent: id}} with
+                   agent codex or claude. A card with the `cloud` label starts a cloud worker
+                   only when its repo has an id for its agent. Default: none.
       protected    tangentswarm #563: the branch names that are never a PR head and never a
                    worker branch: one list for every repo, or {repo: list}. Default: main
                    (tangentcode/platform: PLATFORM_PROTECTED). The repo's base branch and its
@@ -157,7 +172,7 @@ class Board:
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None, merge=None, protected=None, stall_bot=None):
+                 exception_bot=None, merge=None, protected=None, stall_bot=None, cloud_env=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -165,6 +180,7 @@ class Board:
         self.checks = _per_repo(checks, self.repos)
         self.base = _per_repo(base, self.repos)
         self.protected = _protected(protected, self.repos, number)
+        self.cloud_env = _cloud_env(cloud_env, self.repos, number)
         self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
         self.exception_bot = (dict(exception_bot) if isinstance(exception_bot, dict) and exception_bot.get('url_file')
                               else None)
@@ -248,6 +264,10 @@ class Board:
     def base_for(self, repo):
         return self.base.get(repo) or 'main'
 
+    def cloud_env_for(self, repo, agent):
+        """The cloud environment id of agent for repo, or None (tangentswarm #1030)."""
+        return (self.cloud_env.get(repo) or {}).get(agent)
+
     def protected_for(self, repo, default_branch=None):
         """The branch names of repo that are never a PR head (tangentswarm #563): its
         protected list (default: main; the platform list on tangentcode/platform), plus its
@@ -266,7 +286,8 @@ def _board(d, options, default_staging):
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
                  hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
-                 merge=d.get('merge'), protected=d.get('protected'), stall_bot=d.get('stall_bot'))
+                 merge=d.get('merge'), protected=d.get('protected'), stall_bot=d.get('stall_bot'),
+                 cloud_env=d.get('cloud_env'))
 
 
 def _staged(value, repos, number):
@@ -315,12 +336,12 @@ def _project_boards(d, options):
     code = d.get('window_code')
     main = _board(dict(d, repos=list(staged), staging=True, protected=_per_part(d.get('protected'), staged),
                        window_code=_per_part(code, staged), checks=_per_part(d.get('checks'), staged),
-                       base=_per_part(d.get('base'), staged),
+                       base=_per_part(d.get('base'), staged), cloud_env=_per_part(d.get('cloud_env'), staged),
                        hold_merge=hold if hold in (None, False, True) else [r for r in hold if r in staged]),
                   options, True)
     part = _board(dict(d, repos=list(rest), staging=False, name=None, window_code=_per_part(code, rest, every=False),
                        protected=_per_part(d.get('protected'), rest), checks=_per_part(d.get('checks'), rest),
-                       base=_per_part(d.get('base'), rest),
+                       base=_per_part(d.get('base'), rest), cloud_env=_per_part(d.get('cloud_env'), rest),
                        hold_merge=hold if hold in (None, False, True) else [r for r in hold if r in rest]),
                   options, False)
     return [main, part]

@@ -104,6 +104,8 @@ def _item_ops(action, p, b):
     ch = (p.get('changes') or {}).get('field_value') or {}
     if ch.get('field_type') == 'linked_pull_requests':
         return [dict(who, op='linked')]  # an issue got or lost a closing PR; the event does not say which
+    if ch.get('field_name') == 'Agent':  # tangentswarm #1030: it picks the worker of a Backlog card
+        return [dict(who, op='item-read')]
     if not (ch.get('field_node_id') == b.status_field if ch.get('field_node_id') else ch.get('field_name') == 'Status'):
         return []
     if 'to' not in ch:

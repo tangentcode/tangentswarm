@@ -587,6 +587,7 @@ class Promoter:
             self.retry_wakes()
         self.park_idle_workers()
         self.poll_cursor()
+        self.poll_cloud()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
         try:
@@ -1078,6 +1079,31 @@ class Promoter:
                 busy.release()
         if thread:
             threading.Thread(target=go, name='cursor-poll', daemon=True).start()
+        else:
+            go()
+
+    def poll_cloud(self, now=None, poll=None, thread=True):
+        """Every cloudworkers.POLL_EVERY s: one poll of the Codex cloud and Claude cloud workers
+        (tangentswarm #1030), in a thread of its own. One poll at a time. Never raises."""
+        from . import cloudworkers
+        now = time.time() if now is None else now
+        if now - getattr(self, 'cloud_poll_at', 0.0) < cloudworkers.POLL_EVERY:
+            return
+        self.cloud_poll_at = now
+        busy = getattr(self, 'cloud_lock', None) or threading.Lock()
+        self.cloud_lock = busy
+        if not busy.acquire(blocking=False):
+            return
+
+        def go():
+            try:
+                (poll or (lambda: cloudworkers.poll(out=lambda line: say(f"cloud worker: {line}"))))()
+            except Exception as e:
+                say(f"cloud worker poll: {type(e).__name__}: {str(e)[:200]}")
+            finally:
+                busy.release()
+        if thread:
+            threading.Thread(target=go, name='cloud-poll', daemon=True).start()
         else:
             go()
 

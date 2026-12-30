@@ -98,7 +98,7 @@ def test_an_unknown_runner_is_refused():
 def test_ensure_makes_only_the_missing_fields(tmp_path):
     p = tmp_path / 'f.json'
     g = Gql(runner=False, worker=True)
-    assert R.ensure(g, 'P6', path=p) == ['made Runner (tmux, cursor-cloud)', 'Worker exists']
+    assert R.ensure(g, 'P6', path=p) == ['made Runner (tmux, cursor-cloud, codex-cloud, claude-cloud)', 'Worker exists']
     assert g.made == ['Runner']
     assert R.ensure(g, 'P6', path=p) == ['Runner exists', 'Worker exists'] and g.made == ['Runner']
 

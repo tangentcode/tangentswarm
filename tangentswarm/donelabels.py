@@ -18,7 +18,9 @@ gone is a 404, and the read after the removal decides. Callers: the merge and th
 import re
 from urllib.parse import quote
 
-DONE_LABEL_RE = re.compile(r'^\s*(fast[- _]?track|slow[- _]?track|blocked)\s*$', re.I)
+# tangentswarm #1030 (methodology #456): `cloud` and an old agent:<name> label end at Done too. The
+# Agent field of the card stays: it is the record of who did the work.
+DONE_LABEL_RE = re.compile(r'^\s*(fast[- _]?track|slow[- _]?track|blocked|cloud|agent:.+?)\s*$', re.I)
 
 
 def done_labels(names):

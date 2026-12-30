@@ -1197,10 +1197,54 @@ memory that the kernel can free: the file cache (`active_file` and `inactive_fil
 `[not set]`, not active) uses 0 bytes: the first launch starts it (#1013). A read that fails, or an
 active slice with no number, is still an error.
 
-### Worker agents: agent:muse, agent:gemini, agent:claude (tangentswarm #231)
+### Cloud workers: the Agent field and the cloud label (tangentswarm #1030)
+
+A card picks its worker with two things (methodology #456): the Project field `Agent` (claude,
+codex, gemini or muse; empty is claude), and the label `cloud`. An old `agent:<name>` label counts
+when the field is empty. With `cloud`, the worker runs in the cloud of its vendor (`cloudworkers.py`):
+
+| Agent | with `cloud` | the command |
+|---|---|---|
+| codex | Codex cloud | `codex exec --cloud --env <ID> --json -` |
+| claude, or empty | Claude cloud | `claude -p --environment <ID> --ref <branch> --output-format json` |
+| gemini, muse | no route | the card stays in Backlog |
+
+The ids come from the config: `cloud_env` of the `[[boards]]` entry, per repo and agent. A repo
+with no id starts no cloud worker. `claude --cloud "<brief>"` is not used: it needs a terminal
+and a person, and it refuses `-p`.
+
+- The launch makes the same branch, draft PR, cards and brief as for a local worker. It makes no
+  worktree and no window, and it takes no worker slot and no memory or load gate. So the timed
+  Backlog pull queues a cloud card also when every slot is in use (`p6merge.cloud_pull`).
+- A card whose route is not set up stays in Backlog with one comment. The local pull skips it.
+- The thread or session id goes on the issue in one comment, with the resume command. The PR gets
+  the `cloud` label and its card gets the Agent value. The `Runner` field is `codex-cloud` or
+  `claude-cloud`; a board needs these two options in that field.
+- A relay (Codex findings, red CI, an answer) goes to the same thread. While a Codex turn runs, the
+  text waits in the record and goes out when the turn ends.
+- swarm-promoted polls the workers every `SWARM_CLOUD_POLL` s (60). When a Codex turn ends, its
+  question goes to the owner bot, or its head is reported done. A lost stream is resumed on the
+  same thread, at most `SWARM_CLOUD_TRIES` times. No command reads the state of a Claude session, so
+  its PR is read: a PR that is ready is a finished turn, a `NEEDS-INPUT` comment is a question, and
+  a draft PR with no change for `SWARM_CLOUD_QUIET` s (6 h) is told to the owner bot.
+- A done report or a question that was not handled is tried again, each time after a longer wait. After
+  `SWARM_CLOUD_TRIES` tries the owner bot is told.
+- A Claude start with no answer (`UNSURE`) or a quiet session (`QUIET`) may still run. No local worker
+  starts or resumes on its branch until a person looks at it and runs `swarm-cloud-workers drop`.
+- The PR is read right before each start and each follow-up. A closed PR gets neither.
+- The sanity check, the idle sweep and the parking code count a cloud run as a live worker.
+- At Done, the `cloud` and `agent:<name>` labels come off. The Agent field stays.
+
+```sh
+swarm-cloud-workers                      # the cloud workers and their state
+swarm-cloud-workers tell OWNER/REPO#PR "text"
+swarm-cloud-workers drop OWNER/REPO#PR   # forget one; its cloud run is not stopped
+```
+
+### Worker agents: agent:muse, agent:gemini, agent:claude, agent:codex (tangentswarm #231)
 
 A worker is Claude unless an issue label picks another agent. The labels are exactly `agent:muse`,
-`agent:gemini` and `agent:claude` (Michal confirmed them on 2026-12-07); `agent:claude` is allowed
+`agent:gemini` and `agent:claude` (Michal confirmed them on 2026-12-07), and `agent:codex` (#1030); `agent:claude` is allowed
 and picks the default. Two agent labels, or an `agent:<name>` the swarm does not know, refuse
 the launch. The Project 6 launcher (`tslaunch`) starts the picked agent in its own scope with the
 same brief; the platform launcher starts Claude only and refuses any other agent label. A cloud

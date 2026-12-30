@@ -339,7 +339,8 @@ def parked_branches(path=None, legacy=None, projects=None, slots_state=None, inf
     recs = list(active(path, legacy).values())
     st = slots.load() if slots_state is None else slots_state
     recs += [dict(r, cwd=r.get('worktree') or '') for r in (st.get('parked') or {}).values()]
-    out = set()
+    from . import cloudworkers  # tangentswarm #1030: a cloud run, or a thread that can be resumed
+    out = {(sanity._repo_name(repo), branch) for repo, branch in cloudworkers.worker_branches()}
     for r in recs:
         if not resumable(r, projects):
             continue
@@ -664,9 +665,9 @@ def ack(key, ids=(), path=None, only_if_empty=False):
 def has_worker(repo, branch):
     """True when PR branch has a parked session or a live (or stuck) Claude on this host: a local
     look (the parked record, the process table), no GitHub read."""
-    if find_of_pr(repo=repo, branch=branch):
+    from . import cloudworkers, slots
+    if find_of_pr(repo=repo, branch=branch) or cloudworkers.can_take(repo, branch):  # tangentswarm #1030
         return True
-    from . import slots
     try:
         c, _ = slots.p6_worker(repo, branch, recover=True)
     except Exception:
@@ -682,7 +683,8 @@ def no_worker(repo, branch):
         return False
     from . import slots
     try:
-        if find_of_pr(repo=repo, branch=branch):
+        from . import cloudworkers
+        if find_of_pr(repo=repo, branch=branch) or cloudworkers.can_take(repo, branch):  # tangentswarm #1030
             return False
         c, why = slots.p6_worker(repo, branch, recover=True)
     except Exception:
@@ -1572,7 +1574,10 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
         return False, f"{pane}: no Claude runs and it has no parked record"
     if not resumable(rec):
         return False, f"{pane}: the parked session {rec['session']} cannot be resumed (worktree or transcript gone)"
-    from . import slots
+    from . import cloudworkers, slots
+    why = cloudworkers.blocks_wake(rec['repo'], rec['branch']) if rec.get('repo') and rec.get('branch') else None
+    if why:  # tangentswarm #1030: never two workers on one branch
+        return False, f"{pane}: {why}"
     sp = sp or slots.parking()
     host = host or slots.make_host(sp)
     window = ops.show(pane, '#{window_name}') or rec['window']
@@ -1689,6 +1694,10 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
                 return {'ok': True, 'note': f"{repo}#{n}: no session to wake: its first start is held "
                                             f"({h.get('why')}); the held launch starts it"}
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
+        from . import cloudworkers
+        why = cloudworkers.blocks_wake(repo, branch)
+        if why:  # tangentswarm #1030: the cloud worker gets the relays
+            return {'ok': True, 'note': f"nothing to wake: {why}"}
         ok, note = (wake_fn or wake)(rec['pane'])
         if not ok and is_held(note):  # Codex on PR #262: kept, and retried when capacity frees
             hold_wake(repo, n, branch, why=note)
