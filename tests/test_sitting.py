@@ -148,7 +148,7 @@ def seed(reported):
     SWEEP_NOTE,
     tslaunch.held_comment('tangentcode/tangentswarm', 7, 'the cap', 'w', '/wt'),
     tslaunch.held_comment('tangentcode/tangentswarm', 7, 'the cap', 'w', '/wt').replace(webhook.NOTE_MARK, ''),
-    'Held first start: p6launch made this PR, its card and the worktree `/wt`, then the worker gate held the start.',
+    f'Held first start: {tslaunch.OLD_NAME} made this PR, its card and the worktree `/wt`, then the worker gate held the start.',
     'Closed by the column sweep (tangentswarm #265): merged PR #400 closes it.',
 ])
 def test_a_swarm_note_with_michals_login_is_no_missed_answer(note):
