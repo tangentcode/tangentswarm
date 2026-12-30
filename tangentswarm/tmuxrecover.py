@@ -170,7 +170,8 @@ def workers(ops, now):
 def wake_later(cwd, w, ops, out):
     """Keep the wake of worker w (a record of workers()), which ended with its tmux server."""
     from . import slots
-    rec = parking.find(cwd=cwd)
+    last = parking.last_rows().get(cwd)  # before the looks below: a row that comes later wins
+    rec = last if last and last['event'] == 'park' else None
     if rec and rec.get('note') != NOTE:
         return  # it was parked before the server ended
     if not parking.resumable(dict(w, cwd=cwd)):
@@ -178,18 +179,18 @@ def wake_later(cwd, w, ops, out):
         return
     if ops.second_claude(cwd):
         return  # it runs again
-    if not rec:
-        parking.append('park', session=w['session'], pane=GONE + w['session'], window=w['window'], cwd=cwd,
-                       branch=w['branch'], repo=w['repo'], pr=w['pr'], note=NOTE,
-                       ticket=parking.ticket_of(w['window']))
+    if not rec and not parking.append(
+            'park', when=lambda: parking.last_rows().get(cwd) == last, session=w['session'], pane=GONE + w['session'],
+            window=w['window'], cwd=cwd, branch=w['branch'], repo=w['repo'], pr=w['pr'], note=NOTE,
+            ticket=parking.ticket_of(w['window'])):
+        return  # resumed, parked or removed meanwhile
     if not w['pr'] or not w['branch']:
         out(f"{w['window']}: parked (session {w['session']}); its window names no PR, so nothing wakes it")
         return
     if w['repo'] == slots.REPO:  # platform: the rework slots and the revive queue
-        if str(w['pr']) not in slots.load()['queued']:  # a revive that waits already resumes it
-            slots.queue_revive(w['pr'], TEXT, NOTE, branch=w['branch'])
+        slots.queue_revive(w['pr'], TEXT, NOTE, branch=w['branch'], keep=True)  # a waiting one resumes it
     else:
-        parking.hold_wake(w['repo'], w['pr'], w['branch'], text=TEXT, why=NOTE)
+        parking.hold_wake(w['repo'], w['pr'], w['branch'], text=TEXT, why=NOTE, only=True)
     out(f"{w['window']}: parked (session {w['session']}); its wake is kept")
 
 

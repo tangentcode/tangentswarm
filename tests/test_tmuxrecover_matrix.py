@@ -208,6 +208,45 @@ def test_a_platform_worker_goes_to_the_revive_queue_and_a_waiting_revive_is_kept
     assert q['10']['text'] == 'Codex: fix the lock' and not parking.pending()
 
 
+@pytest.mark.parametrize('repo', [slots.REPO, TS])
+def test_feedback_that_comes_during_the_recovery_is_kept(w, monkeypatch, repo):
+    """Class 2 (Codex P1 on PR #1016): a relay is queued just before the write of the recovery, after
+    all its looks. Project 6 keeps PENDING_TEXTS relays: the recovery text pushes none out."""
+    w.worker(repo=repo)
+    w.outage()
+    relays = [f'relay {i}' for i in range(parking.PENDING_TEXTS)]
+    mod, name = (slots, 'queue_revive') if repo == slots.REPO else (parking, 'hold_wake')
+    real = getattr(mod, name)
+
+    def late(*a, **k):  # the recovery writes: each relay is there first
+        for t in relays[:1] if repo == slots.REPO else relays:
+            if repo == slots.REPO:
+                real(73, t, 'held', branch='fix-x', relay='/r.md')
+            else:
+                real(repo, 73, 'fix-x', text=t)
+        return real(*a, **k)
+    monkeypatch.setattr(mod, name, late)
+    assert w.check(T0 + 10) == 'recovered'
+    if repo == slots.REPO:
+        q = slots.load()['queued']['73']
+        assert q['text'] == relays[0] and q['relay'] == '/r.md'
+    else:
+        assert [t['text'] for t in parking.pending()[f'{TS}#73']['texts']] == relays
+
+
+@pytest.mark.parametrize('event', ['live', 'drop'])
+def test_a_worker_resumed_or_removed_during_the_recovery_gets_no_park_row(w, event):
+    """Class 1: another process writes its row after the looks of wake_later."""
+    wt = w.worker()
+    w.outage()
+
+    def second(cwd):  # the last look before the write
+        parking.append(event, session=SID, cwd=wt, branch='fix-x', repo=TS)
+    w.ops.second_claude = second
+    assert w.check(T0 + 10) == 'recovered'
+    assert parking.find(cwd=wt) is None and not parking.pending()
+
+
 def test_the_same_pr_number_in_two_repos_gives_two_wakes(w):
     """Class 4."""
     w.worker()

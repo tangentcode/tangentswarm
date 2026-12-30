@@ -1451,19 +1451,24 @@ def revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, path
                    notes=lines[-3:] + [one_line_safe(text)[:600]], error=error)
 
 
-def queue_revive(n, text, why='', path=None, now=None, branch=None, relay=None):
+def queue_revive(n, text, why='', path=None, now=None, branch=None, relay=None, keep=False):
     """Keep a held revive of PR n (tangentswarm #102). One entry per PR: a newer feedback
     replaces the older one, and the entry keeps its place in the queue. branch and relay
     (the relay file; tangentswarm #101) let run_queued turn it into a worker start when the
-    worktree is gone; an earlier value is kept when none is given."""
+    worktree is gone; an earlier value is kept when none is given. keep (tangentswarm #1013): an
+    entry that waits already is not changed, read under the same lock. Returns True when text
+    was queued."""
     n = int(str(n).lstrip('#'))
     with update(path) as st:
         old = st['queued'].get(str(n)) or {}
+        if keep and old:
+            return False
         rec = dict(text=text, why=str(why)[:200], at=old.get('at') or (time.time() if now is None else now))
         for k, v in (('branch', branch), ('relay', relay)):
             if v or old.get(k):
                 rec[k] = v or old[k]
         st['queued'][str(n)] = rec
+    return True
 
 
 CONFLICT_RELAY = re.compile(r'relay-\d+-(premerge|merge-main|mergemain|conflict)(-\d+)?\.md$')
