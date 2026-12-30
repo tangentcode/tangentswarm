@@ -69,23 +69,30 @@ def test_a_column_that_workflow_md_does_not_name_is_one_finding():
     assert '2 open card(s)' in got[0]['text']
 
 
-def test_deferred_is_a_valid_column_of_project_4_and_its_cards_are_never_flagged():
-    """#82 rule 3: Deferred holds tickets from older workflow versions. Not on Project 6."""
-    cards = [issue(1, sanity.DEFERRED), issue(2, sanity.DEFERRED, labels=['work2']),
-             pr(3, sanity.DEFERRED, draft=False, closes=[]), pr(4, sanity.DEFERRED, draft=True, closes=[(9, ())]),
-             pr(5, sanity.DEFERRED, branch='nobody')]
-    assert sanity.check(cards, []) == []
-    got = sanity.check([issue(6, sanity.DEFERRED, b=6, repo=TS)], [])
-    assert [f['key'] for f in got] == ['unknown-column:project 6:Deferred']
+def test_deferred_is_a_valid_column_of_every_board_and_its_cards_are_never_flagged():
+    """#82 rule 3, #1012 (methodology #444): Deferred is a hold column on every board. The same card
+    numbers are on each board, and a column that no board has is still a finding there."""
+    for b, repo in ((4, P), (6, TS), (10, 'tangentcode/minavo.app')):
+        cards = [issue(1, sanity.DEFERRED, b=b, repo=repo), issue(2, sanity.DEFERRED, labels=['work2'], b=b, repo=repo),
+                 pr(3, sanity.DEFERRED, draft=False, closes=[], b=b, repo=repo),
+                 pr(4, sanity.DEFERRED, draft=True, closes=[(9, ())], b=b, repo=repo),
+                 pr(5, sanity.DEFERRED, branch='nobody', b=b, repo=repo),
+                 pr(6, sanity.DEFERRED, closes=None, b=b, repo=repo)]  # a board read with open PRs only
+        assert sanity.check(cards, []) == []
+        got = sanity.check(cards + [issue(7, 'Later', b=b, repo=repo)], [])
+        assert [f['key'] for f in got] == [f'unknown-column:project {b}:Later']
 
 
 def test_a_deferred_pr_counts_as_the_pr_of_its_active_issue():
-    """#82 addendum: platform #471 in Active with PR #486 in Deferred is not an active-pr-count finding."""
-    cards = [issue(471, board.ACTIVE), pr(486, sanity.DEFERRED, closes=[(471, ())])]
-    assert sanity.check(cards, []) == []
-    cards.append(pr(487, board.READY, closes=[(471, ())]))  # a second PR is still one too many
-    assert rules(sanity.check(cards, [])) == [('active-pr-count', 471)]
-    assert 'flow column, Deferred or Blocked (#486, #487' in sanity.check(cards, [])[0]['text']
+    """#82 addendum: platform #471 in Active with PR #486 in Deferred is not an active-pr-count finding.
+    #1012: the same on the other boards."""
+    for b, repo in ((4, P), (6, TS), (10, 'tangentcode/minavo.app')):
+        cards = [issue(471, board.ACTIVE, b=b, repo=repo), pr(486, sanity.DEFERRED, closes=[(471, ())], b=b, repo=repo)]
+        assert sanity.check(cards, []) == []
+        cards.append(pr(487, board.READY, closes=[(471, ())], b=b, repo=repo))  # a second PR is one too many
+        got = sanity.check(cards, [])
+        assert rules(got) == [('active-pr-count', 471)]
+        assert 'flow column, Deferred or Blocked (#486, #487' in got[0]['text']
 
 
 def blocked_pr(n, closes, repo=P, b=4, labels=(sanity.BLOCKED_LABEL,)):

@@ -52,11 +52,10 @@ Active rules do not run there.
 The flow columns are In Progress, Auto Review, Needs Input, Ready, Merging, and Human
 Review.
 
-Deferred (#82) is a valid column on Project 4. It is a temporary holding column for
-tickets from older workflow versions. A card in Deferred never causes a finding. A pull
+Deferred (#82, #1012) is a valid column on every board. It is a hold column for work that
+the team put off on purpose. A card in Deferred never causes a finding. A pull
 request in Deferred still counts as the pull request of its issue. Example: platform #471
-in Active with pull request #486 in Deferred is not an `active-pr-count` finding. On other
-boards, Deferred is an `unknown-column` finding.
+in Active with pull request #486 in Deferred is not an `active-pr-count` finding.
 
 Live Claudes come from `/proc`: our processes that `registry.classify_process` calls
 `claude`, and that are not zombies. A Claude that another Claude started (a descendant) is
