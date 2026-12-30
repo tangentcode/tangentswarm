@@ -13,6 +13,11 @@ such card in a valid column. The column groups are the ones of tangentswarm.sani
 
 The rules (target):
 
+  open-issue-no-status an open issue with an empty Status -> Triage, the column a new issue gets
+                       (tangentswarm #1018: its opened delivery was lost). A card added less than
+                       webhook.NEW_ISSUE_GRACE s ago waits for the next pass: its filer sets the
+                       Status in a second call (#502). A PR or a closed issue with an empty
+                       Status is left to the sanity check
   open-issue-parked    an open issue in Blocked without the `blocked` label -> Triage (it was
                        put on hold: Michal decides again). An open issue in Blocked with the
                        label waits there for its blockers (#432). An open issue in Canceled
@@ -48,7 +53,9 @@ the column and the target are still the same. One lock (colsweep.lock beside the
 state) keeps the watchdog thread and swarm-colsweep --apply from running a pass at the same
 time.
 
-The watchdog thread of swarm-promoted runs it every watchdog.SWEEP_EVERY s.
+The watchdog thread of swarm-promoted runs it every watchdog.SWEEP_EVERY s. After each board
+sync, swarm-promoted also runs the open-issue-no-status rule on the Project 4 cards that the
+sync found with an empty Status (repair_empty, promoted.empty_status; tangentswarm #1018).
 
     swarm-colsweep            dry run: print the moves
     swarm-colsweep --apply    move the cards and close the issues
@@ -58,6 +65,7 @@ import contextlib
 import fcntl
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from . import board
@@ -71,6 +79,7 @@ HOLD_ISSUE_COLS = (board.BLOCKED,)  # an open issue here was put on hold: Triage
 NO_TICKET_COLS = PR_FLOW_COLS + (board.DONE,) + HOLD_ISSUE_COLS + (board.NEEDS_INPUT,)
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
 PLATFORM = board.PLATFORM_REPO
+NO_STATUS = 'open-issue-no-status'  # tangentswarm #1018
 
 _CONTENT = """content{__typename
    ...on Issue{number state stateReason url repository{nameWithOwner} labels(first:20){nodes{name}}
@@ -79,14 +88,15 @@ _CONTENT = """content{__typename
    ...on PullRequest{number state merged isDraft baseRefName url repository{nameWithOwner} labels(first:20){nodes{name}}}}"""
 _STATUS = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id %s %s}}}}}""" % (_STATUS, _CONTENT)
-ITEM_Q = """query($id:ID!){node(id:$id){...on ProjectV2Item{id %s %s}}}""" % (_STATUS, _CONTENT)
+ items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id createdAt %s %s}}}}}""" % (_STATUS, _CONTENT)
+ITEM_Q = """query($id:ID!){node(id:$id){...on ProjectV2Item{id createdAt %s %s}}}""" % (_STATUS, _CONTENT)
 
 
 def card_of(it, b):
     """The card dict of a project item node of board b, or None (no content, a draft item, or
     a repo the board does not run): {board, item, repo, n, kind, col, state, reason, merged,
-    draft, base (a PR's base branch), main (the repo's base branch, board.base_for), url,
+    added (when the card came on the board, ISO text or None), draft,
+    base (a PR's base branch), main (the repo's base branch, board.base_for), url,
     labels (the label names),
     prs: [(number, state, merged, base)] (an issue's closing PRs in its repo), prs_partial
     (True when the closing PR list has more pages than were read)}."""
@@ -99,7 +109,7 @@ def card_of(it, b):
     prs = [(int(p['number']), p.get('state'), bool(p.get('merged')), p.get('baseRefName'))
            for p in refs.get('nodes') or []
            if (p.get('repository') or {}).get('nameWithOwner') == repo and p.get('number') is not None]
-    return dict(board=b.number, item=it.get('id'), repo=repo, n=int(c['number']),
+    return dict(board=b.number, item=it.get('id'), added=it.get('createdAt'), repo=repo, n=int(c['number']),
                 kind='issue' if kind == 'Issue' else 'pr', col=board.column(it.get('fieldValueByName')),
                 state=c.get('state'), reason=c.get('stateReason'), merged=bool(c.get('merged')),
                 draft=bool(c.get('isDraft')), base=c.get('baseRefName'), main=b.base_for(repo),
@@ -147,8 +157,12 @@ def decide(c):
     (as watchdog.done_target: In Progress), and a rule that needs an issue's closing PRs
     never acts on a list that was cut short."""
     col, n = c['col'], c['n']
-    if col is None or col == board.NEEDS_INPUT:
-        return None  # no Status: the sanity check reports it; Needs Input holds both kinds
+    if col is None:
+        if c['kind'] == 'issue' and c['state'] == 'OPEN':  # tangentswarm #1018
+            return NO_STATUS, 'move', board.TRIAGE, f"open issue #{n} has an empty Status"
+        return None  # a PR or a closed issue: the sanity check reports it
+    if col == board.NEEDS_INPUT:
+        return None  # it holds both kinds
     if c['kind'] == 'issue':
         if c['state'] != 'OPEN':
             if col == board.DONE:
@@ -251,17 +265,28 @@ def hold_test(now=None):
     return held
 
 
+def too_new(c, now=None):
+    """True for a card with an empty Status that came on the board less than
+    webhook.NEW_ISSUE_GRACE s ago: its filer can still set the Status (tangentswarm #502)."""
+    from . import webhook
+    if c['col'] is not None or not c.get('added'):
+        return False
+    at = datetime.fromisoformat(c['added'].replace('Z', '+00:00')).timestamp()
+    return (time.time() if now is None else now) - at < webhook.NEW_ISSUE_GRACE
+
+
 def lock_path():
     from . import alerts
     return Path(alerts.STATE).with_name('colsweep.lock')  # read at call time: tests move STATE
 
 
 @contextlib.contextmanager
-def _locked(path=None):
+def _locked(path=None, wait=True):
+    """The pass lock. wait False: BlockingIOError at once when another pass has it."""
     path = path or lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'a') as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+        fcntl.flock(lk, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             yield
         finally:
@@ -270,7 +295,8 @@ def _locked(path=None):
 
 def default_move(g, sh=None):
     def move(c, to, b):
-        board.move_card(g, c['item'], to, sh, n=c['n'], b=b, repo=c['repo'], kind=c['kind'], frm=c['col'])
+        board.move_card(g, c['item'], to, sh, n=c['n'], b=b, repo=c['repo'], kind=c['kind'], frm=c['col'],
+                        **({'no_status': True} if c['col'] is None else {}))
     return move
 
 
@@ -289,14 +315,14 @@ def act(gql, c, b, d, apply, move, close, record):
     name = f"{c['repo']}#{c['n']}"
     if action == 'skip':
         return f"{name} ({rule}): {why}"
-    what = f"close {name}" if action == 'close' else f"move {name} {c['col']} -> {to}"
+    what = f"close {name}" if action == 'close' else f"move {name} {c['col'] or '(no Status)'} -> {to}"
     if action == 'move' and not b.option.get(to):
         return f"{name} ({rule}): {why}; Project {b.number} has no {to} column: left alone"
     if not apply:
         return f"would {what} ({rule}): {why}"
     fresh = read_card(gql, c['item'], b)  # AGENTS.md class 1: the card can move between the read and now
     if not fresh or fresh['col'] != c['col'] or fresh['state'] != c['state'] or decide(fresh) != d:
-        now = 'gone' if not fresh else f"now in {fresh['col']} ({str(fresh['state']).lower()})"
+        now = 'gone' if not fresh else f"now in {fresh['col'] or 'no column'} ({str(fresh['state']).lower()})"
         return f"{name} ({rule}): changed since the read ({now}): skipped; the next pass looks again"
     try:
         if action == 'close':
@@ -316,7 +342,7 @@ def act(gql, c, b, d, apply, move, close, record):
             move(fresh, to, b)
     except Exception as e:  # nothing is recorded: the next pass tries again
         return f"{name} ({rule}): {what} failed: {type(e).__name__}: {str(e)[:200]}"
-    done = f"closed {name}" if action == 'close' else f"moved {name} {c['col']} -> {to}"
+    done = f"closed {name}" if action == 'close' else f"moved {name} {c['col'] or '(no Status)'} -> {to}"
     record(f"{done} ({rule}): {why}", c)
     return f"{done} ({rule}): {why}"
 
@@ -351,11 +377,41 @@ def run(gql, apply=False, boards=None, held=None, move=None, close=None, record=
                 d = decide(c)
                 if not d:
                     continue
-                if held(c):
-                    lines.append(f"{c['repo']}#{c['n']} ({d[0]}): {d[3]}; a launch is in flight: left alone")
-                    continue
-                lines.append(act(gql, c, b, d, apply, move, close, record))
+                lines.append(_one(gql, c, b, d, apply, held, move, close, record))
         return lines or ['every card is in a valid column']
+
+
+def _one(gql, c, b, d, apply, held, move, close, record):
+    """act() on card c, unless it must wait. Returns the line to log."""
+    if held(c):
+        return f"{c['repo']}#{c['n']} ({d[0]}): {d[3]}; a launch is in flight: left alone"
+    if too_new(c):
+        return f"{c['repo']}#{c['n']} ({d[0]}): {d[3]}; the card is new: the next pass looks again"
+    return act(gql, c, b, d, apply, move, close, record)
+
+
+def repair_empty(gql, items, b, held=None, move=None, record=None, g=None, sh=None, lock=None):
+    """tangentswarm #1018: the open-issue-no-status rule on the project items (ids) of board b
+    that a board sync found with an empty Status. Each card is read now: one that has a Status
+    by now is left alone. Returns the lines to log, or None when another pass has the lock
+    (nothing was looked at: try again)."""
+    if b.manager or not items:
+        return []
+    move = move or default_move(g if g is not None else {'gql': gql}, sh)
+    try:
+        with _locked(lock, wait=False):
+            held, lines = held or hold_test(), []
+            for item in items:
+                try:
+                    c = read_card(gql, item, b)
+                    d = decide(c) if c else None
+                    if d and d[0] == NO_STATUS:
+                        lines.append(_one(gql, c, b, d, True, held, move, None, record or _record))
+                except Exception as e:  # one bad read does not stop the other cards
+                    lines.append(f"{item} ({NO_STATUS}): {type(e).__name__}: {str(e)[:160]}")
+            return lines
+    except BlockingIOError:
+        return None
 
 
 def main(argv=None):

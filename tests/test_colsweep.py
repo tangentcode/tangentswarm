@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from tangentswarm import board, colsweep
+from tangentswarm import board, cardmove, colsweep
 
 TS = 'tangentcode/tangentswarm'
 METH = 'tangentcode/methodology'
@@ -22,7 +22,7 @@ def issue(n, col, state='OPEN', reason=None, prs=(), repo=TS, partial=False):
 
 
 def pr(n, col, state='OPEN', draft=False, repo=TS, base='main'):
-    return {'id': f'P-{repo}-{n}', 'fieldValueByName': {'name': col, 'optionId': B.option[col]},
+    return {'id': f'P-{repo}-{n}', 'fieldValueByName': {'name': col, 'optionId': B.option[col]} if col else None,
             'content': {'__typename': 'PullRequest', 'number': n, 'state': state, 'merged': state == 'MERGED',
                         'isDraft': draft, 'baseRefName': base, 'url': f'https://github.com/{repo}/pull/{n}',
                         'repository': {'nameWithOwner': repo}}}
@@ -179,10 +179,64 @@ def test_a_pr_in_an_issue_column_goes_to_its_pr_column(col, lock):
 
 def test_valid_cards_are_left_alone(lock):
     f = Fake([issue(1, board.TRIAGE), issue(2, board.ACTIVE, prs=[(3, 'OPEN')]), issue(4, board.NEEDS_INPUT),
-              issue(8, None), pr(3, board.IN_PROGRESS, draft=True), pr(5, board.NEEDS_INPUT), pr(6, board.DONE,
+              issue(8, None, state='CLOSED', reason='COMPLETED'), pr(9, None), pr(3, board.IN_PROGRESS, draft=True), pr(5, board.NEEDS_INPUT), pr(6, board.DONE,
                                                                                                 state='MERGED'),
               pr(7, board.BLOCKED, draft=True)])
     assert f.run(tmp=lock) == ['every card is in a valid column'] and f.moves == []
+
+
+def test_an_open_issue_with_an_empty_status_goes_to_triage(lock):
+    """tangentswarm #1018: platform #1505 to #1515 sat on the board with no Status."""
+    f = Fake([issue(1505, None), issue(1515, None, prs=[(9, 'OPEN')])])
+    lines = f.run(tmp=lock)
+    assert f.moves == [(TS, 1505, None, board.TRIAGE), (TS, 1515, None, board.TRIAGE)]
+    assert len(f.records) == 2 and f'moved {TS}#1505 (no Status) -> Triage' in lines[0]
+
+
+def test_an_empty_status_set_between_the_read_and_the_move_is_kept(lock):
+    f = Fake([issue(8, None)])
+    f.before_reread = lambda fk: fk.set_col(f'I-{TS}-8', board.BACKLOG)
+    lines = f.run(tmp=lock)
+    assert f.moves == [] and f.records == [] and 'changed since the read' in lines[0]
+
+
+@pytest.mark.parametrize('age, moves', [(-1, 0), (1, 1)], ids=['inside the grace', 'after the grace'])
+def test_a_new_card_with_an_empty_status_waits_for_its_filer(age, moves, lock, monkeypatch):
+    """tangentswarm #502: the filer adds the card and sets its Status in two calls."""
+    from datetime import datetime, timezone
+    from tangentswarm import webhook
+    monkeypatch.setattr(webhook, 'NEW_ISSUE_GRACE', 600)
+    now = 1_800_000_000
+    monkeypatch.setattr(colsweep.time, 'time', lambda: now)
+    at = datetime.fromtimestamp(now - webhook.NEW_ISSUE_GRACE - age, timezone.utc)
+    f = Fake([dict(issue(8, None), createdAt=at.strftime('%Y-%m-%dT%H:%M:%SZ'))])
+    lines = f.run(tmp=lock)
+    assert len(f.moves) == moves and ('the card is new' in lines[0]) == (not moves)
+
+
+def test_a_launch_in_flight_or_a_board_with_no_triage_leaves_an_empty_status(lock):
+    f = Fake([issue(8, None)])
+    assert 'a launch is in flight' in f.run(held=lambda c: True, tmp=lock)[0] and f.moves == []
+    b = board.Board(6, 'P6', 'SF', {k: v for k, v in B.option.items() if k != board.TRIAGE}, [TS], False)
+    f = Fake([issue(8, None)], b=b)
+    assert 'has no Triage column' in f.run(tmp=lock)[0] and f.moves == []
+
+
+def test_a_rate_limited_move_never_overwrites_a_status_set_during_the_first_try(monkeypatch):
+    """tangentswarm #1018: the filer's Status lands while the first try fails on a rate limit."""
+    status, tries = [None], []
+
+    def limited(*a, **kw):
+        tries.append(1)
+        status[0] = board.BACKLOG
+        raise RuntimeError('API rate limit exceeded for user ID 1')
+    monkeypatch.setattr(board, '_move', limited)
+    monkeypatch.setattr(board, 'item_column', lambda *a, **kw: status[0])
+    monkeypatch.setattr(board, 'MOVE_SLEEP', [lambda s: None])
+    c = colsweep.card_of(issue(8, None), B)
+    with pytest.raises(cardmove.Changed):
+        colsweep.default_move({})(c, board.TRIAGE, B)
+    assert len(tries) == 1
 
 
 # -- the self-check classes (AGENTS.md) -----------------------------------------------------

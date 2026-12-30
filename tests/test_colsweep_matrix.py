@@ -3,9 +3,10 @@ One row per reachable cell: the card (kind, state, closing PRs, merge base) x ev
 column, then the board axis (Project 4 with staging, Project 6, a manager board) and the
 "the card changed between the read and the action" axis. The expected outcome of each row is
 written out from the issue text, not computed by colsweep. No network."""
+import boardfake
 import pytest
 
-from tangentswarm import board, colsweep
+from tangentswarm import board, boardcache, colsweep, promoted as P
 
 from test_colsweep import B, TS, Fake, issue, pr
 
@@ -128,3 +129,106 @@ def test_a_card_that_changed_after_the_read_is_left_for_the_next_pass(node, chan
     f.before_reread = change
     lines = f.run(tmp=tmp_path / 'lock')
     assert _outcome(f) is None and f.records == [] and 'changed since the read' in lines[0]
+
+
+# -- the empty Status axis (tangentswarm #1018) --------------------------------------------
+
+@pytest.mark.parametrize('b, triage', [(B, TRIAGE), (B4, TRIAGE), (BM, None)],
+                         ids=['project 6', 'project 4', 'manager'])
+@pytest.mark.parametrize('card', CARDS)
+@pytest.mark.parametrize('path', ['sweep', 'sync'])
+def test_a_card_with_an_empty_status(path, card, b, triage, tmp_path):
+    """Only an open issue goes to Triage, from the sweep and from a board sync."""
+    f = Fake([CARDS[card](None)], b=b)
+
+    def once():
+        if path == 'sweep':
+            return f.run(tmp=tmp_path / 'lock')
+        return colsweep.repair_empty(f.gql, list(f.nodes), b, held=lambda c: False, move=f.move,
+                                     record=lambda text, c: f.records.append(text), lock=tmp_path / 'lock')
+    once()
+    assert _outcome(f) == (triage if card.startswith('issue open') else None)
+    f.moves.clear()
+    once()  # the same sync or sweep again moves nothing
+    assert f.moves == []
+
+
+@pytest.mark.parametrize('col', board.COLUMNS)
+def test_a_sync_repair_never_moves_a_card_that_has_a_status_by_now(col, tmp_path):
+    """The board read showed an empty Status; the card has one when it is read again."""
+    f = Fake([issue(1, col)])
+    assert colsweep.repair_empty(f.gql, list(f.nodes), B, held=lambda c: False, move=f.move,
+                                 lock=tmp_path / 'lock') == [] and f.moves == []
+
+
+def _platform(n, col, kind='Issue'):
+    node = (issue if kind == 'Issue' else pr)(n, None, repo=boardcache.REPO)
+    if col:
+        node['fieldValueByName'] = {'name': col, 'optionId': board.OPTION[col]}
+    return node
+
+
+@pytest.fixture
+def daemon(monkeypatch):
+    """(promoter, nodes, moves): swarm-promoted on a fake Project 4."""
+    nodes, moves = {}, []
+
+    def gql(q, **v):
+        return {'node': nodes.get(v['id'])} if 'node(id:' in q else boardfake.answer(list(nodes.values()))
+
+    def move(g, item, col, sh=None, **kw):
+        moves.append((kw['n'], kw['frm'], col, kw['no_status']))
+        nodes[item]['fieldValueByName'] = {'name': col, 'optionId': board.OPTION[col]}
+        boardcache.moved(item, col)
+    monkeypatch.setattr(board, 'move_card', move)
+    monkeypatch.setattr(colsweep, 'hold_test', lambda now=None: lambda c: False)
+    return P.Promoter(g={'gql': gql}), nodes, moves
+
+
+@pytest.mark.parametrize('col', [None, *board.COLUMNS])
+def test_the_daemons_board_sync_gives_only_an_empty_status_a_column(col, daemon):
+    p, nodes, moves = daemon
+    for node in (_platform(1505, col), _platform(1600, None, 'PullRequest')):
+        nodes[node['id']] = node
+    p.resync()
+    p.resync()
+    assert moves == ([(1505, None, TRIAGE, True)] if col is None else [])
+
+
+def test_a_dry_daemon_moves_nothing(daemon):
+    p, nodes, moves = daemon
+    node = _platform(1505, None)
+    nodes[node['id']], p.dry = node, True
+    p.resync()
+    assert moves == []
+
+
+def test_a_failed_move_is_tried_again_after_the_next_board_read_only(daemon, monkeypatch):
+    p, nodes, moves = daemon
+    node = _platform(1505, None)
+    nodes[node['id']] = node
+    good, tries = board.move_card, []
+
+    def bad(*a, **kw):
+        tries.append(1)
+        raise RuntimeError('boom')
+    monkeypatch.setattr(board, 'move_card', bad)
+    p.resync()
+    p.resync()
+    assert len(tries) == 1 and moves == []
+    monkeypatch.setattr(board, 'move_card', good)
+    boardcache.invalidate()
+    p.resync()
+    assert moves == [(1505, None, TRIAGE, True)]
+
+
+def test_a_sync_during_a_sweep_waits_for_the_next_check(daemon):
+    """The daemon loop never blocks on the sweep, and it does not count the read as done."""
+    p, nodes, moves = daemon
+    node = _platform(1505, None)
+    nodes[node['id']] = node
+    with colsweep._locked():
+        p.resync()
+    assert moves == []
+    p.resync()
+    assert moves == [(1505, None, TRIAGE, True)]
