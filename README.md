@@ -2728,7 +2728,7 @@ one Claude per worktree. The watchdog runs it at startup, on a board change (a w
 There is no polling of its own. A finding must still be there after 10 minutes. Then each
 pass makes one report for all its new findings (#82): one incident ticket on Project 6 and
 one swarmbot wake. The same finding is not reported again while it stays. Cards in the
-Deferred column of Project 4 are not checked. [docs/sanity-check.md](docs/sanity-check.md) lists every check.
+Deferred column of any board are not checked. [docs/sanity-check.md](docs/sanity-check.md) lists every check.
 
 ```sh
 swarm-sanity            # dry run: every finding, and what --apply would do now

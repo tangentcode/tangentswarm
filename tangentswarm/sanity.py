@@ -53,8 +53,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   blocked-no-link        an open issue with the `blocked` label and no open native "Blocked by"
                          link (tangentswarm #590)
 
-Deferred (#82) is a valid column on Project 4: a holding column for tickets from older
-workflow versions. A card in Deferred is never a finding. A PR in Deferred still counts as
+Deferred (#82, #1012) is a valid hold column on every board: work that the team put off on
+purpose. A card in Deferred is never a finding. A PR in Deferred still counts as
 the PR of its Active issue (active-pr-count), and an issue in Deferred still owns its PR
 (flow-pr-active-count).
 
@@ -111,12 +111,7 @@ PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.BLOCKED)
 DRAFT_COLS = board.DRAFT_COLS
 READY_COLS = (board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW)
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an issue with it may wait in Blocked
-DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
-
-
-def valid_extra(board_no):
-    """Columns that a board has besides board.COLUMNS (#82: Deferred on Project 4)."""
-    return (DEFERRED,) if board_no == board.DEFAULT.number else ()
+DEFERRED = board.DEFERRED  # #82, #1012: a valid hold column of every board (no option id in the config)
 
 RULES = {
     'no-status': 'Each card must have a Status. Never leave the Status empty.',
@@ -425,8 +420,8 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
         if not col:
             add('no-status', 'has an empty Status')
             continue
-        if col in valid_extra(c['board']):
-            continue  # #82: never flag a card in Deferred
+        if col == DEFERRED:
+            continue  # #82, #1012: never flag a card in Deferred
         if col not in board.COLUMNS:
             unknown.setdefault((c['board'], col), []).append(f"{c['repo']}#{c['n']}")
             continue
@@ -514,7 +509,7 @@ def _waits_blocked(card):
 def _owners(cards):
     """The issue keys (board, repo, n) in Active, or in a column that still owns its PR (#82)."""
     return {(c['board'], c['repo'], c['n']) for c in cards if c['kind'] == 'issue'
-            and (c['col'] == board.ACTIVE or c['col'] in valid_extra(c['board']))}
+            and c['col'] in (board.ACTIVE, DEFERRED)}
 
 
 def combined_prs(cards, gql, failed=None):
@@ -558,7 +553,7 @@ def _active_rules(cards, hold_issues, combined=()):
         for i, _ in p['closes']:
             k = (p['board'], p['repo'], i)
             open_by_issue.setdefault(k, []).append(p['n'])
-            if p['col'] in FLOW_COLS + valid_extra(p['board']) or _waits_blocked(p):
+            if p['col'] in FLOW_COLS + (DEFERRED,) or _waits_blocked(p):
                 counted_by_issue.setdefault(k, []).append(p['n'])
             if p['col'] in FLOW_COLS:
                 flow_by_issue.setdefault(k, []).append(p['n'])
