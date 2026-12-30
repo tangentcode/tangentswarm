@@ -34,8 +34,11 @@ from . import board, gqlmeter, localcfg
 
 LABEL_PREFIX = 'agent:'
 DEFAULT = 'claude'
-AGENTS = ('claude', 'muse', 'gemini')  # the agents a label may name; registry.REGISTRY knows how to start each
+AGENTS = ('claude', 'muse', 'gemini', 'codex')  # the agents a label may name; registry.REGISTRY knows how to start each
 LABELS = {f'{LABEL_PREFIX}{a}': a for a in AGENTS}
+CLOUD_LABEL = 'cloud'  # tangentswarm #1030: the worker runs in the cloud of its agent's vendor
+AGENT_FIELD = 'Agent'  # the Project field that names the agent; the agent:<name> labels are the fallback
+CLOUD_AGENTS = ('codex', 'claude')  # the agents that cloudworkers can start in their cloud
 CURSOR = 'cursor'  # the cloud worker of tangentswarm #188: no label picks it, a cloud launch does
 
 REPORT_REPOS = board.REPOS  # tangentswarm #220: every configured board's repos
@@ -45,6 +48,11 @@ RUNTIME_DIR = f'/run/user/{os.getuid()}'  # as swarm_parking.RUNTIME_DIR: system
 
 class UnsupportedAgent(RuntimeError):
     """The issue asks for an agent the swarm cannot run: the launch makes nothing."""
+
+
+class NotSetUp(UnsupportedAgent):
+    """The card asks for a known agent whose route is not set up here (tangentswarm #1030): it stays in
+    Backlog with one comment. It is not a failed launch."""
 
 
 def _name(label):
@@ -66,6 +74,43 @@ def from_labels(labels):
         raise UnsupportedAgent(f"{LABEL_PREFIX}{agent} names no agent the swarm knows; the labels are "
                                + ', '.join(LABELS))
     return agent
+
+
+def route(labels, field=None):
+    """(agent, cloud) that a card asks for (tangentswarm #1030, methodology #456): the Agent field when
+    it is set, else the agent:<name> label, else Claude; cloud is the `cloud` label. Raises
+    UnsupportedAgent for a name the swarm does not know."""
+    labels = list(labels or ())
+    cloud = any(_name(x).strip().lower() == CLOUD_LABEL for x in labels)
+    f = str(field or '').strip().lower()
+    if f and f not in AGENTS:
+        raise UnsupportedAgent(f"the {AGENT_FIELD} field is {field!r}, which names no agent the swarm knows; "
+                               f"the agents are {', '.join(AGENTS)}")
+    return (f or from_labels(labels)), cloud
+
+
+def is_local_default(labels, field=None):
+    """True for a card of the board's default worker, a local Claude. A bad name counts too: its
+    launch then fails with the reason, as before."""
+    try:
+        return route(labels, field) == (DEFAULT, False)
+    except UnsupportedAgent:
+        return True
+
+
+def not_set_up(agent, cloud, b, repo, local=None):
+    """Why the worker that a card of board b asks for cannot start, or None (tangentswarm #1030).
+    local(agent): the problems of a local worker (tests)."""
+    if not cloud:
+        why = [] if agent == DEFAULT else (local or problems)(agent)
+        return f"the local route of {agent} is not set up yet: {'; '.join(why)}" if why else None
+    if agent == 'gemini':
+        return "the cloud agent of Gemini (Jules) shuts down on 2026-12-31, so there is no cloud route for gemini"
+    if agent not in CLOUD_AGENTS:
+        return f"there is no cloud route for {agent}"
+    if not (b and b.cloud_env_for(repo, agent)):
+        return f"the swarm config names no {agent} cloud environment for {repo} (cloud_env of its board)"
+    return None
 
 
 def label_of(agent):
@@ -126,7 +171,7 @@ def refuse(agent, **kw):
     """Raise UnsupportedAgent with every problem of agent; return None when the swarm can run it."""
     why = problems(agent, **kw)
     if why:
-        raise UnsupportedAgent(f"the swarm cannot run {agent} as a worker yet: " + '; '.join(why))
+        raise NotSetUp(f"the swarm cannot run {agent} as a worker yet: " + '; '.join(why))
 
 
 def scoped_argv(agent, window, unique):

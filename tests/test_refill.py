@@ -516,7 +516,7 @@ def test_a_deploy_that_ended_behind_origin_work_is_started_again_once():
 
 EACH_SECOND_PASSES = ('limit_work', 'retry_drafts', 'retry_ready_asks', 'retry_failed_asks', 'retry_tslaunch', 'retry_ready_wakes', 'retry_blocked', 'retry_p6held',
                       'p6_pull', 'retry_prestaging', 'keep_tmux', 'retry_wakes', 'park_idle_workers', 'poll_cursor',
-                      'cleanup_pass')
+                      'poll_cloud', 'cleanup_pass')
 
 
 def test_the_each_second_thread_runs_the_deploy_watch(monkeypatch):

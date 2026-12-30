@@ -321,6 +321,12 @@ checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin
 # ["main"]. The base branch and the repo's default branch are always added. So a branch named
 # work is an ordinary branch on a repo whose list does not have it.
 # protected = { "tangentcode/tangentswarm" = ["main", "release"] }
+# cloud_env (tangentswarm #1030): the cloud environments of a repo, one id per agent. A card with the
+# `cloud` label starts a cloud worker of its agent (the Agent field: codex, or empty for claude)
+# only when its repo has an id here; else it stays in Backlog with one comment. codex: a saved
+# Codex cloud environment (codex exec --cloud --env). claude: a self-hosted environment
+# (ccpool_..., claude -p --environment). Default: none.
+# cloud_env = { "tangentcode/tangentswarm" = { codex = "<environment id>", claude = "ccpool_<id>" } }
 # hold_merge (tangentswarm #356): the repos whose PRs no tool merges (p6merge on a done report
 # or MERGE-READY, and swarm-ready-merge): the merge is refused and the owner bot gets the
 # exception. Michal merges by hand; his merge event still runs the cleanup. true holds every

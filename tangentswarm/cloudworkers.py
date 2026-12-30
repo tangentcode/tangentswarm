@@ -1,0 +1,812 @@
+"""Vendor-cloud workers of the swarm-flow boards: Codex cloud and Claude cloud (tangentswarm #1030).
+
+A card picks its worker with the Project field Agent and the `cloud` label (workeragent.route,
+methodology #456). With `cloud`, the worker runs in the cloud of its vendor. It has no worktree,
+no tmux window and no Claude on this host, so it takes no worker slot and no load gate.
+tslaunch makes the same branch, draft PR, cards and brief as for a local worker; start() here
+takes the place of the tmux start.
+
+  codex    `codex exec --cloud --env <ID> --json -` (the brief is on stdin), in a transient user
+           unit, so a restart of the daemon does not end it. Its first JSON event names the
+           thread; the process ends when the turn ends. So its log is the status of the run.
+           A follow-up is `codex exec resume --cloud --json <thread> -`. The CLI refuses a
+           resume while a turn is active: then the run is alive, and the text stays queued.
+  claude   `claude -p --environment <ID> --ref <branch> --output-format json`. The form
+           `claude --cloud "<brief>"` needs a terminal and a person, so a daemon cannot use it.
+           A follow-up is `claude -p --cloud <session> --output-format json`. No command reads
+           the state of a session, so the PR is read: a draft PR with no change for QUIET s
+           means a quiet worker.
+
+The environment ids are config: cloud_env of the [[boards]] entry, per repo and agent.
+
+State: cloud-workers.json beside the watch state, {"owner/repo#PR": record}, under one lock.
+Each change of one worker also holds that worker's own lock (alerts.once_lock).
+
+  STARTING   the launch was made; its thread id is not known yet
+  RUNNING    a turn runs (codex), or the session works on a draft PR (claude)
+  HANDING    the end of a turn is being handed on (a question, or a done report)
+  LOST       the stream of the run ended with no end of the turn: resumed after a wait
+  FINISHED   idle; it takes a follow-up
+  QUIET      (claude) nothing happened for QUIET s; the owner bot was told; it takes a follow-up
+  UNSURE     (claude) the create call gave no answer: maybe a session runs. Never started again
+             by itself: a second worker on one branch is worse. `drop` ends it.
+  FAILED     it takes nothing more; a new start makes a new worker
+
+    swarm-cloud-workers                      the cloud workers and their state
+    swarm-cloud-workers poll                 one poll pass now
+    swarm-cloud-workers tell REPO#PR TEXT    send a follow-up
+    swarm-cloud-workers drop REPO#PR         forget the worker (its cloud run is not stopped)
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import localcfg
+
+POLL_EVERY = int(os.environ.get('SWARM_CLOUD_POLL', '60'))          # s between two polls
+CLAUDE_EVERY = int(os.environ.get('SWARM_CLOUD_CLAUDE_POLL', '600'))  # s between two PR reads of a worker
+QUIET = int(os.environ.get('SWARM_CLOUD_QUIET', '21600'))           # s with no change on a draft PR
+START_WAIT = int(os.environ.get('SWARM_CLOUD_START_WAIT', '90'))    # s a launch waits for the thread id
+CALL_TIMEOUT = int(os.environ.get('SWARM_CLOUD_CALL_TIMEOUT', '180'))  # s of one claude call
+RUN_MAX = int(os.environ.get('SWARM_CLOUD_RUN_MAX', '86400'))       # s one local stream may live
+RETRY = int(os.environ.get('SWARM_CLOUD_RETRY', '600'))             # s before a lost run is resumed
+MAX_TRIES = int(os.environ.get('SWARM_CLOUD_TRIES', '5'))           # resumes of a lost run in a row
+HANDING_TTL = int(os.environ.get('SWARM_CLOUD_HANDING_TTL', '1800'))  # s before a dead handoff runs again
+
+STARTING, RUNNING, HANDING, LOST = 'STARTING', 'RUNNING', 'HANDING', 'LOST'
+FINISHED, QUIET_S, UNSURE, FAILED = 'FINISHED', 'QUIET', 'UNSURE', 'FAILED'
+LIVE = (STARTING, RUNNING, HANDING, LOST)
+TAKES = LIVE + (FINISHED, QUIET_S)
+ACTIVE_TURN = 'already has an active turn'
+SESSION_RE = re.compile(r'\b((?:session|cse)_[A-Za-z0-9]+)')
+SENT_MAX = 8000  # characters of the last text kept for a resume after a lost stream
+
+
+# -- the record -------------------------------------------------------------------------------
+
+def state_path():
+    from . import alerts
+    return Path(alerts.STATE).parent / 'cloud-workers.json'  # read at call time: tests move STATE
+
+
+def runs_dir():
+    return state_path().with_name('cloud-runs')
+
+
+def key(repo, n):
+    return f"{repo}#{int(str(n).lstrip('#'))}"  # by repo: PR numbers repeat across repos
+
+
+def _rw(fn):
+    """fn(records) under the file lock, then an atomic write. A broken file raises: an empty
+    answer would start a second worker."""
+    import fcntl
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.with_name(p.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        d = records()
+        out = fn(d)
+        tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(d, indent=1, sort_keys=True))
+        os.replace(tmp, p)
+        return out
+
+
+def records():
+    try:
+        d = json.loads(state_path().read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(d, dict):
+        raise ValueError(f"{state_path()} is not a table of cloud workers")
+    return d
+
+
+def record(repo, n):
+    return records().get(key(repo, n))
+
+
+def _update(k, **kw):
+    """Change the record k when it is still there; a value None removes the field."""
+    def fn(d):
+        r = d.get(k)
+        if r is None:
+            return None
+        for f, v in kw.items():
+            if v is None:
+                r.pop(f, None)
+            else:
+                r[f] = v
+        return dict(r)
+    return _rw(fn)
+
+
+def drop(repo, n):
+    r = _rw(lambda d: d.pop(key(repo, n), None))
+    _clean((r or {}).get('base'))
+    return r
+
+
+def _clean(base):
+    """Remove the files of a run that nothing reads any more (they hold a brief)."""
+    for end in ('in', 'jsonl', 'err') if base else ():
+        Path(f'{base}.{end}').unlink(missing_ok=True)
+
+
+def _of(states, repo=None, branch=None, n=None):
+    return [r for r in records().values() if r.get('status') in states
+            and (repo is None or r['repo'] == repo)
+            and (branch is None or r.get('branch') == branch) and (n is None or int(r['pr']) == int(n))]
+
+
+def running(repo, branch=None, n=None):
+    """True when a cloud run works on the PR now."""
+    return bool(_of(LIVE, repo, branch, n))
+
+
+def can_take(repo, branch=None, n=None):
+    """True when the PR has a cloud worker that takes a follow-up (it runs, or can be resumed)."""
+    return bool(_of(TAKES, repo, branch, n))
+
+
+def live_branches():
+    """{(repo, branch)} of the cloud runs that work now."""
+    return {(r['repo'], r['branch']) for r in _of(LIVE)}
+
+
+def worker_branches():
+    """{(repo, branch)} of the workers that count as live for the sanity check: a run that
+    works, and one that ended its turn and can be resumed (as a parked session does)."""
+    return {(r['repo'], r['branch']) for r in _of(LIVE + (FINISHED,))}
+
+
+def _lock(k):
+    from . import alerts
+    return alerts.once_lock(f"cloud-worker:{k}")
+
+
+def _event(action, r, note='', error=None):
+    from . import eventdb
+    try:
+        eventdb.log_event('cloud-worker', source='cloudworkers', action=action, pr=int(r['pr']), repo=r['repo'],
+                          actor=r.get('thread') or r.get('agent'), notes=[note[:600]] if note else (), error=error)
+    except Exception:
+        pass  # the event row is a log only
+
+
+# -- the text a cloud worker gets --------------------------------------------------------------
+
+def _ask(agent):
+    if agent == 'codex':
+        return "end your run with the question as your final message, with NEEDS-INPUT as its first line"
+    return "post the question as a comment on the PR, with NEEDS-INPUT as its first line, then end your turn"
+
+
+def _done(agent):
+    if agent == 'codex':
+        return "push your commits and end your run; the swarm sees that the run ended and hands off the PR"
+    return "push your commits and end your turn"
+
+
+def cloud_text(text, agent):
+    """text (a brief or a relay) for a cloud worker: the lines that name the swarm MCP server, the
+    pane or a file on this host say what a cloud worker does in their place."""
+    from . import runners
+    ask, done = _ask(agent), _done(agent)
+    text = inline_briefs(text)  # first: the lines of the file change too
+    for old, new in (
+            ("report that with evidence through needs_input and stop", f"report that with evidence and stop: {ask}"),
+            ("say so with evidence through the swarm MCP needs_input tool and stop", f"say so with evidence and stop: {ask}"),
+            ("call needs_input instead of continuing", f"do not continue: {ask}"),
+            ("Do not ask questions in the pane. Ask questions only through the swarm MCP needs_input tool.",
+             f"To ask a question, {ask}."),
+            ("Do not ask questions in the pane. Ask only through the swarm MCP needs_input tool.",
+             f"To ask a question, {ask}."),
+            ("Ask only through the swarm MCP needs_input tool.", f"To ask a question, {ask}."),
+            ("report done through the swarm MCP (handoff)", done),
+            ("report through the swarm MCP (handoff)", done),
+            (runners.SLOT_RULE, "Wait until your test run ends, then go on."),
+            (runners.TEST_RULE, "Run only the exact test files you add or change, never the whole suite.")):
+        text = text.replace(old, new)
+    return runners.for_runner(text, runners.CLOUD).replace(runners.CLOUD_DONE, done).replace(runners.CLOUD_ASK, ask)
+
+
+def inline_briefs(text):
+    """A brief file on this host that the text names is added to the text: a cloud worker cannot
+    read it. Only files in the brief directory."""
+    from . import tslaunch
+    base = Path(tslaunch.brief_dir()).resolve()
+    out, seen = text, set()
+    for m in re.findall(r'/[^\s\'"`;,()]+\.md', text):
+        p = Path(m)
+        if m in seen or not p.is_file() or not p.resolve().is_relative_to(base):
+            continue
+        seen.add(m)
+        out += f"\n\n## The file {p.name}\n\n{p.read_text()}"
+    return out
+
+
+def brief(repo, n, pr, branch, text, agent, comments=''):
+    """The brief of a cloud worker: the local brief, with the cloud rules before it."""
+    out = (f"# You are a cloud worker for {repo} PR #{pr}\n\n"
+           f"You run in the {agent.capitalize()} cloud. You have no swarm MCP server and no tmux window. These rules "
+           "come before the brief below.\n\n"
+           f"- Work on the branch `{branch}` only: git fetch origin {branch}, then git checkout {branch}. Push your "
+           f"commits to `{branch}`. The draft PR #{pr} is open already: do not open another one.\n"
+           "- Read AGENTS.md (and CLAUDE.md) in the root of the repo first, when they are there, and follow "
+           "the workflow rules of the repo.\n"
+           f"- When your work is done, {_done(agent)}.\n"
+           f"- When only {localcfg.HUMAN} can decide, {_ask(agent)}. You get the answer as a follow-up.\n"
+           + ("- Do not run `gh pr ready`, and do not post `@codex review` or `MERGE-READY`: the swarm does these "
+              "steps when your run ends.\n" if agent == 'codex' else '') +
+           "- Review findings come to you as follow-ups too. Do not wait or poll for them.\n\n")
+    out += cloud_text(text, agent)
+    if comments:
+        out += f"\n\n## Issue #{n} with its comments at launch\n\n{comments.strip()}\n"
+    return out
+
+
+# -- the commands ------------------------------------------------------------------------------
+
+def binary(agent):
+    from . import registry
+    p = registry.resolve_binary(agent)
+    if not p:
+        raise RuntimeError(f"{agent} is not installed on this host: no cloud worker can be started")
+    return p
+
+
+def codex_argv(env, thread=None):
+    """The codex command of a new thread, or of a follow-up to thread. The text is on stdin. A
+    resume takes no --env: the thread keeps its environment."""
+    if thread:
+        return [binary('codex'), 'exec', 'resume', '--cloud', '--json', thread, '-']
+    return [binary('codex'), 'exec', '--cloud', '--env', env, '--json', '-']
+
+
+def claude_argv(env, branch=None, session=None):
+    if session:
+        return [binary('claude'), '-p', '--cloud', session, '--output-format', 'json']
+    return [binary('claude'), '-p', '--environment', env, '--ref', branch, '--output-format', 'json']
+
+
+def resume_hint(r):
+    if r['agent'] == 'codex':
+        return f"codex exec resume --cloud {r['thread']}"
+    return f"claude -p --cloud {r['thread']} \"<message>\""
+
+
+class Host:
+    """The real processes and GitHub. Tests replace it."""
+
+    def _env(self):
+        return dict(os.environ, XDG_RUNTIME_DIR=f'/run/user/{os.getuid()}')
+
+    def spawn(self, unit, argv, base, cwd):
+        """Run argv in a transient user unit: stdin base.in, stdout base.jsonl, stderr base.err."""
+        cmd = ['systemd-run', '--user', '--quiet', '--collect', '--expand-environment=no', f'--unit={unit}',
+               f'--working-directory={cwd}', f"--setenv=PATH={os.environ.get('PATH', '')}",
+               f'--property=RuntimeMaxSec={RUN_MAX}', f'--property=StandardInput=file:{base}.in',
+               f'--property=StandardOutput=file:{base}.jsonl', f'--property=StandardError=file:{base}.err',
+               '--', *argv]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=self._env())
+        if r.returncode:
+            raise RuntimeError(f"systemd-run {unit}: {(r.stderr or r.stdout).strip()[:300]}")
+
+    def alive(self, unit):
+        r = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', f'{unit}.service'],
+                           capture_output=True, text=True, timeout=30, env=self._env())
+        if r.returncode:  # unknown is not "ended": the next poll reads it again
+            raise RuntimeError(f"systemctl show {unit}: {r.stderr.strip()[:200]}")
+        return r.stdout.strip() in ('active', 'activating', 'deactivating', 'reloading')
+
+    def call(self, argv, text, cwd):
+        """(exit code, stdout, stderr) of one command with text on stdin."""
+        r = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=CALL_TIMEOUT, cwd=cwd)
+        return r.returncode, r.stdout, r.stderr
+
+    def sh(self, argv):
+        from . import tick
+        return (tick.sh(argv, check=True).stdout or '').strip()
+
+    def cwd(self, repo):
+        from . import worktrees
+        worktrees.clone_missing(repo)
+        return str(worktrees.plain_repo(repo.split('/')[1]))
+
+    sleep = staticmethod(time.sleep)
+    now = staticmethod(time.time)
+
+    def ask(self, repo, n, question):
+        """Hand a question on as the local needs_input tool does: a PR comment and the owner bot."""
+        from . import alerts, worker_mcp
+        failed = worker_mcp.p6_log_question(repo, n, question)
+        sent = alerts.tell_owner_bot('needs-input', repo, n, question=question)
+        if not (sent is True or sent == 'already sent'):
+            raise RuntimeError(f"the owner bot was not woken: {sent}")
+        return "question handed on" + (f" (its comment failed: {failed})" if failed else '')
+
+    def done(self, repo, n, head):
+        from . import p6merge
+        res = p6merge.run(repo, n, head, 'done')
+        return 'merged' if res.get('merged') else str(res.get('why') or 'handed off')
+
+    def tell_owner(self, repo, n, head, name, reason):
+        from . import alerts
+        sent = alerts.tell_owner_bot('exception', repo, n, head=head, key=f"cloud-worker:{name}", reason=reason)
+        if not (sent is True or sent == 'already sent'):
+            raise RuntimeError(f"the owner bot was not woken: {sent}")
+
+
+def pull(host, repo, n):
+    """{state, draft, head, updated} of PR repo#n now."""
+    d = json.loads(host.sh(['gh', 'api', f'repos/{repo}/pulls/{int(n)}', '--jq',
+                            '{state,draft,head:.head.sha,updated:.updated_at}']))
+    if len(d.get('head') or '') != 40:
+        raise RuntimeError(f"no head read for {repo}#{n}")
+    return d
+
+
+# -- one codex run -----------------------------------------------------------------------------
+
+def _read(path):
+    try:
+        return Path(path).read_text(errors='replace')
+    except OSError:
+        return ''
+
+
+def read_run(base):
+    """{thread, message, end, error} of a codex run from its log. end: 'completed', 'failed' or
+    None. A line that is cut or not JSON is skipped."""
+    out = dict(thread=None, message='', end=None, error='')
+    for line in _read(f'{base}.jsonl').splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        t, item = e.get('type'), e.get('item') or {}
+        if t == 'thread.started':
+            out['thread'] = e.get('thread_id')
+        elif t == 'item.completed' and item.get('type') == 'agent_message':
+            out['message'] = item.get('text') or ''
+        elif t == 'turn.completed':
+            out['end'] = 'completed'
+        elif t == 'turn.failed':
+            out.update(end='failed', error=str((e.get('error') or {}).get('message') or 'the turn failed'))
+        elif t == 'error':
+            out['error'] = str(e.get('message') or '')
+    out['error'] = (out['error'] or _read(f'{base}.err').strip())[-600:]
+    return out
+
+
+def _spawn(host, r, text, thread=None):
+    """Start one codex run. Returns the fields of the record that name it."""
+    name = re.sub(r'[^A-Za-z0-9]+', '-', key(r['repo'], r['pr']))
+    unit = f"swarm-cloud-{name}-{time.time_ns()}"
+    base = runs_dir() / unit
+    base.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    Path(f'{base}.in').write_text(text)
+    try:
+        host.spawn(unit, codex_argv(r.get('env'), thread), str(base), host.cwd(r['repo']))
+    except subprocess.TimeoutExpired:
+        pass  # the unit can run: the poll reads its log and its state
+    return dict(unit=unit, base=str(base), run_at=host.now())
+
+
+# -- start -------------------------------------------------------------------------------------
+
+def start(repo, pr, branch, issue, agent, env, text, host=None):
+    """Start the cloud worker of PR repo#pr. Returns the record. One that runs or can be resumed is
+    returned as it is ('already'). Raises when nothing runs; the record is then gone, so the next
+    try starts again. The claim is in the file before the launch, so no second start goes out."""
+    host = host or Host()
+    k = key(repo, pr)
+    with _lock(k):
+        old = record(repo, pr)
+        if old and old['status'] == UNSURE:
+            raise RuntimeError(f"an earlier start of the {old['agent']} cloud worker of {k} gave no answer, so a "
+                               f"session may run: look at it, then run `swarm-cloud-workers drop {k}`")
+        if old and old['status'] in TAKES:
+            return dict(old, already=True)
+        r = dict(repo=repo, pr=int(pr), branch=branch, issue=int(issue) if issue else None, agent=agent, env=env,
+                 status=STARTING, at=host.now(), start_head=pull(host, repo, pr)['head'], sent=text[-SENT_MAX:])
+        _rw(lambda d: d.__setitem__(k, r))
+        try:
+            got = _start_codex(host, r, text) if agent == 'codex' else _start_claude(host, r, text)
+        except _Unsure as e:
+            _update(k, status=UNSURE, last=str(e)[:300])
+            raise RuntimeError(str(e)) from None
+        except BaseException:
+            drop(repo, pr)
+            raise
+        r = _update(k, **got)
+        _event('started', r)
+        from . import workeragent
+        workeragent.log_start(pr, repo, f'{agent}-cloud', source='cloudworkers')
+        _post_thread(host, k)
+        return record(repo, pr) or r
+
+
+class _Unsure(RuntimeError):
+    pass
+
+
+def _start_codex(host, r, text):
+    got = _spawn(host, r, text)
+    _update(key(r['repo'], r['pr']), **got)  # a crash after this leaves a run that the poll finds
+    end = host.now() + START_WAIT
+    while True:
+        try:
+            alive = host.alive(got['unit'])  # before the log: a run that ended has its whole log
+        except Exception:
+            alive = True
+        run = read_run(got['base'])
+        if run['thread']:
+            return dict(got, thread=run['thread'], status=RUNNING)
+        if not alive:
+            raise RuntimeError(f"codex exec --cloud started no thread: {run['error'] or 'no output'}")
+        if host.now() >= end:
+            return got  # STARTING: the poll reads the thread id when it comes
+        host.sleep(2)
+
+
+def _claude_call(host, repo, argv, text):
+    """The JSON answer of one claude call. Raises when it says no."""
+    rc, out, err = host.call(argv, text, host.cwd(repo))
+    d = {}
+    for line in (out or '').splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+    if rc or not isinstance(d, dict) or not d.get('ok'):
+        why = (d.get('error') if isinstance(d, dict) else '') or (err or out or '').strip()
+        raise RuntimeError(f"claude cloud: {str(why)[-300:] or f'exit code {rc}'}")
+    return d
+
+
+def _start_claude(host, r, text):
+    try:
+        d = _claude_call(host, r['repo'], claude_argv(r['env'], r['branch']), text)
+    except subprocess.TimeoutExpired:
+        raise _Unsure(f"claude gave no answer in {CALL_TIMEOUT} s: a cloud session may run") from None
+    m = SESSION_RE.search(str(d.get('session_id') or d.get('url') or ''))
+    if not m:
+        raise _Unsure(f"claude made a cloud session but named no id: {str(d)[:200]}")
+    return dict(thread=m.group(1), url=d.get('url') or None, status=RUNNING, seen_at=host.now())
+
+
+def _post_thread(host, k):
+    """The thread id on the issue (the PR, with no issue), once. A failed post is tried again by
+    the poll: the start itself is good."""
+    from . import ghretry
+    from .webhook import NOTE_MARK
+    r = records().get(k) or {}
+    if not r.get('thread') or r.get('posted'):
+        return None
+    word = 'Thread' if r['agent'] == 'codex' else 'Session'
+    body = (f"Started a {r['agent'].capitalize()} cloud worker on branch `{r['branch']}` (PR #{r['pr']}).\n\n"
+            f"{word} id: `{r['thread']}`" + (f" ({r['url']})" if r.get('url') else '') + "\n"
+            f"Resume it with `{resume_hint(r)}`. Do not start a local worker on this issue.\n\n{NOTE_MARK}")
+    try:
+        ghretry.comment(host.sh, r['repo'], r.get('issue') or r['pr'], body)
+    except Exception as e:
+        _event('post-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
+        return None
+    return _update(k, posted=True)
+
+
+# -- a follow-up -------------------------------------------------------------------------------
+
+def tell(repo, n, text, host=None):
+    """(ok, note): send text to the cloud worker of PR repo#n. ok is True also when the text is
+    queued (a turn runs, or the send failed): the poll sends it. False when no worker takes it."""
+    host = host or Host()
+    k = key(repo, n)
+    with _lock(k):
+        r = record(repo, n)
+        if not r or r['status'] not in TAKES:
+            return False, f"{k}: no cloud worker takes a follow-up" + (f" (it is {r['status']})" if r else '')
+        text = cloud_text(text, r['agent'])
+
+        def add(d):
+            q = d[k].setdefault('pending', [])
+            if text not in q:  # the same relay twice (a repeated event) is one text
+                q.append(text)
+        _rw(add)
+        return True, _flush(host, k)
+
+
+def _flush(host, k):
+    """Send the queued texts of worker k when it can take them now. Under its lock. A text leaves the
+    queue only when its send went out."""
+    r = records().get(k) or {}
+    q = list(r.get('pending') or [])
+    if not q:
+        return f"{k}: nothing to send"
+    if r['agent'] == 'codex':
+        if r['status'] not in (FINISHED,):
+            return f"{k}: queued; its codex cloud run gets it when the turn ends"
+        return _resume(host, k, '\n\n'.join(q), pending=q)
+    for t in q:
+        try:
+            _claude_call(host, r['repo'], claude_argv(None, session=r['thread']), t)
+        except Exception as e:
+            _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
+            return f"{k}: not sent ({type(e).__name__}: {str(e)[:160]}); it is queued and the poll sends it"
+
+        def sent(d, t=t):
+            d[k]['pending'] = [x for x in d[k].get('pending') or [] if x != t]
+            d[k].update(status=RUNNING, seen_at=host.now())
+        _rw(sent)
+    _event('told', r, note=q[-1])
+    return f"{k}: follow-up sent to its claude cloud session {r['thread']}"
+
+
+def _resume(host, k, text, pending=()):
+    """Start a codex turn on the thread of k. The texts leave the queue; they are kept in 'sending'
+    until the run shows its thread, so a refused resume puts them back."""
+    r = records()[k]
+    try:
+        got = _spawn(host, r, text, thread=r['thread'])
+    except Exception as e:
+        _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
+        return f"{k}: not sent ({type(e).__name__}: {str(e)[:160]}); it is queued and the poll sends it"
+
+    def fn(d):
+        d[k]['pending'] = [x for x in d[k].get('pending') or [] if x not in pending]
+        d[k].update(got, status=RUNNING, sending=list(pending), sent=text[-SENT_MAX:])
+    _rw(fn)
+    _clean(r.get('base'))
+    _event('told', r, note=text)
+    return f"{k}: follow-up sent to its codex cloud thread {r['thread']}"
+
+
+# -- the poll ----------------------------------------------------------------------------------
+
+def poll(host=None, out=None):
+    """One pass over the cloud workers. Returns the notes. One worker that fails never stops the
+    others; the next pass tries it again."""
+    host = host or Host()
+    notes = []
+    for k, r in sorted(records().items()):
+        if r.get('status') not in TAKES:
+            continue
+        try:
+            note = (_poll_codex if r['agent'] == 'codex' else _poll_claude)(host, k)
+        except Exception as e:
+            note = f"{k}: the poll failed: {type(e).__name__}: {str(e)[:200]}"
+        if note:
+            notes.append(note)
+            (out or (lambda line: None))(note)
+    return notes
+
+
+def _poll_codex(host, k):
+    with _lock(k):
+        r = records().get(k)
+        if not r or r['status'] not in TAKES:
+            return None
+        now = host.now()
+        if r['status'] == HANDING and now - float(r.get('handing_at') or 0) <= HANDING_TTL:
+            return None
+        if r['status'] == FINISHED:
+            _post_thread(host, k)
+            return _flush(host, k) if r.get('pending') else _prune(host, k, r)
+        if r['status'] == LOST:
+            if now < float(r.get('retry_at') or 0):
+                return None
+            if pull(host, r['repo'], r['pr'])['state'] != 'open':  # read right before the resume
+                drop(r['repo'], r['pr'])
+                return f"{k}: the PR is closed: its cloud worker is forgotten"
+            q = list(r.get('pending') or [])
+            text = ("The connection between the swarm and your run ended before your turn did. Go on with your work "
+                    "from where you stopped. When it is done already, end your run again with the same final "
+                    f"message. This was the last text to you:\n\n{r.get('sent') or ''}")
+            return _resume(host, k, '\n\n'.join([text, *q]), pending=q)
+        if not r.get('base'):  # a start that died between the claim and the launch
+            drop(r['repo'], r['pr'])
+            return f"{k}: its start died before the launch: the record is dropped"
+        alive = host.alive(r['unit'])  # before the log: a run that ended has its whole log
+        run = read_run(r['base'])
+        if run['thread'] and (r['status'] == STARTING or r.get('sending')):
+            r = _update(k, thread=r.get('thread') or run['thread'], status=RUNNING, sending=None)
+        _post_thread(host, k)
+        if run['end'] != 'completed':
+            return None if alive and not run['end'] else _lost(host, k, r, run)
+        r = _update(k, status=HANDING, handing_at=now)
+    # outside the lock: the handoff can relay to this worker (the text is then queued)
+    try:
+        note, state = _finish(host, r, run['message'])
+    except Exception as e:
+        with _lock(k):
+            _update(k, status=RUNNING, handing_at=None)  # the next pass reads the same log again
+        return f"{k}: the end of its run was not handed on: {type(e).__name__}: {str(e)[:200]}"
+    with _lock(k):
+        if state == 'gone':
+            drop(r['repo'], r['pr'])
+        else:
+            _update(k, status=FINISHED, handing_at=None, tries=None, checked=now, last=note[:300])
+            note += '; ' + _flush(host, k) if (records().get(k) or {}).get('pending') else ''
+    _event('finished', r, note)
+    return note
+
+
+def _finish(host, r, message):
+    """(note, state) of a codex turn that ended: its question is handed on, or its head is done."""
+    from .cursor_workers import question_of
+    k = key(r['repo'], r['pr'])
+    pr = pull(host, r['repo'], r['pr'])
+    if pr['state'] != 'open':
+        return f"{k}: the PR is closed: its cloud worker is done", 'gone'
+    q = question_of(message)
+    if q:
+        return f"{k}: the cloud worker asks: {host.ask(r['repo'], r['pr'], q)}", None
+    if pr['head'] == r.get('start_head'):
+        host.tell_owner(r['repo'], r['pr'], pr['head'], f"no-commit:{r.get('unit')}",
+                        f"the codex cloud worker of {k} ended its run with no commit on {r['branch']}. "
+                        f"Its last message: {message[:600] or '(none)'}")
+        return f"{k}: the cloud run ended with no commit: the owner bot was told", None
+    return f"{k}: the cloud run ended at {pr['head'][:8]}: {host.done(r['repo'], r['pr'], pr['head'])}", None
+
+
+def _lost(host, k, r, run):
+    """The run ended with no completed turn. Under the lock of k."""
+    now, back = host.now(), list(r.get('sending') or [])
+    if back:  # the resume was refused before the thread took it: the texts go back, first in line
+        r = _update(k, pending=back + [x for x in r.get('pending') or [] if x not in back], sending=None)
+    if ACTIVE_TURN in run['error']:  # the thread works: this is the status of the run, not a fail
+        _update(k, status=LOST, retry_at=now + RETRY)
+        return f"{k}: its cloud thread still works on a turn; the follow-up waits"
+    tries = int(r.get('tries') or 0) + 1
+    why = run['error'] or 'its stream ended with no reason'
+    if r.get('thread') and tries < MAX_TRIES:
+        _update(k, status=LOST, tries=tries, retry_at=now + RETRY, last=why[:300])
+        return f"{k}: its cloud run stopped ({why[:200]}); resumed after {RETRY} s ({tries} of {MAX_TRIES})"
+    host.tell_owner(r['repo'], r['pr'], pull(host, r['repo'], r['pr'])['head'], f"failed:{r.get('unit')}",
+                    f"the codex cloud worker of {k} failed and is not resumed again: {why[:600]}")
+    _update(k, status=FAILED, tries=tries, last=why[:300])
+    _event('failed', r, error=why[:300])
+    return f"{k}: its cloud run failed: {why[:200]}: the owner bot was told"
+
+
+def _prune(host, k, r, every=6 * 3600):
+    """Forget an idle worker whose PR is merged or closed (one read each `every` s)."""
+    if host.now() - float(r.get('checked') or 0) < every:
+        return None
+    if pull(host, r['repo'], r['pr'])['state'] != 'open':
+        drop(r['repo'], r['pr'])
+        return f"{k}: the PR is closed: its cloud worker is forgotten"
+    _update(k, checked=host.now())
+    return None
+
+
+def _poll_claude(host, k):
+    with _lock(k):
+        r = records().get(k)
+        if not r or r['status'] not in TAKES:
+            return None
+        now = host.now()
+        if r['status'] == STARTING:  # the start died between the claim and the answer
+            if now - float(r.get('at') or 0) > 2 * CALL_TIMEOUT:
+                _update(k, status=UNSURE, last='the start died before its answer')
+            return None
+        _post_thread(host, k)
+        sent = _flush(host, k) if r.get('pending') else None
+        if now - float(r.get('checked') or 0) < CLAUDE_EVERY:
+            return sent
+        pr = pull(host, r['repo'], r['pr'])
+        if pr['state'] != 'open':
+            drop(r['repo'], r['pr'])
+            return f"{k}: the PR is closed: its cloud worker is forgotten"
+        note = sent
+        if pr['updated'] != r.get('updated'):
+            asked = _questions(host, k, r)
+            note = asked or note
+            r = _update(k, updated=pr['updated'], seen_at=now)
+        r = _update(k, checked=now)
+        if not pr['draft']:  # it marked the PR ready: its turn is over
+            _update(k, status=FINISHED)
+        elif r['status'] in (RUNNING, FINISHED) and now - float(r.get('seen_at') or r['at']) > QUIET:
+            host.tell_owner(r['repo'], r['pr'], pr['head'], f"quiet:{r['thread']}",
+                            f"the claude cloud worker of {k} (session {r['thread']}) changed nothing on its draft PR "
+                            f"for {QUIET // 3600} h. Look at the session.")
+            _update(k, status=QUIET_S)
+            note = f"{k}: its claude cloud session is quiet: the owner bot was told"
+        elif r['status'] == FINISHED or (r['status'] == QUIET_S and r.get('seen_at') == now):
+            _update(k, status=RUNNING)  # a draft again (rework), or it moved again
+        return note
+
+
+def _questions(host, k, r):
+    """Hand on each new NEEDS-INPUT comment of a member on the PR. The id is marked after each
+    hand-on, so a failed one is tried again and none goes twice."""
+    from .cursor_workers import question_of
+    since = datetime.fromtimestamp(float(r['at']), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    out = host.sh(['gh', 'api', '--paginate', f"repos/{r['repo']}/issues/{r['pr']}/comments?since={since}&per_page=100",
+                   '--jq', '.[] | {id,body,by:.author_association}'])
+    asked = 0
+    for line in out.splitlines():
+        c = json.loads(line)
+        first = (c.get('body') or '').lstrip().split('\n', 1)[0]
+        if int(c['id']) <= int(r.get('question') or 0) or c.get('by') not in ('OWNER', 'MEMBER', 'COLLABORATOR') \
+                or 'NEEDS-INPUT' not in first:
+            continue
+        q = question_of(c['body'])
+        if q:
+            host.ask(r['repo'], r['pr'], q)
+            asked += 1
+        r = _update(k, question=int(c['id']))
+    return f"{k}: the cloud worker asked {asked} question(s)" if asked else None
+
+
+# -- a card whose route is not set up ------------------------------------------------------------
+
+def _told_key(repo, n, agent, cloud):
+    return f"no-agent-route:{repo}#{int(n)}:{agent}{':cloud' if cloud else ''}"
+
+
+def told_waiting(repo, n, agent, cloud):
+    from . import alerts
+    return alerts.done_now(alerts.state(), _told_key(repo, n, agent, cloud))
+
+
+def tell_waiting(repo, n, agent, cloud, why, sh=None):
+    """One comment on issue repo#n: its worker cannot start yet, and it stays in Backlog
+    (methodology #456, point 5). Once per card and route; marked only after the post."""
+    from . import alerts, ghretry
+    from .webhook import NOTE_MARK
+    once = _told_key(repo, n, agent, cloud)
+    with alerts.once_lock(once):
+        st = alerts.state()
+        if alerts.done_now(st, once):
+            return False
+        ghretry.comment(sh or Host().sh, repo, n,
+                        f"This card asks for a {agent.capitalize()} worker{' in the cloud' if cloud else ''}, but {why}. "
+                        "It stays in Backlog, and no other worker starts on it. It starts when the route is set "
+                        f"up, or when the Agent field or the `cloud` label changes.\n\n{NOTE_MARK}")
+        st.mark(once)
+        return True
+
+
+# -- CLI ---------------------------------------------------------------------------------------
+
+def main(argv=None, out=print):
+    ap = argparse.ArgumentParser(prog='swarm-cloud-workers', description='Codex cloud and Claude cloud workers.')
+    ap.add_argument('cmd', nargs='?', default='list', choices=('list', 'poll', 'tell', 'drop'))
+    ap.add_argument('pr', nargs='?', help='owner/repo#PR')
+    ap.add_argument('text', nargs='*')
+    a = ap.parse_args(argv)
+    if a.cmd == 'poll':
+        poll(out=out)
+        return 0
+    if a.cmd == 'list':
+        for k, r in sorted(records().items()):
+            out(f"{k} {r['status']:9} {r['agent']} {r.get('thread') or '(no id yet)'} on {r['branch']}"
+                + (f" queued {len(r['pending'])}" if r.get('pending') else '')
+                + (f": {r['last'][:120]}" if r.get('last') else ''))
+        return 0
+    m = re.fullmatch(r'([^/\s]+/[^/\s#]+)#(\d+)', a.pr or '')
+    if not m:
+        print('swarm-cloud-workers: name the PR as owner/repo#PR', file=sys.stderr)
+        return 2
+    if a.cmd == 'drop':
+        out(f"{a.pr}: " + ('dropped' if drop(m[1], m[2]) else 'no cloud worker'))
+        return 0
+    ok, note = tell(m[1], m[2], ' '.join(a.text))
+    out(note)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -339,7 +339,8 @@ def parked_branches(path=None, legacy=None, projects=None, slots_state=None, inf
     recs = list(active(path, legacy).values())
     st = slots.load() if slots_state is None else slots_state
     recs += [dict(r, cwd=r.get('worktree') or '') for r in (st.get('parked') or {}).values()]
-    out = set()
+    from . import cloudworkers  # tangentswarm #1030: a cloud run, or a thread that can be resumed
+    out = {(sanity._repo_name(repo), branch) for repo, branch in cloudworkers.worker_branches()}
     for r in recs:
         if not resumable(r, projects):
             continue
@@ -664,9 +665,9 @@ def ack(key, ids=(), path=None, only_if_empty=False):
 def has_worker(repo, branch):
     """True when PR branch has a parked session or a live (or stuck) Claude on this host: a local
     look (the parked record, the process table), no GitHub read."""
-    if find_of_pr(repo=repo, branch=branch):
+    from . import cloudworkers, slots
+    if find_of_pr(repo=repo, branch=branch) or cloudworkers.can_take(repo, branch):  # tangentswarm #1030
         return True
-    from . import slots
     try:
         c, _ = slots.p6_worker(repo, branch, recover=True)
     except Exception:
@@ -682,7 +683,8 @@ def no_worker(repo, branch):
         return False
     from . import slots
     try:
-        if find_of_pr(repo=repo, branch=branch):
+        from . import cloudworkers
+        if find_of_pr(repo=repo, branch=branch) or cloudworkers.can_take(repo, branch):  # tangentswarm #1030
             return False
         c, why = slots.p6_worker(repo, branch, recover=True)
     except Exception:

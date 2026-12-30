@@ -31,7 +31,8 @@ from pathlib import Path
 
 RUNNER, WORKER = 'Runner', 'Worker'
 TMUX, CLOUD = 'tmux', 'cursor-cloud'
-RUNNERS = (TMUX, CLOUD)
+CODEX_CLOUD, CLAUDE_CLOUD = 'codex-cloud', 'claude-cloud'  # tangentswarm #1030 (cloudworkers)
+RUNNERS = (TMUX, CLOUD, CODEX_CLOUD, CLAUDE_CLOUD)
 FIELDS_TTL = int(os.environ.get('SWARM_RUNNER_FIELDS_TTL', str(24 * 3600)))
 
 FIELDS_Q = """query($id:ID!){node(id:$id){...on ProjectV2{fields(first:50){nodes{
@@ -50,7 +51,9 @@ SET_TEXT_M = """mutation($p:ID!,$i:ID!,$f:ID!,$t:String!){updateProjectV2ItemFie
 CREATE_RUNNER_M = """mutation($p:ID!){createProjectV2Field(input:{projectId:$p,dataType:SINGLE_SELECT,
  name:"Runner",singleSelectOptions:[
   {name:"tmux",color:GRAY,description:"A local worker in a tmux window (empty means tmux)"},
-  {name:"cursor-cloud",color:BLUE,description:"A Cursor cloud agent"}]}){projectV2Field{
+  {name:"cursor-cloud",color:BLUE,description:"A Cursor cloud agent"},
+  {name:"codex-cloud",color:GREEN,description:"A Codex cloud thread"},
+  {name:"claude-cloud",color:ORANGE,description:"A Claude cloud session"}]}){projectV2Field{
  ...on ProjectV2SingleSelectField{id}}}}"""
 
 CREATE_WORKER_M = """mutation($p:ID!){createProjectV2Field(input:{projectId:$p,dataType:TEXT,
@@ -188,6 +191,20 @@ def set_for(gql, project_id, repo, numbers, runner, worker=None, items=None, pat
         except Exception as e:
             notes.append(f"#{n}: not set ({type(e).__name__}: {str(e)[:120]})")
     return 'runner fields: ' + ', '.join(notes)
+
+
+def copy_option(gql, project_id, item, name, value):
+    """Set the single-select field name of one card to the option value (any case). Returns a
+    short note; a board with no such field or option sets nothing (tangentswarm #1030: the Agent
+    field of the issue card goes on the PR card)."""
+    for f in (((gql(FIELDS_Q, id=project_id) or {}).get('node') or {}).get('fields') or {}).get('nodes') or []:
+        if (f or {}).get('name') != name:
+            continue
+        for o in f.get('options') or []:
+            if o['name'].lower() == str(value).lower():
+                gql(SET_OPTION_M, p=project_id, i=item, f=f['id'], o=o['id'])
+                return f"{name} {o['name']}"
+    return f"{name} not set: the board has no {name} option {value}"
 
 
 def ensure(gql, project_id, path=None):

@@ -350,7 +350,9 @@ def p6_can_resume(c):
     record whose worktree and transcript exist (parking.resumable), the slots.json record of a
     worker closed after its report (slots.closed_record), or, with no record at all, a worker
     window with a transcript (parking.adopt_of_pr, tangentswarm #592)."""
-    from . import parking, slots
+    from . import cloudworkers, parking, slots
+    if cloudworkers.can_take(c['repo'], n=c['n']):  # tangentswarm #1030
+        return True
     rec = parking.find_of_pr(repo=c['repo'], branch=c['branch'])
     if (rec and parking.resumable(rec)) or slots.closed_record(c['repo'], c['n'], c['branch']):
         return True
@@ -393,8 +395,10 @@ def park_exited(dry=False, out=print, exited=None):
 
 def live_set(claudes=None):
     from . import sanity
+    from . import cloudworkers  # tangentswarm #1030: a cloud run works with no Claude on this host
+    cloud = {(_name(repo), branch) for repo, branch in cloudworkers.live_branches()} if claudes is None else set()
     claudes = sanity.live_claudes() if claudes is None else claudes
-    return {(_name(c.get('repo')), c.get('branch')) for c in claudes if c.get('branch')}
+    return {(_name(c.get('repo')), c.get('branch')) for c in claudes if c.get('branch')} | cloud
 
 
 def parked_test(st=None, windows=None, find=None):
@@ -413,6 +417,9 @@ def parked_test(st=None, windows=None, find=None):
     def parked(c):
         if c['repo'] == PLATFORM and (str(c['n']) in recs or
                                       any(r.get('branch') == c['branch'] for r in recs.values())):
+            return True
+        from . import cloudworkers
+        if cloudworkers.can_take(c['repo'], n=c['n']):  # tangentswarm #1030: its thread can be resumed
             return True
         pre = f"{window_code(c['repo'])}-{int(c['n'])}-"
         if any(str(w).startswith(pre) for w in windows):
