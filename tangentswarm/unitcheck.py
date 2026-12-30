@@ -64,7 +64,7 @@ OWNED = frozenset(f'{u}.service' for u in (
     'swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook',
     'swarm-api', 'swarm-park-idle', 'swarm-usage', 'swarm-mcp-http', 'swarm-cascade-after-ratelimit',
     'swarm-board-store-check', 'swarm-platform-main', 'swarm-nightly-main', 'swarm-weekly-dictation',
-    'swarm-status-page'))
+    'swarm-status-page', 'swarm-tmux'))
 MARKER = 'x-tangentswarm'
 RUNNING = ('active', 'activating', 'reloading')
 

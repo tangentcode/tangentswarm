@@ -21,12 +21,17 @@ work until a person made the session again. swarm-promoted now runs check() ever
 
 The record names the new server only after every worker was handled, so a daemon that stops in the
 middle does the rest at its next check. Each step can run twice.
+
+At boot (tangentswarm #1023) deploy/swarm-tmux.service runs start() once, before swarm-promoted:
+`python -m tangentswarm.tmuxrecover` makes the server and the session. It leaves the record alone,
+so the first check() of the daemon sees another server and keeps the wakes of the workers.
 """
 import fcntl
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -41,6 +46,7 @@ STATE = Path(os.environ.get('SWARM_TMUX_WORKERS', str(parking.STATE_DIR / 'tmux-
 # s a worker that is not seen any more stays in the record. A shutdown ends the Claudes before the
 # tmux server: a check in between sees a server with no worker.
 KEEP = float(os.environ.get('SWARM_TMUX_RECOVER_KEEP', '120'))
+LOCK_WAIT = 20.0     # s that start() waits for a check that runs
 TRIES = 5            # checks that try to wake a worker whose record or queue cannot be written
 SESSION = parking.SESSION
 WINDOW = 'shell'     # the first window of a new session: a plain shell
@@ -206,6 +212,26 @@ def recover(st, ops, out):
     return left
 
 
+def start(run=run_cmd, out=print, sleep=time.sleep, clock=time.monotonic):
+    """Make the server and the agents session when they are not there (at boot, #1023). A check
+    that runs is waited for, so two callers never make two. Raises when the session cannot be
+    made; each step can run again."""
+    end = clock() + LOCK_WAIT
+    while True:
+        with _lock() as got:
+            if got:
+                server, session = look(run)
+                if not session:
+                    create(run, server)
+                    out(f"made the {SESSION} session" + ('' if server else ' in a new tmux server'))
+                # before the first check: no wake may type into a pane of the new server
+                free_panes(server_id(run)[1])
+                return
+        if clock() >= end:
+            raise RuntimeError(f"another check holds {STATE}.lock for more than {LOCK_WAIT:g} s")
+        sleep(0.5)
+
+
 def check(run=run_cmd, ops=None, out=print, now=None):
     """One check. Returns 'busy' (another check runs), 'retry' (a worker is left for the next
     check), 'recovered' (another server or session than in the record) or 'ok'. Raises when tmux
@@ -236,3 +262,16 @@ def check(run=run_cmd, ops=None, out=print, now=None):
         kept = {k: w for k, w in (st.get('workers') or {}).items() if now - w['seen'] <= KEEP}
         save({'server': key, 'workers': {**kept, **live}})
         return 'recovered' if fresh else 'ok'
+
+
+def main():
+    try:
+        start()
+    except Exception as e:
+        print(f"swarm-tmux: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
