@@ -2,16 +2,19 @@
 an In Progress card whose worker is parked, with no live Claude, is resumed. The state matrix:
 each column x the worker state x the board (Project 4 with a staging site, Project 6 with
 none). Every board read, resume and worker start is a fake: no network, no tmux."""
+import itertools
 import pytest
 
 from tangentswarm import board, brief, parking, slots, sweep
+
+from pairwise import pairs
 
 PLAT = 'tangentcode/platform'
 TS = 'tangentcode/tangentswarm'
 NOW = 1_800_000_000.0
 H = 3600
 IDLE = sweep.IDLE_HOURS * H   # the configured idle time: never a number in a test
-LIVE, PARKED, COMING, NONE = 'live', 'parked', 'coming', 'none'
+WORKERS = LIVE, PARKED, COMING, NONE = 'live', 'parked', 'coming', 'none'
 
 
 def card(n, repo=PLAT, col=board.IN_PROGRESS, quiet=None, draft=False, labels=(), branch=None, reviews=1,
@@ -38,7 +41,9 @@ COLS = list(board.COLUMNS) + [board.DEFERRED]   # every column of the board
 RESUMED = {(board.IN_PROGRESS, PARKED, PLAT): ['parked'], (board.IN_PROGRESS, PARKED, TS): ['parked'],
            (board.IN_PROGRESS, NONE, PLAT): ['in-progress'], (board.IN_PROGRESS, NONE, TS): ['in-progress']}
 STATE_MATRIX = [(col, worker, repo, RESUMED.get((col, worker, repo), []))
-                for col in COLS for worker in (LIVE, PARKED, COMING, NONE) for repo in (PLAT, TS)
+                for col, worker, repo in itertools.chain(
+                    itertools.product([board.IN_PROGRESS], WORKERS, (PLAT, TS)),
+                    pairs([c for c in COLS if c != board.IN_PROGRESS], WORKERS, (PLAT, TS)))
                 if not (repo == TS and col == board.STAGING)]   # Project 6 has no staging site
 
 

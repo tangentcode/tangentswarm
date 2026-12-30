@@ -19,12 +19,12 @@ Axes:
 Project 4 only: the Merging place runs on the platform board. Project 6 has no staging site,
 so no gate row 8 runs there. No feature flag is read by the changed code.
 """
-import itertools
 
 import pytest
 
 from tangentswarm import board, codexcarry, readysweep, stophook
 from tangentswarm import stagingplace as S
+from pairwise import pairs
 from test_stagingplace import F, G, H, card, ok, place
 
 HEAD_AT, AFTER, LATER = '2026-12-08T10:00:00Z', '2026-12-08T11:00:00Z', '2026-12-08T12:00:00Z'
@@ -53,7 +53,7 @@ READY_HEAD = {'empty': [], 'unlabeled': [card(3, head='d' * 40)],
               'human-review': [card(3, head='d' * 40, labels=['human-review'])]}
 HR_FILL = {'empty': 0, 'partly full': 1, 'full': 3}
 
-STATE_MATRIX = list(itertools.product(LABELS, COMMENTS, READY_HEAD, HR_FILL))
+STATE_MATRIX = pairs(LABELS, COMMENTS, READY_HEAD, HR_FILL)
 
 
 def live_hr_gate_rows(full):

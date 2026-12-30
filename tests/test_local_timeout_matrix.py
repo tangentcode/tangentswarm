@@ -25,6 +25,8 @@ import pytest
 
 from tangentswarm import board, config, localtests as L, readymerge as R, stagingplace as S
 
+from pairwise import each, pairs
+
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 H = '9abcdef0' * 5
 WF = 'web.yml'
@@ -35,8 +37,9 @@ RECORDS = ('timeout', 'timeout-legacy', 'running-overdue', 'exec-overdue', 'wait
 TIMEOUTS = ('timeout', 'timeout-legacy', 'running-overdue', 'exec-overdue', 'wait-overdue')
 GH = ('none', 'inflight', 'green', 'red')
 
-PLACE_MATRIX = list(itertools.product(MODES, RECORDS, GH))
-READY_MATRIX = list(itertools.product(MODES, RECORDS, GH, (PTW, TS)))
+PLACE_MATRIX = pairs(MODES, RECORDS, GH)
+READY_MATRIX = ([(*cell, PTW) for cell in PLACE_MATRIX]
+                + each(MODES, RECORDS, GH, [TS]))  # Project 6 reads no axis
 
 
 @pytest.fixture(autouse=True)

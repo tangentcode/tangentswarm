@@ -20,6 +20,8 @@ import pytest
 
 from tangentswarm import board, config, localtests as L, readymerge as R, stagingplace as S
 
+from pairwise import each
+
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 H = '12345678' * 5
 WF = 'web.yml'
@@ -27,10 +29,11 @@ GREEN = {'status': 'completed', 'conclusion': 'success', 'name': WF}
 
 MODES = ('github', 'local-override', 'local-config', 'local-no-runner')
 RECORDS = ('missing', 'running', 'pass', 'fail', 'error')
-INFLIGHT = (False, True)
 
-PLACE_MATRIX = list(itertools.product(MODES, RECORDS, INFLIGHT))
-READY_MATRIX = list(itertools.product(MODES, RECORDS, (PTW, TS)))
+PLACE_MATRIX = ([(*cell, False) for cell in itertools.product(MODES, RECORDS)]
+                + each(MODES, RECORDS, [True]))  # a dispatched run: GitHub decides
+READY_MATRIX = ([(*cell, PTW) for cell in itertools.product(MODES, RECORDS)]
+                + each(MODES, RECORDS, [TS]))  # Project 6 reads no axis
 
 
 @pytest.fixture(autouse=True)

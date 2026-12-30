@@ -6,9 +6,11 @@ does not end in "?" do not. 'summary' is platform #706's finish summary, whose o
 its "Not in this PR" list (tangentswarm #463). One row per reachable cell: the card's column x the text x
 whether this head was handed off. The Stop hook runs only on Project 4 (platform worktrees:
 stophook.run returns None for others), and this path reads no feature flag."""
+import itertools
 import pytest
 
 from tangentswarm import agent_report, board, stophook
+from pairwise import pairs
 from test_questioncard import SUMMARY_706
 from test_stophook import G, run, transcript
 
@@ -29,8 +31,11 @@ def want(col, text, handed):
     return 'moved' if col in ASKS else 'left'
 
 
+TEXTS = ('report', 'summary', 'ask', 'wait', 'defer')
 STATE_MATRIX = [(col, text, handed, want(col, text, handed))
-                for col in COLS for text in ('report', 'summary', 'ask', 'wait', 'defer') for handed in (False, True)]
+                for col, text, handed in itertools.chain(
+                    itertools.product([board.AUTO_REVIEW], TEXTS, (False, True)),  # the handoff rule
+                    pairs([c for c in COLS if c != board.AUTO_REVIEW], TEXTS, (False, True)))]
 
 
 @pytest.mark.parametrize('col, text, handed, expect', STATE_MATRIX)

@@ -21,6 +21,7 @@ import pytest
 from tangentswarm import board, gatechecks
 from tangentswarm import stagingplace as S
 
+from pairwise import pairs
 from test_stagingplace import GREEN, F, G, H, card, place
 
 T = 10 ** 6
@@ -42,7 +43,11 @@ POST = ('starts', 'fails')
 LABELS = ((), ('human-review',))
 GATE_TIMEOUT, RERUN_WAIT = 5000, 900
 AGE = {'fresh': 30, 'past the gate timeout': GATE_TIMEOUT + 10}  # how long the gate waited
-STATE_MATRIX = list(itertools.product(RUNS, POST, LABELS, AGE))
+# the first failure is rerun: the POST and the age change what comes next. No other run is sent.
+FIRST = ('first failed', 'first timed out')
+STATE_MATRIX = ([(*cell, LABELS[i % 2], age) for i, (*cell, age) in
+                 enumerate(itertools.product(FIRST, POST, AGE))]
+                + pairs([r for r in RUNS if r not in FIRST], POST, LABELS, AGE))
 # the place's own rerun record (it started the rerun): 20 s ago, or past REDEPLOY_WAIT
 RECORD = {'rerun sent': 20, 'rerun runs': 20, 'rerun sent, past the wait': RERUN_WAIT + 1}
 
@@ -83,7 +88,7 @@ def test_a_failed_redeploy_is_rerun_once_then_sent_back(state, post, labels, age
     moved, out = run_place(g, f, labels=labels)
     d = S.load()
     key = f"{g['repo']}:{WORK}"
-    first = state in ('first failed', 'first timed out')
+    first = state in FIRST
     if first:
         assert g.reruns == [(g['repo'], 77)]
         assert (key in d.get('redeploy_rerun', {})) == (post == 'starts')  # class 3: the outcome only

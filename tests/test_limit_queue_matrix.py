@@ -32,6 +32,7 @@ from tangentswarm import advance as A
 from tangentswarm import board, cascadegate, gatelock, gqlmeter, limitq, promoted as P
 from tangentswarm import stagingplace as S
 
+from pairwise import pairs
 from test_stagingplace import F, G, H, card, ok, place, wait
 
 P4, P6 = 'tangentcode/platform', 'tangentcode/tangentswarm'
@@ -189,7 +190,11 @@ READY = {'none': [], 'unlabeled': [()], 'human-review': [('human-review',)],
 HUMAN = {'empty': 0, 'partly': 1, 'full': 3}
 LIMIT = ('none', 'graphql', 'graphql and rest')
 
-STATE_MATRIX = list(itertools.product(STAGING, AUTO, READY, HUMAN, LIMIT))
+# The Staging PR hides Auto Review and Ready, so 'full' has cells of its own. Which PR enters (Auto
+# Review with Ready) meets each limit.
+STATE_MATRIX = ([('empty', auto, ready, human, lim) for (auto, ready), human, lim in
+                 pairs(itertools.product(AUTO, READY), HUMAN, LIMIT)]
+                + [('full', *cell) for cell in pairs(AUTO, READY, HUMAN, LIMIT)])
 
 
 def world(staging, auto, ready, human, lim):

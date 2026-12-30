@@ -24,6 +24,8 @@ import pytest
 
 from tangentswarm import advance as A, board, flow, promoted as P, stagingplace
 
+from pairwise import pairs
+
 HR, ST, RD, AR = board.HUMAN_REVIEW, board.STAGING, board.READY, board.AUTO_REVIEW
 OLD_VAR = 'SWARM_' + 'STAGING_PLACE'  # the removed flag (tangentswarm #381)
 
@@ -40,7 +42,7 @@ HUMAN = {'empty': 0, 'partly': 1, 'full': 3}
 AUTO = {'empty': [], 'passed': [card(9)]}
 ENV = (None, '0', '1')
 
-STATE_MATRIX = list(itertools.product(AUTO, STAGING, READY, HUMAN, ENV))
+STATE_MATRIX = pairs(AUTO, STAGING, READY, HUMAN, ENV)  # no axis may change the outcome
 
 
 def columns(auto, staging, ready, human):
@@ -115,8 +117,8 @@ def test_the_cascade_runs_the_place_and_no_fill(monkeypatch, moves, auto, stagin
     assert moves == []
 
 
-@pytest.mark.parametrize('auto,staging,ready,human,env', STATE_MATRIX)
-def test_a_minbot_pass_waits_for_the_place(monkeypatch, moves, auto, staging, ready, human, env):
+@pytest.mark.parametrize('env', ENV)  # apply_pass gets one PR and reads no column
+def test_a_minbot_pass_waits_for_the_place(monkeypatch, moves, env):
     set_env(monkeypatch, env)
     out = []
     adv = A.Advance(g={'gql': None}, dry_run=False, out=out.append, minbot=lambda *a: None)

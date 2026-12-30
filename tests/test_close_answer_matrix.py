@@ -9,6 +9,7 @@ import pytest
 from tangentswarm import agent_report, board, closeanswer as C, colsweep, eventdb, kept as K, stophook, watchdog as WD
 from tangentswarm import webhook as W
 from tangentswarm import gqlmeter, ghretry
+from pairwise import each
 from test_closed_issue_matrix import ACTIVE, BACKLOG, METH, P4, P6, PLAT, TS, World, _ex
 from test_stophook import G, run
 from test_watchdog import T0, Rig, _snap, snap_node
@@ -554,7 +555,7 @@ CASES = {  # the world -> the column of the issue after the close
     'it is in Needs Input': (dict(col=board.NEEDS_INPUT), board.NEEDS_INPUT),
     'it is closed': (dict(state='CLOSED'), ACTIVE),
 }
-MATRIX = [(b, repo, k) for b, repo in ((P4, PLAT), (P6, TS), (P6, METH)) for k in CASES]
+MATRIX = [(b, repo, k) for (b, repo), k in each(((P4, PLAT), (P6, TS), (P6, METH)), CASES)]
 
 
 @pytest.mark.parametrize('b, repo, case', MATRIX, ids=[f'project {b.number}-{r}-{k}' for b, r, k in MATRIX])

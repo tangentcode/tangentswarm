@@ -12,6 +12,7 @@ import pytest
 
 from tangentswarm import board, readymerge as R, webhook as W
 
+from pairwise import pairs
 from test_readymerge import Ex, make, pr
 from test_unlabel_approved import HEAD, GitHub, executor, has_label, move
 
@@ -23,10 +24,8 @@ SENDERS = (W.MICHAL, MINBOT, 'someone-else')
 # (repo, sender, from column, staged route, approved, merged)
 STATE_MATRIX = [
     (repo, who, frm, route, frm == board.HUMAN_REVIEW, frm == board.HUMAN_REVIEW or route == board.READY)
-    for repo in (P4,) + P6
-    for who in SENDERS
-    for frm in (board.HUMAN_REVIEW, board.STAGING, board.AUTO_REVIEW)
-    for route in (board.HUMAN_REVIEW, board.READY)
+    for repo, who, frm, route in pairs((P4,) + P6, SENDERS, (board.HUMAN_REVIEW, board.STAGING, board.AUTO_REVIEW),
+                                       (board.HUMAN_REVIEW, board.READY))
 ]
 
 

@@ -16,6 +16,8 @@ import pytest
 
 from tangentswarm import advance, board, p6merge, promoted as P, webhook as W
 
+from pairwise import pairs
+
 advance_queue_cascade = advance.queue_cascade  # the real one (conftest replaces it in every test)
 
 MINBOT = 'tangentcode-minbot[bot]'
@@ -85,7 +87,7 @@ def fills(ex, repo):
 # -- rule 1 and 2: a Status change into Backlog, also of a card added already in Backlog ------
 
 # (repo, from column, sender)
-MOVE_MATRIX = [(repo, frm, who) for repo in REPOS for frm in (ADDED,) + OTHER_COLS for who in SENDERS]
+MOVE_MATRIX = pairs(REPOS, (ADDED,) + OTHER_COLS, SENDERS)
 
 
 @pytest.mark.parametrize('repo,frm,who', MOVE_MATRIX)

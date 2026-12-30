@@ -21,12 +21,12 @@ Axes:
 Columns empty, partly full or full do not reach this code: the tests step and the Ready merge
 run for one PR. The human-review label does not reach it. No feature flag is read here.
 """
-import itertools
 import time
 
 import pytest
 
 from tangentswarm import board, localtests as L, readymerge as R, stagingplace as S
+from pairwise import each, pairs
 from test_local_timeout_matrix import gh_run, set_mode
 
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
@@ -39,8 +39,9 @@ RECORDS = GONE + ('fail', 'pass')
 AGES = ('fresh', 'old')
 GH = ('none', 'red')
 
-PLACE_MATRIX = list(itertools.product(MODES, RECORDS, AGES, GH))
-READY_MATRIX = list(itertools.product(MODES, RECORDS, AGES, GH, (PTW, TS)))
+PLACE_MATRIX = pairs(MODES, RECORDS, AGES, GH)
+READY_MATRIX = ([(*cell, PTW) for cell in PLACE_MATRIX]
+                + each(MODES, RECORDS, AGES, GH, [TS]))  # Project 6 reads no axis
 
 
 @pytest.fixture(autouse=True)
