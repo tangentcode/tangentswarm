@@ -89,10 +89,15 @@ class LaunchWorld:
         self.tmp, self.b, self.project, self.repo = tmp_path, b, project, repo
         self.add_error, self.on_add = add_error, on_add
         self.gh, self.starts = [], []
+        self.ran = []  # the agent of each start
+        self.agents, self.agent_reads = {}, []  # item id -> its Agent field; the items it was read of
 
     def gql(self, q, **v):
         if q == boards.CONTENT_ITEMS_Q:
             return self.project(q, **v)
+        if q == tslaunch.AGENT_Q:  # tangentswarm #1030: the Agent field of the issue's own card
+            self.agent_reads.append(v['id'])
+            return {'node': {'agent': {'name': self.agents[v['id']]} if v['id'] in self.agents else None}}
         assert f"{v['owner']}/{v['name']}" == self.repo
         return {'repository': {'issueOrPullRequest': {'state': 'OPEN', 'body': 'spec', 'projectItems': {'nodes': []},
                                                       'closedByPullRequestsReferences': {'nodes': []}}}}
@@ -113,11 +118,11 @@ class LaunchWorld:
         return tslaunch.TSLauncher(self.repo, 69, 'Add a workflow', gql=self.gql, sh=self.sh,
                                    git=lambda args, check=True: 'f' * 40 if args[0] == 'commit-tree' else '',
                                    worktree=lambda name, br: f'/ver/{name}.{br}',
-                                   start=lambda w, wt, p, agent=None: self.starts.append(w) or {
+                                   start=lambda w, wt, p, agent=None: self.starts.append(w) or self.ran.append(agent) or {
                                        'window': w, 'pane': '%1', 'unit': 'u'},
                                    admit=lambda: (True, 'room'), refuse=lambda wt: None, briefs=self.tmp / 'briefs',
                                    agent_root='/ver', wt_branch=lambda p: None, check_agent=lambda a: None,
-                                   running=lambda pane: 'claude')
+                                   running=lambda pane: self.ran[-1])
 
     def moves(self):
         return [(a[a.index('--id') + 1], a[-1]) for a in self.gh if a[:3] == ['gh', 'project', 'item-edit']]
@@ -145,6 +150,37 @@ def test_a_launch_reads_a_cross_owner_card_before_it_adds_one(tmp_path, b8):
     w.launcher().run()
     assert w.adds() == [] and len(w.starts) == 1
     assert w.moves() == [('ISSUE69', b8.option[board.ACTIVE])]  # the PR card is in In Progress already
+
+
+@pytest.mark.parametrize('nodes, agents, want, reads', [
+    (['ISSUE69'], {'ISSUE69': 'gemini'}, 'gemini', ['ISSUE69']),                 # the field is set
+    (['ISSUE69'], {}, 'claude', ['ISSUE69']),                                    # the field is empty
+    ([], {}, 'claude', []),                                                      # no card: nothing to read
+    (['GD69', 'ISSUE69'], {'GD69': 'gemini'}, 'claude', ['ISSUE69']),            # class 4: #69 of another repo
+])
+def test_a_cross_owner_launch_reads_the_agent_field_of_its_own_card(tmp_path, b8, nodes, agents, want, reads):
+    """tangentswarm #1030: projectItems leaves the card out, so the field is read from the item."""
+    repos = {'ISSUE69': B4, 'GD69': B4GD}
+    w = LaunchWorld(tmp_path, b8, Project([node(b8, i, repos[i], 69, board.BACKLOG, 'Issue') for i in nodes]),
+                    add_error=None)
+    w.agents = agents
+    assert f'worker agent {want}' in w.launcher().run()
+    assert w.agent_reads == reads and w.ran == [want]
+
+
+def test_a_failed_read_of_the_agent_field_starts_no_worker(tmp_path, b8):
+    """Class 3: an unread field is not an empty one: a Claude would start on a card of another agent."""
+    w = LaunchWorld(tmp_path, b8, Project([node(b8, 'ISSUE69', B4, 69, board.BACKLOG, 'Issue')]))
+    real = w.gql
+
+    def gql(q, **v):
+        if q == tslaunch.AGENT_Q:
+            raise RuntimeError('HTTP 502')
+        return real(q, **v)
+    w.gql = gql
+    with pytest.raises(RuntimeError, match='HTTP 502'):
+        w.launcher().run()
+    assert w.starts == [] and w.adds() == [] and w.moves() == []
 
 
 def test_a_launch_still_fails_when_the_project_has_no_card_either(tmp_path, b8):
