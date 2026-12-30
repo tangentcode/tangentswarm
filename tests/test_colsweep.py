@@ -352,6 +352,8 @@ def test_the_default_close_closes_as_completed_in_the_cards_repo():
     calls = []
     colsweep.default_close(sh=calls.append)({'n': 353, 'repo': TS}, 'merged PR #400 closes it')
     assert calls[0][:7] == ['gh', 'issue', 'close', '353', '-R', TS, '--reason'] and calls[0][7] == 'completed'
+    from tangentswarm import webhook
+    assert calls[0][-1].endswith(webhook.NOTE_MARK)  # tangentswarm #1024: posted as tangentstorm
 
 
 def test_the_default_move_names_the_board_repo_and_kind(monkeypatch):

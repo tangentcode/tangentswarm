@@ -116,6 +116,7 @@ def test_a_new_untagged_issue_moved_to_triage_wakes_the_board_manager(repo, name
     assert [(p['kind'], p['repo'], p['pr'], p['issue']) for p in posts] == [('triage', repo, 930, 930)]
     assert 'Triage' in posts[0]['reason'] and f'{repo}/issues/930' in posts[0]['reason']
     assert any(f'{name} woken to triage it' in d for d in ex.done)
+    assert posts[0]['reason'].endswith(W.NOTE_RULE) and W.NOTE_MARK in W.NOTE_RULE  # tangentswarm #1024
 
 
 @pytest.mark.parametrize('col', [board.TRIAGE, board.BACKLOG])

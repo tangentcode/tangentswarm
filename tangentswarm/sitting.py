@@ -238,9 +238,9 @@ def report(found, read, now, apply=False, send=None, path=None, hours=None):
         if not apply:
             return lines
         cur = {key(c): c['level'] for c in found}
-        # forget the cards that left (only on the boards read), keep the rest, mark the new
+        # forget the cards that left (only on the boards read), keep the rest, mark what this run read
         keep = {k: v for k, v in old.items() if k in cur or int(k.split(':', 1)[0]) not in read}
-        keep.update({key(c): c['level'] for c in new})
+        keep.update(cur)  # also down: a swarm note once read as an answer must not hide a real one (#1024)
         if keep != old:
             d['reported'] = keep
             _save(path, d)
