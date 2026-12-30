@@ -340,6 +340,7 @@ tangentswarm/
   mergesuite.py    the deploy's test suite on a PR head merged onto main, before the merge (#977)
   fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
   selfparked.py    act on an In Progress card whose worker stopped by itself, and tell SwarmBot (#928)
+  tmuxrecover.py   make a lost tmux server and agents session again, and wake their workers (#1013)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   ghhelper.py      the persistent minbot read helper: one process as minbot, on a Unix socket (docs/gh-helper.md, #969)
   ghclient.py      the gh shim: read-only `gh api` calls to that helper, everything else to the real gh (#969)
@@ -1192,7 +1193,9 @@ Memory is read live each time: the slice's MemoryCurrent, MemoryHigh and MemoryM
 its `memory.stat`, and the host's MemAvailable. The slice's use is MemoryCurrent less the
 memory that the kernel can free: the file cache (`active_file` and `inactive_file`) and
 `slab_reclaimable` (#550). The parking headroom uses the same number. A launch needs 700 MB under MemoryHigh and more than
-1.5 GB available, the same rule as `swarm-start-scoped`.
+1.5 GB available, the same rule as `swarm-start-scoped`. A slice that does not run (MemoryCurrent
+`[not set]`, not active) uses 0 bytes: the first launch starts it (#1013). A read that fails, or an
+active slice with no number, is still an error.
 
 ### Worker agents: agent:muse, agent:gemini, agent:claude (tangentswarm #231)
 
@@ -1936,7 +1939,8 @@ report or `MERGE-READY`.
 - A merge by hand on GitHub does not go through this check.
 
 `python -m tangentswarm.mergesuite status` prints the last run of each PR. The log of a failed run
-is in `~/.local/state/swarm-flow/merge-suite/`.
+is in `~/.local/state/swarm-flow/merge-suite/`. A suite that a signal ended has no result:
+it runs again, and the PR is not sent back. The log names the signal and the test that ran (#1013).
 
 **Protected branch names are per repo (tangentswarm #563).** A protected name is never the
 head of a PR: the handoff (the Stop hook, the MCP `handoff` tool, a done report) refuses a
@@ -2441,6 +2445,25 @@ which can hold a secret. SwarmBot also gets the path of the saved screen.
 
 An issue in Active with no open PR and no launch in flight is told to SwarmBot too, on the boards
 whose issues the sanity check does not read. The state is `selfparked.json`, beside the watch state.
+
+### A lost tmux server (tangentswarm #1013)
+
+Every `SWARM_TMUX_RECOVER_EVERY` seconds (default 15) swarm-promoted checks the tmux server and its
+`agents` session (`tangentswarm.tmuxrecover`; `SWARM_TMUX_RECOVER=0` turns it off):
+
+- No server or no session: it makes the session again. A new server runs in its own scope
+  `swarm-tmux-server-*.scope`, so a restart of the daemon does not end it.
+- A new server counts pane ids from `%0` again. Each older park row gets a pane id `%gone-<session>`,
+  so a wake never types into the pane of another worker, and opens a new window.
+- The workers that ran are in `tmux-workers.json`. The ones that ended with the server get a park row
+  and a kept wake (platform: a queued revive), and resume under the normal caps. A worker that was
+  parked before stays parked until its next work.
+
+It works the same when a person made the new server.
+
+No code of the package signals process group 1 or lower (`proc.signal_group`): that reaches every
+process of the user, also systemd and tmux. The tests refuse it too (`tests/liveguard.py`), and they
+refuse `systemctl --user exit` and `kill` (`tests/realcalls.py`).
 
 ### Processes of a dead worker (tangentswarm #552)
 

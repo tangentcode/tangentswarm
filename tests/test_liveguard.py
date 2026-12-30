@@ -265,3 +265,52 @@ def test_this_run_guards_the_real_config_and_not_the_example():
     assert os.path.realpath(config.EXAMPLE) not in liveguard.DENY_READ
     assert liveguard.real_configs('/h', {'TANGENTSWARM_CONFIG': str(config.EXAMPLE)}, str(CHECKOUT)) == [
         '/h/.config/tangentswarm/config.toml']
+
+
+# -- tangentswarm #1013: no test signals every process of the user ---------------------------------------
+
+@pytest.fixture
+def own_refusals():
+    """The refusals that this test makes itself are dropped, so the conftest does not fail it."""
+    mark, managers = len(liveguard.REFUSED), set(liveguard.MANAGERS)
+    yield mark
+    del liveguard.REFUSED[mark:]
+    liveguard.MANAGERS.clear()
+    liveguard.MANAGERS.update(managers)
+
+
+def test_a_broadcast_signal_is_refused_and_named(own_refusals):
+    """The audit hook is called with what os.kill would get: nothing is signalled if it fails."""
+    from unittest import mock
+    liveguard.MANAGERS.add(4242)
+    bad = [('os.kill', (-1, 15)), ('os.killpg', (1, 15)), ('os.killpg', (0, 9)), ('os.killpg', (int(mock.MagicMock()), 15)),
+           ('os.kill', (4242, 15)), ('os.kill', (-4242, 15)), ('os.killpg', (4242, 9))]
+    for event, args in bad:
+        with pytest.raises(PermissionError, match='#1013'):
+            liveguard._hook(event, args)
+    for event, args in [('os.kill', (-1, 0)), ('os.kill', (4242, 0)), ('os.kill', (77, 9)), ('os.kill', (-77, 9)),
+                        ('os.killpg', (77, 9))]:
+        liveguard._hook(event, args)
+    assert len(liveguard.REFUSED) == own_refusals + len(bad)
+    assert '#1013' in liveguard.new_failure([own_refusals])
+
+
+def test_the_hook_sees_a_real_os_kill(own_refusals):
+    """With the pid of a child of this test as the "user manager": the child is not signalled."""
+    p = subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+    try:
+        liveguard.MANAGERS.add(p.pid)
+        with pytest.raises(PermissionError):
+            os.kill(p.pid, 15)
+        assert p.poll() is None
+    finally:
+        p.communicate(b'\n')
+    assert p.returncode == 0
+
+
+def test_the_user_managers_are_the_systemd_processes_of_this_user(tmp_path):
+    for pid, comm in (('10', 'systemd'), ('11', 'bash'), ('self', 'systemd')):
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / 'comm').write_text(comm + '\n')
+    assert liveguard.user_managers(str(tmp_path)) == {10}
+    assert liveguard.user_managers(str(tmp_path), uid=os.getuid() + 1) == set()

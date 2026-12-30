@@ -200,14 +200,17 @@ def _cell(v):
     return ' '.join(str(v if v is not None else '').split())
 
 
-def append(event, path=None, **rec):
-    """Add one row (append only). Returns the row."""
+def append(event, path=None, when=None, **rec):
+    """Add one row (append only). Returns the row. when(): read under the lock of the record; when
+    it is false, nothing is written and None is returned (tangentswarm #1013)."""
     if event not in EVENTS:
         raise ValueError(f'unknown park event {event!r}')
     path = path or RECORD
     row = dict({k: '' for k in FIELDS}, **{k: v for k, v in rec.items() if k in FIELDS})
     row.update(at=rec.get('at') or utc_now(), event=event)
     with _locked(path):
+        if when and not when():
+            return None
         new = not path.exists() or path.stat().st_size == 0
         with open(path, 'a') as f:
             if new:
@@ -259,8 +262,8 @@ def legacy_rows(path=None):
     return out
 
 
-def active(path=None, legacy=None):
-    """{cwd: row} of the parked worker sessions: the last row of each worktree is a park."""
+def last_rows(path=None, legacy=None):
+    """{cwd: the last row of the worktree}, of any event."""
     rows = legacy_rows(legacy) + read_rows(path)
     rows.sort(key=at_key)  # stable: the same time keeps the file order
     last = {}
@@ -268,6 +271,12 @@ def active(path=None, legacy=None):
         k = r.get('cwd') or r.get('pane')
         if k:
             last[k] = r
+    return last
+
+
+def active(path=None, legacy=None):
+    """{cwd: row} of the parked worker sessions: the last row of each worktree is a park."""
+    last = last_rows(path, legacy)
     return {k: r for k, r in last.items() if r['event'] == 'park'}
 
 
@@ -394,13 +403,14 @@ def _pending_rw(path, fn):
     return out
 
 
-def hold_wake(repo, n, branch, text=None, why='', path=None, now=None, not_ready=False):
+def hold_wake(repo, n, branch, text=None, why='', path=None, now=None, not_ready=False, only=False):
     """Keep the wake of PR n (Codex on PR #262: a board-triggered or relayed wake that capacity
     held was consumed once and lost). text: a relay to send once it resumes (the last
     PENDING_TEXTS are kept, in order). tangentswarm #335: a text that is kept already is not
     kept twice (a duplicate Codex event). not_ready: the relay failed because the worker's
     prompt was not empty; the not-ready spell starts now, if none runs (retry_held tells the
-    coordinator when it lasts). Returns True when the text was added, False when it was kept
+    coordinator when it lasts). only (tangentswarm #1013): the text is not added when any relay is
+    kept already, so it never pushes one out. Returns True when the text was added, False when it was kept
     already (or no text was given)."""
     t = time.time() if now is None else now
 
@@ -411,7 +421,7 @@ def hold_wake(repo, n, branch, text=None, why='', path=None, now=None, not_ready
         rec['why'] = str(why)[:200]
         if not_ready:
             rec.setdefault('not_ready_since', t)
-        added = bool(text) and not any(x.get('text') == text for x in rec.get('texts') or [])
+        added = bool(text) and not any(only or x.get('text') == text for x in rec.get('texts') or [])
         if added:  # each relay has an id: a retry acknowledges only the ones it sent
             rec['texts'] = (rec.get('texts') or [])[-(PENDING_TEXTS - 1):] + [
                 dict(id=f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}", text=text)]

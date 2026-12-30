@@ -95,6 +95,12 @@ second: `~/.claude/projects/<worktree path, each non-alphanumeric character as "
   when the worktree has a transcript, with the session id in the tooltip. It shows `dead` only
   when there is no transcript.
 
+### A park row of an older tmux server (tangentswarm #1013)
+
+A new tmux server counts its pane ids from `%0` again. `tangentswarm/tmuxrecover.py` writes each
+park row from before the start of the server again, with the same time and the pane id
+`%gone-<session>`. No tmux has that id, so the wake opens a new window (as for a gone pane, #408).
+
 ## The record
 
 `~/.local/state/swarm-flow/parked.tsv` (`SWARM_PARKED_RECORD`). Tab separated, append only,

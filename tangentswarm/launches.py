@@ -40,7 +40,8 @@ LOAD_PER_CPU = float(os.environ.get('SWARM_LOAD_PER_CPU', '1.5'))  # 5-min load 
 
 def _systemctl_show(slice_):
     r = subprocess.run(['systemctl', '--user', 'show', slice_, '-p', 'MemoryCurrent', '-p', 'MemoryHigh',
-                        '-p', 'MemoryMax', '-p', 'ControlGroup'], capture_output=True, text=True, timeout=30)
+                        '-p', 'MemoryMax', '-p', 'ControlGroup', '-p', 'ActiveState'],
+                       capture_output=True, text=True, timeout=30)
     return r.stdout
 
 
@@ -86,15 +87,26 @@ def parse_limit(v):
     return int(v) if v and v.isdigit() else None
 
 
+def slice_down(vals):
+    """True when the properties vals (systemctl show) are of a slice that does not run: systemd
+    answered, MemoryCurrent is '[not set]' and the slice is not active (tangentswarm #1013: the
+    user manager was stopped, and nothing had started the slice again). No process is in it, so
+    it uses 0 bytes; the next systemd-run --slice starts it. An empty answer (no user bus) or an
+    active slice with no number is not this: its use is unknown."""
+    return (vals.get('MemoryCurrent', '').strip() == '[not set]'
+            and vals.get('ActiveState', 'inactive').strip() in ('inactive', 'failed'))
+
+
 def memory(show=_systemctl_show, meminfo=_meminfo, loadavg=os.getloadavg, cpus=os.cpu_count, stat=_memory_stat):
     """{current, total, cache, high, max, avail} in bytes (high/max are None when unlimited), and
     the host {load, cpus} (tangentswarm #44: starts are admitted on CPU load too). current is the
     slice's memory in use (in_use: no file cache, no reclaimable slab), total is MemoryCurrent and
-    cache is the difference (tangentswarm #550). When memory.stat cannot be read, current is total."""
+    cache is the difference (tangentswarm #550). When memory.stat cannot be read, current is total.
+    A slice that does not run uses 0 bytes (slice_down)."""
     vals = dict(line.split('=', 1) for line in show(SLICE).splitlines() if '=' in line)
     info = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in meminfo().splitlines()
             if line.startswith('MemAvailable:')}
-    cur = parse_limit(vals.get('MemoryCurrent'))
+    cur = 0 if slice_down(vals) else parse_limit(vals.get('MemoryCurrent'))
     if cur is None:
         raise RuntimeError(f"cannot read {SLICE} MemoryCurrent: {vals.get('MemoryCurrent')!r}")
     used = in_use(cur, stat(vals.get('ControlGroup', '').strip()))

@@ -52,6 +52,7 @@ import urllib.request
 from pathlib import Path
 
 from . import board, gatelock, localcfg
+from .proc import signal_group
 from .runners import TEST_RULE  # tangentswarm #746
 
 HOME = Path.home()
@@ -369,12 +370,12 @@ def stop(proc):
     """Stop a process started in its own session (the server, a build) and every process of
     that group, and reap it. A group member left after the leader exits is stopped too."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
+        signal_group(proc.pid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=10)
     # the leader may be gone while a child that ignores SIGTERM still writes: kill the group
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        signal_group(proc.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=5)
 

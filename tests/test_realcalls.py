@@ -144,3 +144,30 @@ def test_the_each_second_test_fakes_every_pass_that_each_second_calls():
     import test_refill
     called = re.findall(r'self\.(\w+)\(\)', inspect.getsource(P.Promoter.each_second))
     assert [c for c in called if c != 'deploy_watch'] == list(test_refill.EACH_SECOND_PASSES)
+
+
+STOPS = [('systemctl', '--user', 'exit'), ('systemctl', '--user', 'kill', '-s', 'TERM', 'x.service'),
+         ('systemctl', '--user', 'start', 'exit.target'), ('loginctl', 'terminate-user', 'me')]
+
+
+@pytest.mark.parametrize('argv', STOPS, ids=[' '.join(a) for a in STOPS])
+def test_no_test_can_stop_the_user_manager(tmp_path, monkeypatch, argv):
+    """tangentswarm #1013. Fakes stand for the real programs: nothing real runs if the guard fails."""
+    real = fake_real(tmp_path, monkeypatch, name=argv[0])
+    monkeypatch.setattr(realcalls, 'REAL', set())
+    monkeypatch.setattr(realcalls, 'EXTRA_DIRS', (str(real.parent),))
+    with pytest.raises(realcalls.RealCallError):  # by its path
+        subprocess.run([str(real), *argv[1:]])
+    shim = tmp_path / argv[0]
+    shim.write_text(realcalls.STOP_SHIM.format(name=argv[0], words='|'.join(realcalls.STOPPERS[argv[0]]),
+                                               log=realcalls.LOG, rc=realcalls.RC, real=real))
+    shim.chmod(0o755)
+    r = subprocess.run(['sh', '-c', '"$0" "$@"', str(shim), *argv[1:]], capture_output=True, text=True)  # in a child
+    assert r.returncode == realcalls.RC and 'REAL RAN' not in r.stdout and len(realcalls.lines()) == 2
+    for ok in ([str(shim), '--user', 'show', 'x.slice'], [str(real), '--user', 'stop', 'x.scope']):
+        assert 'REAL RAN' in subprocess.run(ok, capture_output=True, text=True).stdout
+
+
+def test_the_stop_shims_are_first_on_the_path_of_a_child():
+    for name in realcalls.STOPPERS:
+        assert shutil.which(name) in (None, str(realcalls.DIR / name))

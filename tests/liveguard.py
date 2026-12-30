@@ -16,6 +16,10 @@ test-watch file are allowed.
 tangentswarm #952: a run also never reads the real config.toml (deny_reads). That guard is on
 from the start of tests/conftest.py, also while the test modules are imported.
 
+tangentswarm #1013: a run also never signals every process of the user (kill(-1), killpg(1): a
+mocked Popen has pid 1) or the user's systemd. On 2026-12-29 such a signal stopped the user manager,
+the tmux server and every worker. That guard is on from the first import too. Signal 0 only looks.
+
 It sees only this process. A child process gets HOME from the test (tmp_path/home), so its
 default paths are not the live ones.
 """
@@ -40,6 +44,8 @@ PATH_ARGS = {
     'shutil.rmtree': (0,), 'shutil.copyfile': (1,), 'shutil.move': (1,),
 }
 READ_CONFIG = 'read of the real config'  # the event name of a refused open of DENY_READ
+SIGNAL_EVENTS = ('os.kill', 'os.killpg')
+MANAGERS = set()    # the pids of the user's systemd (user_managers), set with the hook
 EVENTS = frozenset(PATH_ARGS) | {'open', 'sqlite3.connect'}
 
 
@@ -92,7 +98,40 @@ def _denied_read(args):
     return rp if rp in DENY_READ else None
 
 
+def user_managers(proc='/proc', uid=None):
+    """The pids of the systemd processes that run as this user (systemd --user)."""
+    uid, out = os.getuid() if uid is None else uid, set()
+    for name in os.listdir(proc) if os.path.isdir(proc) else ():
+        if name.isdigit():
+            try:
+                with open(os.path.join(proc, name, 'comm')) as f:
+                    if f.read().strip() == 'systemd' and os.stat(os.path.join(proc, name)).st_uid == uid:
+                        out.add(int(name))
+            except OSError:
+                pass
+    return out
+
+
+def broadcast(event, args):
+    """What a signal of os.kill or os.killpg reaches that no test may signal, or None."""
+    target, sig = args[0], args[1]
+    if sig == 0:
+        return None
+    group = -target if event == 'os.kill' and target < -1 else target if event == 'os.killpg' else None
+    if target == -1 or (group is not None and group <= 1):
+        return f"every process of the user ({target}, signal {int(sig)})"
+    if target in MANAGERS or group in MANAGERS:
+        return f"the user's systemd ({target}, signal {int(sig)})"
+    return None
+
+
 def _hook(event, args):
+    if event in SIGNAL_EVENTS:
+        what = broadcast(event, args)
+        if what:
+            REFUSED.append((CURRENT[0], event, what))
+            raise PermissionError(f"tangentswarm #1013: a test signalled {what}")
+        return
     if event == 'open':
         path = _denied_read(args)
         if path:
@@ -122,6 +161,7 @@ def install(home, allow=(), allow_files=()):
 
 def _add_hook():
     if not _installed[0]:
+        MANAGERS.update(user_managers())
         sys.addaudithook(_hook)
         _installed[0] = True
 
@@ -173,6 +213,9 @@ def new_failure(seen):
         return ("tangentswarm #952: this test run opened the real config.toml (refused). A test uses "
                 "config.example.toml (tests/conftest.py), or writes its own with the cfg fixture.\n"
                 + '\n'.join(lines))
+    if any(ev in SIGNAL_EVENTS for _, ev, _ in new):
+        return ("tangentswarm #1013: this test signalled every process of the user, or the user's systemd "
+                "(refused). Fake os.kill and os.killpg, and give a fake Popen a real pid.\n" + '\n'.join(lines))
     return ("tangentswarm #530: this test wrote the live swarm state (refused). Keep its paths in "
             "tmp_path (tests/conftest.py isolated_state), and never call monkeypatch.undo(): it "
             "undoes that isolation too.\n" + '\n'.join(lines))

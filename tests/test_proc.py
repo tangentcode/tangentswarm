@@ -129,3 +129,20 @@ def test_the_kept_commits_are_bounded(child, monkeypatch):
     for k in range(5):
         proc.sh('gh', 'api', f'repos/o/r/commits/{k:040x}')
     assert len(proc._commits) <= 2
+
+
+def test_no_signal_goes_to_every_process_of_the_user(monkeypatch):
+    """tangentswarm #1013: killpg(1) is kill(-1). A mocked Popen has pid 1."""
+    from unittest import mock
+    from tangentswarm import deploy, localtests, prestaging
+    sent = []
+    monkeypatch.setattr(proc.os, 'killpg', lambda *a: sent.append(a))
+    for pgid in (1, 0, -1, mock.MagicMock().pid):
+        with pytest.raises(OSError, match='every process of the user'):
+            proc.signal_group(pgid, 15)
+    prestaging.stop(mock.MagicMock())  # each caller goes on, as after a killpg that failed
+    proc.kill_group(mock.MagicMock())
+    assert deploy.signal_group is localtests.procs.signal_group is proc.signal_group
+    assert sent == []
+    proc.signal_group(4242, 15)
+    assert sent == [(4242, 15)]

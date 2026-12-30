@@ -71,6 +71,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from . import fetchretry, localcfg
+from .proc import signal_group
 
 REPO = localcfg.SWARM_REPO
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
@@ -216,6 +217,19 @@ class NotStarted(RuntimeError):
     """The test suite did not start for a reason of the host: no test ran (tangentswarm #985)."""
 
 
+DIED = 'the suite got signal '
+
+
+def died(rc, test, out):
+    """The output of a run that a signal ended (tangentswarm #1013): the signal and the test that
+    ran then, before the end of the output."""
+    try:
+        name = signal.Signals(-rc).name
+    except ValueError:
+        name = 'unknown'
+    return f"{DIED}{-rc} ({name}) and ended in {test or 'an unknown test'}: no result. {out[-200:]}"
+
+
 NO_PYTEST = re.compile(r'\S+: No module named pytest\b.*')  # the whole output of `python -m pytest` then
 
 
@@ -305,7 +319,7 @@ def current_test(path):
 
 
 def run_watched(argv, cwd=None, env=None, timeout=TEST_TIMEOUT, per_test=PER_TEST_TIMEOUT, current=None,
-                poll=None, proc=Path('/proc'), kill=os.kill, killpg=os.killpg, clock=time.monotonic):
+                poll=None, proc=Path('/proc'), kill=os.kill, killpg=signal_group, clock=time.monotonic):
     """tangentswarm #470: run the test suite with a hard timeout and a per-test timeout.
     The suite runs in its own session, and each of its processes carries a TAG_ENV tag. When the
     whole run passes timeout s, or one test (the `current` file of tests/testwatch.py) runs past
@@ -440,7 +454,8 @@ class Deploy:
         """(passed, output, hung, child) of the full suite on target, in a scratch worktree. hung
         is None, or the node id of the test that ran when the run timed out ('' when unknown).
         child: hung is the one failed test, failed by a child process past its own timeout
-        (child_timeout, tangentswarm #604). Raises NotStarted when no test could run."""
+        (child_timeout, tangentswarm #604). Raises NotStarted when no test could run.
+        A suite that a signal ended (tangentswarm #1013) has no result: it counts as hung."""
         tree = self.scratch / target[:12]
         current = self.scratch / f"{target[:12]}.current"
         report = self.scratch / f"{target[:12]}.junit.xml"
@@ -459,8 +474,10 @@ class Deploy:
                                 watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
             if not_started(rc, out):
                 raise NotStarted(f"the test suite did not start with {self.python}: {out[-300:]}")
-            hung = (current_test(current)[0] or '') if rc == 124 else None
-            child = None if rc in (0, 124) else child_timeout(report, tree)
+            hung = (current_test(current)[0] or '') if rc == 124 or rc < 0 else None
+            if rc < 0:
+                out = died(rc, hung, out)
+            child = None if rc in (0, 124) or rc < 0 else child_timeout(report, tree)
             return rc == 0, out, hung if child is None else child, child is not None
         finally:
             self.drop_tree(tree)
@@ -562,13 +579,14 @@ class Deploy:
             if child:
                 row['child_timeout'] = True
             where = f"a child process of {hung}" if child else (hung or 'an unknown test')
-            row['detail'] = f"tests timed out in {where}: " + out[-800:]
+            how = 'was ended by a signal' if out.startswith(DIED) else 'timed out'
+            row['detail'] = f"the test run {how} in {where}: " + out[-800:]
             n = timeouts(target, self.log) + 1  # this run is not in the log yet
             again = n < TIMEOUT_TRIES
-            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {where}: "
+            self.report(f"tangentswarm main {target[:8]}: the test run {how} in {where}: "
                         f"not deployed, the services stay on {prev[:8]}. "
                         + ('The next deploy pass tries it once more. ' if again else
-                           f"{n} runs timed out: no more automatic tries. ") + out[-400:],
+                           f"{n} runs had no result: no more automatic tries. ") + out[-400:],
                         key=f"deploy:{self.sha}:timeout:{n}")  # each timeout wakes MethBot: not deduped away
             return
         if not ok:

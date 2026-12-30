@@ -21,7 +21,7 @@ When main moved since, the suite runs again.
               pass   no reason
               wait   the suite runs, waits for another PR's run, or main itself is red
               red    the suite failed: rework for the worker, as red CI is (#531)
-              judge  the run hung or broke TRIES times: a person or a bot must look
+              judge  the run hung, broke or was ended by a signal TRIES times: a person or a bot must look
   merging   the merge itself runs in this block. It holds one lock, and reads main and the result
             again under it: two merges can never both use a result of the same main. The wait for
             the lock and the read of main take time, so the caller then reads the card and the PR

@@ -35,8 +35,19 @@ def test_memory_handles_unset_limits():
 
 
 def test_memory_refuses_unreadable_slice():
-    with pytest.raises(RuntimeError):
-        L.memory(show=lambda s: "MemoryCurrent=[not set]\n", meminfo=meminfo(1))
+    for text in ('', 'MemoryCurrent=\n', 'MemoryCurrent=[not set]\nActiveState=active\n'):  # no bus; no number
+        with pytest.raises(RuntimeError):
+            L.memory(show=lambda s: text, meminfo=meminfo(1))
+
+
+@pytest.mark.parametrize('state', ['ActiveState=inactive\n', 'ActiveState=failed\n', ''])
+def test_a_slice_that_does_not_run_uses_no_memory(state):
+    """tangentswarm #1013: the user manager was stopped and nothing had started the slice again. Each
+    launch failed with "cannot read swarm-workers.slice MemoryCurrent: '[not set]'"."""
+    m = L.memory(show=lambda s: show('[not set]')(s) + 'ControlGroup=\n' + state, meminfo=meminfo(4000000),
+                 loadavg=lambda: (0, 0, 0))
+    assert m['current'] == m['total'] == m['cache'] == 0 and L.headroom(m) == 4831838208
+    assert L.memory_admits(dict(m, high=L.FLOOR, avail=L.AVAIL_MIN + 1))
 
 
 def test_admits_needs_cpu_load_under_the_per_cpu_limit(monkeypatch):

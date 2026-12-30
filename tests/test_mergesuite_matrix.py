@@ -314,6 +314,29 @@ def test_only_a_suite_that_did_not_start_is_a_fault_of_the_host(gate, monkeypatc
     assert M.run(TS, 7, H1, d=d)['status'] == state
 
 
+@pytest.mark.parametrize('sig', ['SIGKILL', 'SIGTERM'])
+def test_a_suite_that_a_signal_ended_is_no_failure_of_the_pr(gate, monkeypatch, tmp_path, sig):
+    """tangentswarm #1013: PR #1016 was sent back with a log of dots only. A real child process."""
+    monkeypatch.setattr(M, 'TRIES', 2)
+    monkeypatch.setattr(M, 'merged_commit', lambda d, n, head: ('c' * 40, MAIN, ''))
+    child = ("import os, signal; print('....', flush=True); "
+             f"open(os.environ['{D.CURRENT_ENV}'], 'w').write('tests/test_x.py::test_y\\n'); "
+             f"os.kill(os.getpid(), signal.{sig})")
+
+    def run(argv, cwd=None, env=None, timeout=None, watch=None):
+        return D.run_watched([sys.executable, '-c', child], env=env, timeout=60, poll=0.1, **watch) if watch else (0, '')
+    d = D.Deploy(H1, 7, live='/live', python=sys.executable, scratch=tmp_path / 's', run=run)
+    w = World([ready()], repo=TS)
+    for _ in range(M.TRIES):
+        m = w.m(7)
+        assert m.run()['state'] == 'refused' and m.wait
+        rec = M.run(TS, 7, H1, d=d)
+        assert rec['status'] in M.BROKEN and sig in rec['detail'] and 'tests/test_x.py::test_y' in rec['detail']
+    m = w.m(7)
+    assert m.run()['state'] == 'refused' and not m.wait and not m.red  # a judgment, no rework
+    assert w.ex.moves == [] and not w.merges()
+
+
 def test_a_second_runner_leaves_the_first_ones_record_alone(gate):
     M.start(TS, 7, H1, MAIN)
 
