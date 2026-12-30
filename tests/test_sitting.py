@@ -135,6 +135,14 @@ SWEEP_NOTE = ('The hourly sweep moved this plan from Active to Backlog at 6:02 A
               'It is now in Discuss, which the launcher does not pick.')  # platform #1415: no marker
 
 
+def seed(reported):
+    """Write the state file as an earlier run left it. Returns its path."""
+    path = sitting.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'reported': reported}))
+    return path
+
+
 @pytest.mark.parametrize('note', [
     f'The card is in Discuss on purpose.\n\n{webhook.NOTE_MARK}',
     SWEEP_NOTE,
@@ -168,15 +176,49 @@ def test_a_note_recorded_as_an_answer_does_not_hide_a_later_real_answer():
     s, note = Sent(), comment(SWEEP_NOTE, T0 + H)
     card = node(1415, board.DISCUSS, T0, kind='Issue', comments=[note])
     k = sitting.key(sitting.cards_from_board(Gql({4: [card]}), board.DEFAULT)[0])
-    path = sitting.state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'reported': {k: sitting.ANSWERED}}))
+    path = seed({k: sitting.ANSWERED})
     run(Gql({4: [card]}), T0 + 26 * H, s)
     assert s.bodies == []  # no second report of the same stay
     assert json.loads(path.read_text())['reported'] == {k: sitting.WAITING}
     real = node(1415, board.DISCUSS, T0, kind='Issue', comments=[note, comment('Do A.', T0 + 27 * H)])
     run(Gql({4: [real]}), T0 + 28 * H, s)
     assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+def test_a_real_answer_after_a_note_recorded_as_an_answer_is_reported_on_the_first_run():
+    s = Sent()
+    g = Gql({4: [node(1415, board.DISCUSS, T0, kind='Issue', comments=[
+        comment(SWEEP_NOTE, T0 + H), comment('Do A.', T0 + 2 * H)])]})
+    k = sitting.key(sitting.cards_from_board(g, board.DEFAULT)[0])
+    seed({k: sitting.ANSWERED})
+    run(g, T0 + 26 * H, s)
+    run(g, T0 + 27 * H, s)
+    assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+@pytest.mark.parametrize('before', [[], [comment(SWEEP_NOTE, T0 + H)]], ids=['no note', 'old note'])
+def test_a_stale_read_does_not_lower_an_answer_that_another_run_reported(before):
+    """Codex on PR #1028: the cards are read before the lock. Run A reads "waiting", run B reports
+    the answer, then A takes the lock with its old read. The next run must not report again."""
+    def read(*more):
+        g = Gql({4: [node(1, board.NEEDS_INPUT, T0, comments=[*before, *more])]})
+        return sitting.stuck(sitting.cards_from_board(g, board.DEFAULT), T0 + 30 * H, 24)
+    s, old, new = Sent(), read(), read(comment('A.', T0 + 26 * H))
+    for found in (new, old, new):
+        sitting.report(found, {4}, T0 + 30 * H, apply=True, send=s, hours=24)
+    assert len(s.bodies) == 1 and 'the swarm missed his answer' in s.bodies[0]
+
+
+def test_an_old_record_of_a_real_answer_is_not_reported_again():
+    """A plain "answered" record with no swarm note behind it is right: no repeat, also when a
+    read does not show the answer or a note came after it."""
+    s, ans = Sent(), comment('A.', T0 + H)
+    cards = [node(1, board.NEEDS_INPUT, T0, comments=cs) for cs in ([ans], [], [ans, comment(SWEEP_NOTE, T0 + 2 * H)])]
+    k = sitting.key(sitting.cards_from_board(Gql({4: cards[:1]}), board.DEFAULT)[0])
+    seed({k: sitting.ANSWERED})
+    for c in cards + cards[:1]:
+        run(Gql({4: [c]}), T0 + 26 * H, s)
+    assert s.bodies == [] and json.loads(sitting.state_path().read_text())['reported'] == {k: sitting.ANSWERED}
 
 
 def test_the_worker_briefs_tell_a_worker_to_mark_its_notes():

@@ -417,6 +417,12 @@ NOTE_OPENINGS = ('Held first start: ', 'Closed by the column sweep (tangentswarm
                  'The hourly sweep moved this plan from Active to Backlog')
 
 
+def old_note(body):
+    """True for a swarm note from before it had a marker (NOTE_OPENINGS, tangentswarm #1024)."""
+    b = body or ''
+    return SWARM_MARK not in b and b.lstrip().startswith(NOTE_OPENINGS)
+
+
 def ours(body):
     """A comment the swarm itself posted (as tangentstorm through gh): never relayed back,
     never a Michal comment. tangentswarm #651: any `<!-- swarm-...` marker counts (the
@@ -425,7 +431,7 @@ def ours(body):
     from .readysweep import is_note  # tangentswarm #441: the Ready sweep's card note
     b = body or ''
     return (b.strip().lower() == '@codex review' or SWARM_MARK in b or any(m in b for m in OUR_MARKS)
-            or is_note(b) or b.lstrip().startswith(NOTE_OPENINGS))
+            or is_note(b) or old_note(b))
 
 
 def worker_status(body):
