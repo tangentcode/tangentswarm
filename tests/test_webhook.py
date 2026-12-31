@@ -1002,8 +1002,10 @@ def test_worker_status_comment_on_project_6_is_log_only_with_no_wake(repo, body,
 @pytest.mark.parametrize('is_pr', [True, False])
 def test_michals_plain_comment_on_project_6_is_log_only_with_no_wake(repo, is_pr):
     acts, ex = run_all('issue_comment', comment(repo, 'Please also cover rejects.', is_pr=is_pr), col=board.TRIAGE)
-    assert [a.kind for a in acts] == ['log-only'] and 'owner bot reads it' in acts[0].why
-    assert ex.wakes == [] and ex.relays == []
+    # tangentswarm #1033: it is an answer when the card is in Needs Input; the executor reads the column
+    assert [a.kind for a in acts] == ['relay' if is_pr else 'issue_comment'] and acts[0].args['answer']
+    assert any('logged only, its owner bot reads it' in d for d in ex.done)
+    assert ex.wakes == [] and ex.relays == [] and ex.calls == []
 
 
 @pytest.mark.parametrize('repo', P6)
@@ -2504,10 +2506,16 @@ def test_a_late_status_page_reply_is_not_relayed_out_of_needs_input():
     assert any('status page reply while in' in d for d in ex.done)
 
 
-@pytest.mark.parametrize('payload', [
-    comment(P6[0], REPLY, is_pr=False), comment(P6[0], 'BLOCKED ' + REPLY), comment(P6[0], REPLY + '\nmore text')])
-def test_other_project_6_comments_stay_log_only(payload):
+def test_other_project_6_comments_stay_log_only():
+    payload = comment(P6[0], 'BLOCKED ' + REPLY)
     assert [a.kind for a in W.classify('issue_comment', payload)] == ['log-only']
+
+
+@pytest.mark.parametrize('payload', [comment(P6[0], REPLY, is_pr=False), comment(P6[0], REPLY + '\nmore text')])
+def test_other_replies_on_project_6_do_nothing_out_of_needs_input(payload):
+    """tangentswarm #1033: they can be an answer (classify), but only for a card in Needs Input."""
+    acts, ex = run_all('issue_comment', payload, col=board.IN_PROGRESS)
+    assert acts[0].args['answer'] and ex.relays == [] and ex.wakes == [] and ex.calls == [] and ex.errors == []
 
 
 def test_the_marker_of_another_author_is_not_a_status_page_reply():

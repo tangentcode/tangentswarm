@@ -119,6 +119,7 @@ card goes to Auto Review and "@codex review" is posted for that head. A push to 
 is left to the Stop hook: a worker often pushes a draft and goes on working.
 """
 import argparse
+import contextlib
 from datetime import datetime
 import hashlib
 import hmac
@@ -526,6 +527,29 @@ def no_relay_skip(repo, user, body, n):
     return [Action('log-only', n, why)]
 
 
+def flow_answer(repo, c, n, is_pr, ask=None):
+    """tangentswarm #1033: the action of a comment or review that may answer a Needs Input question
+    on a board without staging whose flow the swarm runs: Michal's own words, minbot's relay of
+    them, or an answer that the board's owner bot posted with his login (MethBot, cornerbot).
+    michal_said tells them from a swarm note, a question and the swarm's own comment (the
+    `<!-- swarm-` markers, #1024). answer: it acts only while the card is in Needs Input, which
+    the executor reads; in any other column it is only logged, as before. ask: the action of
+    revision_action for the same text, which keeps its own rule for Human Review. None for any
+    other text, for platform, and for a manager board (its cards never start a worker, #1022)."""
+    body = c.get('body') or ''
+    if repo == REPO or not board.is_flow_repo(repo) or not body.strip() or not michal_said(c) or worker_status(body):
+        return None
+    if ask:
+        ask[0].args.update(answer=True)
+        return ask
+    args = dict(author=MICHAL, body=said_text(body)[:2000], url=c.get('html_url'), answer=True,
+                created=c.get('created_at') or c.get('submitted_at'))
+    if STATUS_REPLY_RE.search(body):
+        args['status_reply'] = True
+    return [Action('relay' if is_pr else 'issue_comment', n,
+                   f"{localcfg.HUMAN}'s comment on {repo}#{n}: an answer when its card is in {board.NEEDS_INPUT}", args)]
+
+
 def p6_merge_ready(repo, user, body, n):
     """tangentswarm #89: the worker's `MERGE-READY <full sha>` comment on a Project 6 PR (the
     fallback of its done report): verify and merge at that sha, with no AI (p6merge). None for
@@ -654,7 +678,7 @@ def _classify(event, p):
         if minbot_relay(c.get('user'), body):  # tangentswarm #249: Michal's words, posted by minbot
             skip = no_relay_skip(repo, {'login': MICHAL}, body, n)
             if skip:
-                return ask or skip
+                return flow_answer(repo, c, n, is_pr, ask) or ask or skip
             args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')),
                         created=c.get('created_at'), **rev)
             return [Action('relay' if is_pr else 'issue_comment', n,
@@ -677,8 +701,8 @@ def _classify(event, p):
         if login(c.get('user')).endswith('[bot]'):
             return [Action('skip', pr=n, why=f"bot comment by {login(c.get('user'))}")]
         skip = no_relay_skip(repo, c.get('user'), body, n)
-        if skip:
-            return ask or skip
+        if skip:  # tangentswarm #1033: an answer to a Needs Input question is relayed there too
+            return flow_answer(repo, c, n, is_pr, ask) or ask or skip
         if is_pr:
             return [Action('relay', n, f"comment by {login(c.get('user'))} on PR #{n}",
                            dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url'),
@@ -702,7 +726,7 @@ def _classify(event, p):
             return [Action('skip', pr=n, why='review on a draft PR')]
         skip = no_relay_skip(repo, r.get('user'), r.get('body'), n)
         if skip:
-            return ask or skip
+            return flow_answer(repo, r, n, True, ask) or ask or skip
         if ask and not ((r.get('body') or '').strip() and login(r.get('user')) == MICHAL):
             return ask  # no text to relay in another column, or the owner bot's review
         if (r.get('body') or '').strip():
@@ -1141,6 +1165,11 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
 LINKED_FIELDS = """number repository{nameWithOwner} labels(first:50){pageInfo{hasNextPage} nodes{name}}
   projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}"""
+
+
+# tangentswarm #1033: an answered issue with no PR: its state, title and newest questions
+ISSUE_ASKED_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)'
+                 '{issue(number:$n){state title comments(last:50){nodes{body createdAt}}}}}')
 
 
 TRIAGE_ISSUE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
@@ -2217,14 +2246,19 @@ class Executor:
     def do_relay(self, a):
         if a.args.get('revision') and self.send_back_revision(a):
             return
-        if a.args.get('in_review'):
+        only_answer = a.args.get('answer')  # tangentswarm #1033: a board without staging (flow_answer)
+        if a.args.get('in_review') and not only_answer:
             return self.note(f"#{a.pr}: revisions requested while not in {board.HUMAN_REVIEW}: no relay")
         item, col = self.card(a.pr)
-        answerer = a.args.get('author') == MICHAL or a.args.get('owner_bot')  # tangentswarm #450
+        answerer = a.args.get('author') == MICHAL or a.args.get('owner_bot') or only_answer  # tangentswarm #450
         if col == board.NEEDS_INPUT and answerer and not worker_status(a.args.get('body')):
             return self.answer_by_comment(a, item)
+        if a.args.get('in_review'):
+            return self.note(f"#{a.pr}: revisions requested while not in {board.HUMAN_REVIEW}: no relay")
         if a.args.get('status_reply'):  # tangentswarm #832: an answer only while the card is in Needs Input
             return self.note(f"#{a.pr}: status page reply while in {col}: no relay")
+        if only_answer:
+            return self.note(f"#{a.pr}: {localcfg.HUMAN}'s comment while in {col}: logged only, its owner bot reads it")
         if answerer and self.answered_with(a.pr, a.args.get('body')):
             # tangentswarm #249: the same answer came on the issue first and revived the worker
             return self.note(f"#{a.pr}: comment while in {col}: the same answer was relayed already")
@@ -2247,6 +2281,9 @@ class Executor:
                 return
         if a.args.get('owner_bot'):
             return self.note(f"issue #{a.pr}: owner bot comment: no Needs Input PR")
+        if a.args.get('answer'):  # tangentswarm #1033: a board without staging: never a triage wake
+            return self.note(f"issue #{a.pr}: {localcfg.HUMAN}'s comment with no {board.NEEDS_INPUT} card: "
+                             "logged only, its owner bot reads it")
         if a.args.get('via'):  # a minbot relay that answers no question: as before, not acted on
             return self.note(f"issue #{a.pr}: minbot relay of {localcfg.HUMAN}'s words: no Needs Input PR")
         item, col = self.card(a.pr)
@@ -2259,26 +2296,129 @@ class Executor:
         """tangentswarm #249: Michal's comment (or minbot's relay of it) on an issue whose open PR
         has its card in Needs Input is his answer, the same as on the PR (answer_by_comment).
         True when such a PR was found. The column is read again for each PR just before the
-        relay; the claim per PR makes the same answer on the issue and the PR revive once."""
-        found = False
-        for n in self.prs_closing(a.pr):
-            item, col = self.card(n)
-            if col != board.NEEDS_INPUT:
+        relay; the claim per PR makes the same answer on the issue and the PR revive once.
+        tangentswarm #1033: on a board without staging the PR can be in another repo of the swarm
+        (`Closes OWNER/REPO#N`), and an issue that no open PR closes can wait in Needs Input itself
+        (answer_issue_card)."""
+        found, prs = False, self.closing_prs(a.pr)
+        for repo, n in prs:
+            if repo != self.repo and (self.platform() or not self.relays_answers(repo)):
                 continue
-            found = True
-            self.answer_by_comment(Action('relay', n, a.why, dict(a.args)), item)
+            with self.in_repo(repo):
+                item, col = self.card(n)
+                if col != board.NEEDS_INPUT:
+                    continue
+                found = True
+                self.answer_by_comment(Action('relay', n, a.why, dict(a.args)), item)
+        if not prs and not self.platform() and board.is_flow_repo(self.repo):
+            return self.answer_issue_card(a)
         return found
 
-    def prs_closing(self, issue):
-        """The open PRs of this repo that close issue (the link needs_input and ANSWERS_Q use)."""
+    @staticmethod
+    def relays_answers(repo):
+        b = board.for_repo(repo)
+        return bool(b and (b.staging or b.swarm_flow))
+
+    @contextlib.contextmanager
+    def in_repo(self, repo):
+        """The action's repo and board are repo's inside the block (tangentswarm #1033)."""
+        was = self.repo, self.board_
+        if repo != self.repo:
+            self.repo, self.board_ = repo, board.for_repo(repo)
+        try:
+            yield
+        finally:
+            self.repo, self.board_ = was
+
+    def closing_prs(self, issue):
+        """[(repo, number)] of the open PRs, in any repo, that close issue of this repo (the link
+        needs_input and ANSWERS_Q use)."""
         owner, name = self.repo.split('/')
         d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{issue(number:{int(issue)})'
                           '{closedByPullRequestsReferences(first:10,includeClosedPrs:false)'
                           '{nodes{number state repository{nameWithOwner}}}}}}')
         i = ((d or {}).get('repository') or {}).get('issue') or {}
-        return [p['number'] for p in (i.get('closedByPullRequestsReferences') or {}).get('nodes') or []
-                if (p.get('repository') or {}).get('nameWithOwner') == self.repo
-                and (p.get('state') or 'OPEN') == 'OPEN' and p.get('number')]
+        return [((p.get('repository') or {}).get('nameWithOwner'), p['number'])
+                for p in (i.get('closedByPullRequestsReferences') or {}).get('nodes') or []
+                if (p.get('state') or 'OPEN') == 'OPEN' and p.get('number')]
+
+    def answer_issue_card(self, a):
+        """tangentswarm #1033: an answer on an issue that no open PR closes, on a board without
+        staging. When its own card is in Needs Input, the card goes to Active (the working column
+        of an issue there) and a worker is started on the issue with the answer. True when the
+        card waits in Needs Input. Once per question: the claim also keeps the card move's own
+        event (do_answered) quiet. A start that fails gives back the claim and the column, and
+        raises, so swarmbot is woken and the next answer or a replay tries again."""
+        n = a.pr
+        item, col = self.card_direct(n)
+        if not item or col != board.NEEDS_INPUT:
+            return False
+        if a.args.get('status_reply'):  # the page moves this card itself, or leaves it as he chose (#832)
+            self.note(f"issue #{n}: status page reply: the page moves the card")
+            return True
+        from . import tslaunch
+        from .stophook import QUESTION_MARK
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](ISSUE_ASKED_Q, owner=owner, name=name, n=int(n))
+        issue = ((d or {}).get('repository') or {}).get('issue') or {}
+        if (issue.get('state') or '').upper() != 'OPEN':
+            self.note(f"issue #{n}: answered, but it is not open: left alone")
+            return True
+        asked = max((c.get('createdAt') or '' for c in (issue.get('comments') or {}).get('nodes') or []
+                     if QUESTION_MARK in (c.get('body') or '')), default='')
+        made = a.args.get('created')
+        if made and asked and made <= asked:
+            self.note(f"issue #{n}: the comment of {made} is older than the newest question ({asked}): not an answer")
+            return True
+        if self.dry:
+            self.note(f"would move issue #{n} to {board.ACTIVE} and start a worker with the answer")
+            return True
+        if not self.claim_answer(n):
+            self.note(f"issue #{n}: the answer was taken already: no second start")
+            return True
+        moved = False
+
+        def back():  # Codex on PR #1042: a newer move by a person or another handler stays
+            item, col = self.card_direct(n)
+            if item and col == board.ACTIVE:
+                self.issue_to(dict(item=item, col=col, n=n, repo=self.repo), self.board_, board.NEEDS_INPUT)
+            else:
+                self.note(f"issue #{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved back")
+        try:
+            item, col = self.card_direct(n)  # again: the question read and the claim came between
+            if not item or col != board.NEEDS_INPUT:
+                self.release_answer(n)
+                self.note(f"issue #{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: "
+                          "not moved, no worker start")
+                return True
+            self.issue_to(dict(item=item, col=col, n=n, repo=self.repo), self.board_, board.ACTIVE)
+            moved = True
+            if (self.repo, int(n)) in tslaunch.in_flight():
+                self.note(f"issue #{n}: answered; a worker start is on its way already: {board.ACTIVE}")
+                return True
+            # The launcher does not read the issue's column, so a newer hold must stop the start here.
+            # Needs Input is let through: a read right after the move can still show the old column.
+            _, col = self.card_direct(n)
+            if col not in (board.ACTIVE, board.NEEDS_INPUT):
+                self.release_answer(n)
+                self.note(f"issue #{n}: the card was moved to {col or 'no column'} meanwhile: no worker start")
+                return True
+            tslaunch.queue(self.repo, n, issue.get('title') or '', brief=self.answer_text_for(a))
+        except BaseException:
+            self.release_answer(n)
+            if moved:
+                self.back_to_needs_input(back, n)
+            raise
+        self.note(f"issue #{n}: answered: {board.ACTIVE}, and a worker start is queued with the answer")
+        return True
+
+    def back_to_needs_input(self, move, n):
+        """Undo the move of an answered card whose worker start failed (tangentswarm #1033). A failed
+        undo is a note: the first error is the one to report."""
+        try:
+            move()
+        except Exception as e:
+            self.note(f"#{n}: not moved back to {board.NEEDS_INPUT} ({type(e).__name__}: {str(e)[:120]})")
 
     def closing_issues(self, n):
         """The issues PR n closes, with their repository (a cross-repo "Fixes o/r#17" is
@@ -2800,10 +2940,9 @@ class Executor:
         stale = self.older_than_question(n, a.args.get('created'))
         if stale:
             return self.note(stale)
-        said = ' '.join(said_text(a.args.get('body')).split())[:600]
-        who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else localcfg.HUMAN  # tangentswarm #450
-        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: {who} answered ({a.args.get('url')}): "
-                                                  f"{said} Build it, then push.", body=a.args.get('body'))
+        # tangentswarm #1033: a board without staging starts a worker when none is left
+        start = {} if self.platform() else dict(start=lambda text: self.start_answered(n, a, text))
+        ok, note = self.deliver_answer(n, lambda: self.answer_text_for(a), body=a.args.get('body'), **start)
         if ok is None:
             return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
         if not ok:
@@ -2820,6 +2959,53 @@ class Executor:
         self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
                   else f"#{n}: {localcfg.HUMAN}'s comment relayed as his answer ({note})")
 
+    def answer_text_for(self, a):
+        """The line that gives the answer of comment action a to a worker."""
+        said = ' '.join(said_text(a.args.get('body')).split())
+        if len(said) > 600:
+            said = said[:600] + ' [cut: read the whole comment at the link]'
+        who = localcfg.HUMAN
+        if a.args.get('owner_bot'):  # tangentswarm #450
+            who = f"the owner bot {a.args.get('author')}"
+        elif a.args.get('answer') and OWNER_BOT_ANSWER_RE.match(said):
+            who = f"{localcfg.HUMAN} or the board's owner bot"  # #1033: one login; the text names the author
+        return f"Coordinator: #{a.pr}: {who} answered ({a.args.get('url')}): {said} Build it, then push."
+
+    def start_answered(self, n, a, text):
+        """tangentswarm #1033: (ok, note): PR n of a board without staging is answered and no Claude
+        took the answer. With no live Claude and no parked session, a worker is started on the PR
+        with the answer as its brief (boardflow.rework_start, as for a send-back, #691). The card
+        goes to In Progress first: the launcher starts nothing on a card in Needs Input. A start
+        that fails moves it back, so the question still waits. Never on a manager board (#1022)."""
+        from . import boardflow, noissue
+        import types
+        if self.dry or not board.is_flow_repo(self.repo):
+            return False, 'no worker start on this board'
+        pr = self.pr_full(n) or {}
+        head, branch = pr.get('headRefOid') or '', pr.get('headRefName') or ''
+        if (pr.get('state') or 'OPEN') != 'OPEN' or not head or not branch:
+            return False, 'the PR is not open, or its head is not known'
+        if boardflow.has_worker(self.repo, n, branch):
+            return False, 'its worker is there, but did not take it'
+        item, col = self.card_direct(n)
+        if not item or col != board.NEEDS_INPUT:
+            return False, f"the card is in {col or 'no column'} now"
+        if not self.move(n, item, board.IN_PROGRESS, frm=board.NEEDS_INPUT):
+            return False, 'the card did not move'
+        status, note = boardflow.rework_start(
+            types.SimpleNamespace(out=self.note), self.repo, n, branch, head,
+            f"answer:{a.args.get('url')}:{a.args.get('created') or ''}", text,
+            f'an answer to its {board.NEEDS_INPUT} question', no_issue=noissue.exempt(pr), by='The swarm')
+        if status in boardflow.STARTED:
+            return True, note or 'a worker start is queued already'
+
+        def back():
+            item, col = self.card_direct(n)
+            if item and col == board.IN_PROGRESS:
+                self.move(n, item, board.NEEDS_INPUT, frm=board.IN_PROGRESS)
+        self.back_to_needs_input(back, n)
+        return False, note or f'the worker start is {status}'
+
     def older_than_question(self, n, created):
         """tangentswarm #450: why a comment made at created (ISO) does not answer PR n's newest
         Needs Input question (advance.latest_question), or None. No time (an older queued
@@ -2833,16 +3019,21 @@ class Executor:
                     "not an answer to it; not relayed, not moved")
         return None
 
-    def deliver_answer(self, n, text, body=None):
+    def deliver_answer(self, n, text, body=None, start=None):
         """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
         the answer was relayed already. The claim is kept only once the worker has the answer:
         a worker that does not take it, or any error before that (a failed read of the comments,
         the draft, the relay itself; Codex on PR #192), gives the claim back, so a replay or
-        his next answer revives the worker."""
+        his next answer revives the worker. start (tangentswarm #1033): start(text) -> (ok, note)
+        starts a worker with the answer when no worker took it."""
         if not self.claim_answer(n):
             return None, 'relayed already'
         try:
-            ok, note = self.to_worker(n, text())
+            line = text()
+            ok, note = self.to_worker(n, line)
+            if not ok and start:
+                ok, why = start(line)
+                note = why if ok else f"{note}; {why}"
         except BaseException:
             self.release_answer(n)
             raise

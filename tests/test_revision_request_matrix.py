@@ -95,7 +95,8 @@ ROWS = [
     ('p6 methodology, methbot in human review', METH, METHBOT, 'comment', '', HR, True),
 ] + [(f'p4 minbot relay in {c}: not sent back here', P4, MINBOT, 'comment', '', c, False)
      for c in OTHER if c != board.NEEDS_INPUT] + \
-    [(f'p6 michal in {c}: logged only', TS, MICHAL, 'comment', '', c, False) for c in OTHER]
+    [(f'p6 michal in {c}: logged only', TS, MICHAL, 'comment', '', c, False)
+     for c in OTHER if c != board.NEEDS_INPUT]
 
 
 @pytest.mark.parametrize('cell,repo,who,how,state,col,back', ROWS, ids=[r[0] for r in ROWS])
@@ -106,6 +107,13 @@ def test_revision_request_matrix(cell, repo, who, how, state, col, back):
         assert ex.col == IP and len(ex.moves) == 1 and board.DRAFTED == [(73, repo)]
     else:
         assert ex.col == col and ex.moves == [] and board.DRAFTED == []
+
+
+@pytest.mark.parametrize('how', ['comment', 'review'])
+def test_a_request_by_michal_in_needs_input_answers_the_question(how):
+    """tangentswarm #1033: on Project 6 too, his words on a Needs Input card are the answer."""
+    ex = run(world(TS, board.NEEDS_INPUT), ask(TS, MICHAL, how=how))
+    assert len(ex.relays) == 1 and ex.wakes == [] and board.DRAFTED == [(73, TS)]
 
 
 @pytest.mark.parametrize('repo, who, how', [(P4, 'tangentcode-minbot', 'comments'), (P4, W.MICHAL, 'reviews'),
