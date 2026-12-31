@@ -573,6 +573,44 @@ def test_the_one_asker_posts_only_for_an_opted_in_pr(vid, monkeypatch, tmp_path,
     assert len(sent) == posts and bool(r.get('posted')) is bool(posts)
 
 
+@pytest.mark.parametrize('carry', [True, False])
+@pytest.mark.parametrize('still, opts_out, tries', [
+    (None, False, 2), (lambda: True, False, 2), (lambda: False, False, 1), (None, True, 1)])
+def test_a_rate_limited_post_checks_the_guards_again_before_the_retry(vid, monkeypatch, tmp_path, carry, still,
+                                                                     opts_out, tries):
+    """Codex round 3: the carry branch rebound the name of the caller's guard, so the retry raised TypeError."""
+    from tangentswarm import codexcarry, codexrounds, ghretry, tick
+    monkeypatch.setattr(codexcarry, 'find', lambda *a, **k: ('b' * 40, 'pid', 'same patch') if carry
+                        else (None, None, 'no earlier head'))
+    labels, posts, logged = Labels({(VID, 7): ON}), [], []
+    for name in ('log_carry', 'log_round'):
+        monkeypatch.setattr(codexrounds, name, lambda *a, **k: logged.append(a) or 1)
+
+    def sh(argv):
+        if ghretry.comment_body(argv) is None:
+            return f'open {HEAD}'
+        posts.append(argv)
+        if len(posts) == 1:
+            raise RuntimeError('API rate limit exceeded')
+        return ''
+
+    def wait(s):
+        if opts_out:
+            labels.own[(VID, 7)] = OFF
+    full = {'headRefOid': HEAD, 'state': 'OPEN', 'commits': {'nodes': []}, 'comments': {'nodes': []},
+            'reviews': {'nodes': []}}
+
+    def go():
+        return codexrounds.ask(7, HEAD, 'test', full, repo=VID, sh=sh, state=tick.State(tmp_path / 's.json'),
+                               gql=labels, still=still, sleep=wait)
+    if tries == 2:
+        assert go()['kind'] == ('carry' if carry else 'ask')
+    else:
+        with pytest.raises(ghretry.Stale):
+            go()
+    assert len(posts) == tries and len(logged) == tries - 1
+
+
 def test_a_label_removed_before_the_post_of_the_ask_stops_it(vid, monkeypatch, tmp_path):
     from tangentswarm import codexrounds, ghretry, tick
     monkeypatch.setattr(ghretry, 'comment', lambda *a, **kw: pytest.fail('a post'))

@@ -559,13 +559,13 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         if gql is None:
             from .advance import hr_gate
             gql = hr_gate()['gql']
-        own, own_first = still, guard_first
+        caller_still, caller_first = still, guard_first
 
         def still():
-            return not tracking.read_alone(gql, b, repo, n) and (own is None or own())
+            return not tracking.read_alone(gql, b, repo, n) and (caller_still is None or caller_still())
 
         def first():  # the caller's own guard counts here only when it asked for it (guard_first)
-            return still() if own_first else not tracking.read_alone(gql, b, repo, n)
+            return still() if caller_first else not tracking.read_alone(gql, b, repo, n)
         guard_first = True
         if tracking.read_alone(gql, b, repo, n):
             return {'posted': False, 'kind': 'skip', 'why': tracking.why(b, repo, n), 'round': None}
