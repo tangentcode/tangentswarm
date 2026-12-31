@@ -62,6 +62,11 @@ gets the label first. swarm-webhook runs it when the label is added and when a c
 Backlog by anyone's move; each sweep runs it on every Backlog card (backlog), which also finds a
 link that was added to a card already in Backlog.
 
+tangentswarm #1039: a label that a bot or person adds by hand gets its native link from the
+`Blocked by:` comment (link_comment), whichever of the two came first. swarm-webhook runs it on
+the label event and on the comment event, and each sweep runs it as the backstop. With no such
+comment nothing is made: the sanity check reports the item (blocked-no-link).
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -432,6 +437,71 @@ def link(sh, issue, by):
     return made
 
 
+def link_comment(repo, n, gql=None, sh=None):
+    """tangentswarm #1039: give the open item repo#n with the label the native "Blocked by" links
+    that its latest hold comment names, under the item's lock (a hold or a lift of it never runs
+    at the same time) and on fresh reads. Safe to run again. A failed read or link raises, and the
+    next sweep tries again. Returns {'state', 'why'}: linked or skip."""
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):
+        gql, sh = gql or _gql(), sh or _sh
+        return _link_comment(repo, int(n), read_item(gql, repo, n), gql, sh)
+
+
+def _link_comment(repo, n, item, gql, sh):
+    """link_comment() of the item as just read; the caller has its lock. The links go on the issue,
+    or on each issue that a PR closes (hold_issues), and name each comment blocker that is open (a
+    PR counts as the issues it closes). An item with an open native link that the comment does not
+    name has its hold already: nothing is added. An open link that the comment does name can be the
+    first half of a pass that failed, so the rest is made."""
+    from . import blockers as N
+    what = f"{repo}#{n}"
+
+    def skip(why):
+        return _res('skip', f"{what}: {why}: no link made")
+    if not item:
+        raise HoldError(f"{what} could not be read")
+    if item.get('state') != 'OPEN' or not is_blocked(_names(item)):
+        return skip(f"it is not an open item with the {LABEL} label")
+    said = _current(item)[1]
+    if not said:
+        return skip('it has no `Blocked by: owner/repo#N` comment')
+    try:
+        issues = hold_issues(item, repo, n)
+    except HoldError as e:
+        return skip(str(e))
+    states, by, bad = blocker_states(gql, said), [], []
+    for b in said:
+        if states[b] in ('CLOSED', 'MERGED'):
+            continue
+        if states[b] is None:  # a wrong name, or a failed read: the next sweep reads it again
+            bad.append(f"the blocker {ref(b)} could not be read")
+            continue
+        try:  # one blocker that no link can name does not stop the others
+            by += [x for x in blocker_issues(gql, [b]) if x not in by]
+        except HoldError as e:
+            bad.append(str(e))
+    by = [b for b in by if b not in issues and (b in said or blocker_states(gql, [b])[b] == 'OPEN')]
+    if not by:
+        return skip('; '.join(bad) or 'its comment names no other open item')
+    have = {i: N.fetch_states(i[0], i[1], sh=sh) for i in issues}
+    other = sorted({ref(b) for h in have.values() for b, st in h.items()
+                    if st != 'CLOSED' and b not in by and b not in said})
+    if other:
+        return skip(f"it has an open native link to {', '.join(other)}")
+    if all(b in h for h in have.values() for b in by):
+        return skip('its native links are there')
+    # the label, the comment or the closing links can change during the reads above
+    now = read_item(gql, repo, n)
+    if (now.get('state') != 'OPEN' or not is_blocked(_names(now)) or _current(now) != _current(item)
+            or (now.get('__typename') == 'PullRequest' and _closes(now, repo) != issues)):
+        return skip('it changed during the reads; its own event or the next sweep looks again')
+    made = [f"{ref(i)} by {ref(b)}" for i in issues for b in link(sh, i, by)]
+    why = f"native \"Blocked by\" link made from the comment: {', '.join(made)}"
+    _log('link', repo, n, [why] + bad)
+    return _res('linked', f"{what}: {why}" + (f" ({'; '.join(bad)})" if bad else ''))
+
+
 def _label(sh, repo, n):
     sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
 
@@ -529,7 +599,17 @@ def _check(repo, n, gql, sh, wake, dry):
     open_ = [ref(b) + (' (not readable)' if states[b] is None else '') for b in blockers
              if states[b] not in ('CLOSED', 'MERGED')]
     if open_:
-        return _res('held', f"{what} stays held: {', '.join(open_)} not closed")
+        why = f"{what} stays held: {', '.join(open_)} not closed"
+        # tangentswarm #1039: the backstop of the label and comment events. An issue whose native
+        # links cover its comment (the usual hold) needs no more reads.
+        if said and not dry and (item.get('__typename') == 'PullRequest' or any(b not in native for b in said)):
+            try:
+                r = _link_comment(repo, int(n), item, gql, sh)
+                why += f"; {r['why']}" if r['state'] == 'linked' else ''
+            except Exception as e:
+                why += (f"; its native link could not be made ({type(e).__name__}: {str(e)[:120]}): "
+                        "the next pass tries again")
+        return _res('held', why)
     if dry:
         return _res('lifted', f"would lift the hold of {what}: {', '.join(ref(b) for b in blockers)} closed")
     hold_id = _hold_id(at)

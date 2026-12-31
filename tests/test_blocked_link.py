@@ -1,0 +1,222 @@
+"""tangentswarm #1039: an item with the `blocked` label and a `Blocked by: owner/repo#N` comment, in
+either order, gets the native "Blocked by" link. Every GitHub call is a fake: no network."""
+import threading
+
+import pytest
+
+from tangentswarm import blocked as B, webhook as W
+from test_blocked import PTW, TS, Hub
+
+N, BY = 1026, 1003
+LINE = f'Blocked by: {TS}#{BY}'
+ME = (TS, N)
+
+
+def world(labels=(), comments=(), kind='Issue', closes=(), state='OPEN'):
+    h = Hub().add(TS, N, state, labels=labels, comments=comments, kind=kind, closes=closes)
+    for n in (BY, 7):
+        h.add(TS, n, kind='Issue')
+    return h
+
+
+def links(h):
+    return [c for c in h.calls if 'dependencies/blocked_by' in ' '.join(c)]
+
+
+def label_event(repo=TS, n=N, event='issues', name='blocked'):
+    return event, {'action': 'labeled', 'label': {'name': name}, 'repository': {'full_name': repo},
+                   'sender': {'login': 'x'}, 'issue' if event == 'issues' else 'pull_request':
+                   {'number': n, 'state': 'open', 'draft': True, 'base': {'ref': 'main'}}}
+
+
+def comment_event(body=LINE, repo=TS, n=N, action='created', who='tangentstorm', pr=False):
+    issue = {'number': n, 'state': 'open', 'labels': [], **({'pull_request': {}} if pr else {})}
+    return 'issue_comment', {'action': action, 'repository': {'full_name': repo}, 'sender': {'login': who},
+                             'issue': issue, 'comment': {'body': body, 'user': {'login': who}}}
+
+
+def deliver(h, ev):
+    """The blocked_link actions of one delivery, run by the real executor. Returns it."""
+    ex = W.Executor(g={'gql': h.gql}, sh=h.sh)
+    ex.wakes = []
+    ex.wake = lambda *a, **k: ex.wakes.append(a)
+    for a in W.classify(*ev, poke=False):
+        if a.kind == 'blocked_link':
+            ex.run(a)
+    return ex
+
+
+def kinds(ev):
+    return [a.kind for a in W.classify(*ev, poke=False)]
+
+
+# -- the three cases of the issue ------------------------------------------------------------------
+
+def test_label_then_comment_makes_the_link():
+    h = world(labels=['blocked'])
+    assert deliver(h, label_event()).errors == [] and links(h) == []
+    h.comment(TS, N, LINE)
+    assert deliver(h, comment_event()).errors == []
+    assert h.deps == {ME: [(TS, BY)]}
+
+
+def test_comment_then_label_makes_the_link():
+    h = world(comments=[LINE])
+    assert deliver(h, comment_event()).errors == [] and links(h) == []
+    h.items[ME]['labels'].append('blocked')
+    assert deliver(h, label_event()).errors == []
+    assert h.deps == {ME: [(TS, BY)]}
+
+
+def test_a_label_with_no_comment_is_left_for_the_sanity_check():
+    h = world(labels=['blocked'], comments=['It waits.'])
+    assert deliver(h, label_event()).errors == []
+    B.check(TS, N, gql=h.gql, sh=h.sh)
+    assert h.calls == [] and h.items[ME]['labels'] == ['blocked']
+
+
+# -- the events --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('who', ['tangentstorm', 'swarmbot', 'someapp[bot]'])
+@pytest.mark.parametrize('pr', [True, False])
+@pytest.mark.parametrize('action, want', [('created', True), ('edited', True), ('deleted', False)])
+def test_a_blocked_by_comment_by_anyone_is_an_event(who, pr, action, want):
+    assert ('blocked_link' in kinds(comment_event(who=who, pr=pr, action=action))) is want
+
+
+def test_a_comment_keeps_its_other_actions():
+    said = kinds(comment_event('It waits.', who=W.MICHAL))
+    assert kinds(comment_event(who=W.MICHAL)) == said + ['blocked_link'] and said != ['skip']
+
+
+def test_other_events_are_not_link_events():
+    lift = B.lift_body([(TS, BY)], {(TS, BY): 'CLOSED'}) + '\n' + LINE
+    for ev in (comment_event('It waits.'), comment_event('Blocked by #1003'), comment_event(lift),
+               comment_event(repo='other/repo'), label_event(repo='other/repo'), label_event(name='bug')):
+        assert 'blocked_link' not in kinds(ev)
+    assert 'blocked_link' in kinds(label_event(event='pull_request'))
+
+
+def test_a_dry_run_makes_nothing():
+    h = world(['blocked'], [LINE])
+    ex = W.Executor(g={'gql': h.gql}, sh=h.sh, dry=True)
+    for a in W.classify(*label_event(), poke=False):
+        if a.kind == 'blocked_link':
+            ex.run(a)
+    assert ex.errors == [] and h.calls == []
+    B.check(TS, N, gql=h.gql, sh=h.sh, dry=True)
+    assert h.calls == []
+
+
+# -- which link --------------------------------------------------------------------------------------
+
+def link(h, repo=TS, n=N):
+    return B.link_comment(repo, n, gql=h.gql, sh=h.sh)['state']
+
+
+def test_the_latest_comment_names_the_blockers():
+    h = world(['blocked'], [f'Blocked by: {TS}#7', LINE])
+    assert link(h) == 'linked' and h.deps == {ME: [(TS, BY)]}
+
+
+def test_an_open_native_link_to_another_issue_is_the_hold_already():
+    h = world(['blocked'], [LINE]).block(ME, (TS, 7))
+    assert link(h) == 'skip' and links(h) == []
+
+
+def test_a_closed_native_link_does_not_count():
+    h = world(['blocked'], [LINE]).block(ME, (TS, 7))
+    h.items[(TS, 7)]['state'] = 'CLOSED'
+    assert link(h) == 'linked' and h.deps[ME] == [(TS, 7), (TS, BY)]
+
+
+@pytest.mark.parametrize('change', [
+    lambda h: h.items[(TS, BY)].update(state='CLOSED'),
+    lambda h: h.items[ME].update(state='CLOSED'),
+    lambda h: h.items.pop((TS, BY)),
+    lambda h: h.items[(TS, BY)].update(kind='PullRequest'),  # it closes no issue: no link can name it
+    lambda h: h.items[ME]['comments'][0].update(body=f'Blocked by: {TS}#{N}')])
+def test_a_blocker_that_no_link_can_name_makes_nothing(change):
+    h = world(['blocked'], [LINE])
+    change(h)
+    assert link(h) == 'skip' and h.calls == []
+
+
+def test_one_bad_blocker_does_not_stop_the_other():
+    h = world(['blocked'], [f'Blocked by: {TS}#99999\n{LINE}'])
+    assert link(h) == 'linked' and h.deps == {ME: [(TS, BY)]}
+
+
+def test_a_blocker_that_is_a_pr_counts_as_its_open_issues():
+    h = world(['blocked'], [f'Blocked by: {TS}#8']).add(TS, 6, 'CLOSED', kind='Issue')
+    h.add(TS, 8, closes=[(TS, 7), (TS, 6)])
+    assert link(h) == 'linked' and h.deps == {ME: [(TS, 7)]}
+
+
+def test_the_link_of_a_pr_goes_on_the_issue_it_closes():
+    h = world(['blocked'], [LINE], kind='PullRequest', closes=[(TS, 7)])
+    assert link(h) == 'linked' and h.deps == {(TS, 7): [(TS, BY)]}
+    h = world(['blocked'], [LINE], kind='PullRequest')
+    assert link(h) == 'skip' and h.calls == []
+
+
+def test_the_same_number_in_two_repos_does_not_collide():
+    h = world(['blocked'], [f'Blocked by: {PTW}#{BY}']).add(PTW, BY, kind='Issue')
+    h.add(PTW, N, labels=['blocked'], kind='Issue')
+    assert link(h) == 'linked' and link(h, PTW) == 'skip'
+    assert h.deps == {ME: [(PTW, BY)]}
+
+
+# -- edge cases: failure, stale events, old state, concurrent callers ---------------------------------
+
+
+def test_a_failed_link_is_an_error_and_the_sweep_makes_it():
+    h = world(['blocked'], [LINE])
+    h.fail.add(('gh', 'api', '-X', 'POST'))
+    ex = deliver(h, label_event())
+    assert len(ex.errors) == 1 and h.deps == {}
+    assert 'the next pass tries again' in B.check(TS, N, gql=h.gql, sh=h.sh)['why']
+    h.fail.clear()
+    r = B.check(TS, N, gql=h.gql, sh=h.sh)
+    assert r['state'] == 'held' and 'link made from the comment' in r['why'] and h.deps == {ME: [(TS, BY)]}
+
+
+def test_a_link_that_did_not_stick_is_an_error():
+    h = world(['blocked'], [LINE])
+    h.link_drop = True
+    assert len(deliver(h, label_event()).errors) == 1
+
+
+def test_a_half_made_pass_is_finished():
+    h = world(['blocked'], [f'{LINE}\nBlocked by: {TS}#7']).block(ME, (TS, BY))  # the second link failed
+    assert link(h) == 'linked' and h.deps == {ME: [(TS, BY), (TS, 7)]}
+
+
+def test_the_sweep_links_an_old_hold_that_had_no_event():
+    h = world(['blocked'], [LINE])
+    B.check(TS, N, gql=h.gql, sh=h.sh)
+    B.check(TS, N, gql=h.gql, sh=h.sh)
+    assert h.deps == {ME: [(TS, BY)]} and len(links(h)) == 1
+
+
+@pytest.mark.parametrize('change', [
+    lambda h: h.items[ME]['labels'].clear(),
+    lambda h: h.items[ME].update(state='CLOSED'),
+    lambda h: h.comment(TS, N, f'Blocked by: {TS}#7')])
+def test_a_change_during_the_reads_makes_no_link(change):
+    h = world(['blocked'], [LINE])
+    h.before[(TS, BY)] = lambda: change(h)  # after the item was read, before the link
+    assert link(h) == 'skip' and links(h) == []
+
+
+def test_a_late_label_event_after_the_label_came_off_makes_nothing():
+    h = world(comments=[LINE])
+    assert deliver(h, label_event()).errors == [] and h.calls == []
+
+
+def test_two_events_at_once_make_one_link():
+    h = world(['blocked'], [LINE])
+    ts = [threading.Thread(target=link, args=(h,)) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join(30) for t in ts]
+    assert h.deps == {ME: [(TS, BY)]} and len(links(h)) == 1

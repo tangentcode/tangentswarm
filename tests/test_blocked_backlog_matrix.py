@@ -372,7 +372,8 @@ def kinds(event, p):
 @pytest.mark.parametrize('event', ['issues', 'pull_request'])
 def test_the_blocked_label_is_a_hold_check_and_another_label_is_not(event):
     acts = W.classify(event, labeled(event), poke=False)
-    assert [(a.kind, a.pr, a.args['repo']) for a in acts] == [('backlog_hold', 50, TS)]
+    assert [(a.kind, a.pr, a.args['repo']) for a in acts] == \
+        [('backlog_hold', 50, TS), ('blocked_link', 50, TS)]  # tangentswarm #1039: and its native link
     assert kinds(event, labeled(event, 'bug')) == ['skip']
 
 

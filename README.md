@@ -1917,6 +1917,12 @@ The board card shows the label, as it shows every label of the PR.
   label. When it has none, the PR goes to In Progress and its worker is resumed. A blocker that
   cannot be read changes nothing: the next sweep tries again. So a Needs Input PR that someone
   moves to Blocked by hand comes back to the flow before the sanity check reports its issue.
+- A hold made by hand gets its native link (tangentswarm #1039). When an item has the `blocked`
+  label and a `Blocked by: owner/repo#N` comment, but no open native link, the swarm makes the
+  link from the latest such comment. swarm-webhook does this when the label is added and when the
+  comment is posted or edited, so either order works. The 5-minute sweep is the backstop. For a
+  PR, the link goes on each issue that it closes. A blocker that is closed gets no link. With no
+  such comment nothing is made, and the sanity check reports the item.
 - A blocked item never sits in Backlog (tangentswarm #898). An issue or PR in Backlog with the
   `blocked` label, or with an open native blocker, goes to Blocked. An issue with an open
   blocker and no label gets the label first. For a PR, a hold or an open blocker of the issue it
