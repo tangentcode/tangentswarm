@@ -1,6 +1,7 @@
 // The last hourly full CI run of main at the top of the page (tangentswarm #918).
 //
-// The data is `full_ci` of the windows snapshot (tangentswarm/fullci.py), or null with no run:
+// The data is `full_ci` (and `swarm_ci`, the swarm's own tests, #1026) of the windows snapshot
+// (tangentswarm/fullci.py), or null with no run:
 //   {repo, status: pass|fail|error|unknown, sha, subject, range, started, finished (unix s), total_s,
 //    slot_wait_s, error, log, suites: [{name, status: pass|fail|timeout, seconds}]}
 // This file is plain data and strings, so it is tested in node.
@@ -45,12 +46,12 @@ export function fmtSeconds(s: number): string {
 }
 
 // The header indicator. null: an older server, or no run yet: nothing is shown.
-export function fullCiIndicator(r: FullCi | null | undefined): FullCiIndicator | null {
+export function fullCiIndicator(r: FullCi | null | undefined, label = 'full CI'): FullCiIndicator | null {
   if (!r || typeof r !== 'object') return null;
   const red = (r.suites || []).filter((s) => s.status !== 'pass').map((s) => s.name);
-  const text = [`full CI: ${r.status}${red.length ? ` (${red.join(', ')})` : ''}`, r.sha && r.sha.slice(0, 8),
+  const text = [`${label}: ${r.status}${red.length ? ` (${red.join(', ')})` : ''}`, r.sha && r.sha.slice(0, 8),
     num(r.finished) && fmtDayTime(r.finished * 1000)].filter(Boolean).join(' ');
-  const title = ['The last hourly full CI run of main. Click for its suites.', r.subject, r.error].filter(Boolean).join('\n');
+  const title = [`The last hourly full run of main${r.repo ? ` of ${r.repo}` : ''}. Click for its suites.`, r.subject, r.error].filter(Boolean).join('\n');
   return { text, cls: clsOf(r.status), title };
 }
 

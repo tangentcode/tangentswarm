@@ -573,24 +573,27 @@ function paintLaunch() {
   launchHeldEl.hidden = !html;
 }
 
-// ---- the last hourly full CI run of main (#918) -----------------------------------------------
-const fullCiEl = document.querySelector('#full-ci');
-const fullCiDetailEl = document.querySelector('#full-ci-detail');
-let fullCiOpen = false;
-let fullCiDrawn = '';
+// ---- the last hourly full CI run of main (#918), and that of tangentswarm itself (#1026) -------
+const fullCiParts = [
+  { id: 'full-ci', key: 'full_ci', label: 'full CI' },
+  { id: 'swarm-ci', key: 'swarm_ci', label: 'swarm tests' },
+].map((p) => ({ ...p, el: document.querySelector(`#${p.id}`), detail: document.querySelector(`#${p.id}-detail`), open: false, drawn: '' }));
 
 function paintFullCi() {
-  const s = fullCiIndicator(last && last.full_ci);
-  const html = s ? fullCiHtml(last.full_ci) : '';
-  fullCiEl.hidden = !s;
-  fullCiEl.className = `full-ci ${s ? s.cls : ''}`;
-  fullCiEl.textContent = s ? s.text : '';
-  fullCiEl.title = s ? s.title : '';
-  if (fullCiDrawn !== html) fullCiDetailEl.innerHTML = fullCiDrawn = html;
-  fullCiDetailEl.hidden = !(fullCiOpen && html);
-  fullCiEl.setAttribute('aria-expanded', String(!fullCiDetailEl.hidden));
+  for (const p of fullCiParts) {
+    const run = last && last[p.key];
+    const s = fullCiIndicator(run, p.label);
+    const html = s ? fullCiHtml(run) : '';
+    p.el.hidden = !s;
+    p.el.className = `full-ci ${s ? s.cls : ''}`;
+    p.el.textContent = s ? s.text : '';
+    p.el.title = s ? s.title : '';
+    if (p.drawn !== html) p.detail.innerHTML = p.drawn = html;
+    p.detail.hidden = !(p.open && html);
+    p.el.setAttribute('aria-expanded', String(!p.detail.hidden));
+  }
 }
-fullCiEl.addEventListener('click', () => { fullCiOpen = !fullCiOpen; paintFullCi(); });
+for (const p of fullCiParts) p.el.addEventListener('click', () => { p.open = !p.open; paintFullCi(); });
 
 // A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
 function iconClick(e) {
@@ -1487,5 +1490,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#app-bar', '#merged-chart', 'header', '#status-line', '#full-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#app-bar', '#merged-chart', 'header', '#status-line', '#full-ci-detail', '#swarm-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();

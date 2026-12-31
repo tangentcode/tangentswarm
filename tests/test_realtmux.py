@@ -16,6 +16,7 @@ import realtmux
 ROOT = Path(__file__).resolve().parent.parent
 INNER = Path(__file__).parent / 'fixtures' / 'realtmux_inner.py'
 REAL_INDEX = realtmux.INDEX
+GRACE = 0.3  # s: the inner pane ignores SIGHUP, so a kill always waits this long and then sends SIGKILL
 
 pytestmark = pytest.mark.skipif(not shutil.which('tmux'), reason='tmux not installed')
 
@@ -39,6 +40,7 @@ def index(tmp_path, monkeypatch):
     servers."""
     idx = tmp_path / 'index'
     monkeypatch.setattr(realtmux, 'INDEX', idx)
+    monkeypatch.setattr(realtmux, 'GRACE', GRACE)
     return idx
 
 
@@ -55,7 +57,8 @@ def inner(tmp_path, index):
         sock = realtmux.socket_path(tmp_path / basetemp / 'test_inner0')
         realtmux.write_entry(sock, realtmux.owner_id(), REAL_INDEX)
         socks.append(sock)
-        env = {**os.environ, 'REALTMUX_MODE': mode, 'REALTMUX_INFO': str(info), 'REALTMUX_INDEX': str(index)}
+        env = {**os.environ, 'REALTMUX_MODE': mode, 'REALTMUX_INFO': str(info), 'REALTMUX_INDEX': str(index),
+               'REALTMUX_GRACE': str(GRACE)}
         env.pop('TMUX_TMPDIR', None)
         proc = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
                                '--basetemp', str(tmp_path / basetemp), str(INNER)],

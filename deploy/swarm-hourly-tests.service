@@ -1,0 +1,21 @@
+# swarm-hourly-tests: every test of tangentswarm main, on this host, when main has new merges
+# (tangentswarm #1026). swarm-hourly-tests.timer starts it. README, "The hourly full run".
+# Install: cp deploy/swarm-hourly-tests.service deploy/swarm-hourly-tests.timer ~/.config/systemd/user/
+#          && systemctl --user daemon-reload && systemctl --user enable --now swarm-hourly-tests.timer
+#          (needs Michal's OK)
+# The process enforces its own limits: 4 hours for the serial test lock, then the time of the tests.
+# At a stop it records the run as no result and reports it; TimeoutStopSec leaves time for that.
+[Unit]
+Description=swarm-hourly-tests: every test of tangentswarm main
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.hourlyci run
+Nice=10
+TimeoutStartSec=infinity
+TimeoutStopSec=300

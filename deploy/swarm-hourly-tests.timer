@@ -1,0 +1,12 @@
+# Each hour, at half past: the platform's own full run starts on the hour, and only one test suite
+# runs at a time. See swarm-hourly-tests.service.
+[Unit]
+Description=Hourly: every test of tangentswarm main
+
+[Timer]
+OnCalendar=*-*-* *:30:00
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

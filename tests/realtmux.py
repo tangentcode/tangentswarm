@@ -33,6 +33,9 @@ def default_index():
 
 
 INDEX = default_index()
+# s a pane process gets to end after kill-server, before SIGKILL. The inner runs of
+# tests/test_realtmux.py use less: their pane ignores SIGHUP, so each of its ends takes all of it (#1003).
+GRACE = float(os.environ.get('REALTMUX_GRACE', '2.0'))
 
 
 def _entry(sock, index=None):
@@ -107,7 +110,7 @@ def _tmux(sock, *args):
         return ''
 
 
-def kill(sock, grace=2.0, index=None):
+def kill(sock, grace=None, index=None):
     """Kill the server at sock and every pane process of it. A pane process that outlives
     kill-server (it ignores SIGHUP) gets SIGKILL after grace seconds, but only while it is the
     same process (pid and start time). Returns True when the server is gone. Only then does it
@@ -119,7 +122,7 @@ def kill(sock, grace=2.0, index=None):
         procs = [(int(p), _start_time(int(p))) for p in out.split() if p.isdigit()]
         procs = [(p, t) for p, t in procs if t is not None]
         _tmux(sock, 'kill-server')
-    deadline = time.monotonic() + grace
+    deadline = time.monotonic() + (GRACE if grace is None else grace)
     while procs:
         procs = [(p, t) for p, t in procs if _start_time(p) == t and _not_zombie(p)]
         if not procs or time.monotonic() >= deadline:

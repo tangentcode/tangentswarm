@@ -18,22 +18,31 @@ def lock(tmp_path, monkeypatch):
 
 
 HOLDER = (
-    "import sys, time\n"
+    "import sys\n"
     "from pathlib import Path\n"
     "from tangentswarm import gatelock as gl\n"
     "with gl.gate_lock('hr-gate --apply 469', lock=Path(sys.argv[1]), env={}):\n"
     "    print('ready', flush=True)\n"
-    "    time.sleep(float(sys.argv[2]))\n")
+    "    sys.stdin.readline()\n")
 
 
-def holder_proc(path, seconds):
-    p = subprocess.Popen([sys.executable, '-c', HOLDER, str(path), str(seconds)], stdout=subprocess.PIPE, text=True)
+def holder_proc(path):
+    """Another process that holds the lock until release(p): no fixed time (tangentswarm #1003)."""
+    p = subprocess.Popen([sys.executable, '-c', HOLDER, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True)
     assert p.stdout.readline().strip() == 'ready'
     return p
 
 
+def release(p):
+    """The holder leaves the lock and ends. The second call does nothing."""
+    if p.poll() is None and not p.stdin.closed:
+        p.stdin.close()
+    p.wait(30)
+
+
 def test_second_caller_is_busy_at_once_and_names_the_holder(lock):
-    p = holder_proc(lock, 3)
+    p = holder_proc(lock)
     try:
         t0 = time.time()
         with pytest.raises(gl.Busy) as e:
@@ -43,7 +52,7 @@ def test_second_caller_is_busy_at_once_and_names_the_holder(lock):
         assert 'hr-gate --apply 469' in str(e.value)
         assert gl.is_busy()
     finally:
-        p.wait()
+        release(p)
     assert not gl.is_busy()
     with gl.gate_lock('pending-promote --apply', env={}):
         assert 'pending-promote' in gl.holder()
@@ -62,13 +71,13 @@ def test_cli_runs_command_under_lock_and_passes_held_env(lock, capsys):
 
 
 def test_cli_busy_exits_75(lock, capsys):
-    p = holder_proc(lock, 2)
+    p = holder_proc(lock)
     try:
         assert gl.main(['--', 'true']) == gl.EXIT_BUSY
         assert gl.main(['--status']) == gl.EXIT_BUSY
         assert capsys.readouterr().out.startswith('busy: hr-gate --apply 469')
     finally:
-        p.wait()
+        release(p)
     assert gl.main(['--status']) == 0
 
 
@@ -145,20 +154,26 @@ def test_drain_runs_oldest_first_and_drops_stale_or_foreign(tmp_path):
     assert any('dropped /b/hr-gate --apply 1' in s for s in said) and any('not for' in s for s in said)
 
 
-def test_wait_takes_the_lock_once_the_holder_is_done(lock):
-    p = holder_proc(lock, 1.5)
+def release_in_wait(monkeypatch, p):
+    """The holder p leaves during the first wait: the first try found the lock held. Returns the waits."""
+    real, waits = gl._take, []
+    monkeypatch.setattr(gl, '_take', lambda f, wait: real(f, wait, sleep=lambda s: (waits.append(s), release(p))))
+    return waits
+
+
+def test_wait_takes_the_lock_once_the_holder_is_done(lock, monkeypatch):
+    p = holder_proc(lock)
+    waits = release_in_wait(monkeypatch, p)
     try:
-        t0 = time.time()
         with gl.gate_lock('waiter', env={}, wait=10):
-            waited = time.time() - t0
             assert 'waiter' in gl.holder()
-        assert 0.5 < waited < 8
+        assert len(waits) == 1
     finally:
-        p.wait()
+        release(p)
 
 
 def test_wait_gives_up_as_busy_after_its_time(lock):
-    p = holder_proc(lock, 3)
+    p = holder_proc(lock)
     try:
         t0 = time.time()
         with pytest.raises(gl.Busy):
@@ -166,18 +181,19 @@ def test_wait_gives_up_as_busy_after_its_time(lock):
                 pass
         assert 0.4 < time.time() - t0 < 2.5
     finally:
-        p.wait()
+        release(p)
 
 
-def test_cli_wait_alone_returns_when_the_lock_is_free(lock, capsys):
+def test_cli_wait_alone_returns_when_the_lock_is_free(lock, capsys, monkeypatch):
     """The pgrep waiter loop's replacement: no process names, so no self-match."""
-    p = holder_proc(lock, 1.5)
+    p = holder_proc(lock)
     try:
         assert gl.main(['--wait', '0.2']) == gl.EXIT_BUSY
         assert 'busy after 0.2s' in capsys.readouterr().out
-        assert gl.main(['--wait', '10']) == 0
+        waits = release_in_wait(monkeypatch, p)
+        assert gl.main(['--wait', '10']) == 0 and len(waits) == 1
     finally:
-        p.wait()
+        release(p)
     assert not gl.is_busy()
 
 

@@ -33,8 +33,9 @@ When main moved since, the suite runs again.
             was replaced: it changes nothing. At its end it queues the board's Ready sweep, which merges the PR, sends it
             back with the log, or starts the next PR's run. The periodic sweep is the fallback.
 
-Cost, from the deploy units of 2026-12-29: about 7 CPU minutes on one core and 0.9 GB at the peak.
-That is one core of four, the load that p6cap counts for one worker start (LOAD_PER_START).
+It runs the fixed unit set of the suite (suiteparts, #1026) in up to suiteparts.SHARDS parts at once
+(#1003). hourlyci runs every test, on main. The deploy after the merge has the same tree, so it uses
+this result and runs no test. The run waits for the serial test lock (#1025) before it reads main.
 
     python -m tangentswarm.mergesuite run --repo OWNER/NAME --pr N --head SHA
     python -m tangentswarm.mergesuite status
@@ -50,7 +51,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import deploy, fetchretry
+from . import deploy, fetchretry, suiteparts
 
 LOCK_TRIES = 10  # tries of a new run to take the run lock, 1 s apart
 START_GRACE = 120  # s a started unit has to take the run lock; after that the run is dead
@@ -330,19 +331,20 @@ def _run(repo, n, head, d, run_id=None):
             if not python:
                 raise deploy.NotStarted(NO_PYTHON)
             d = deploy.Deploy(head, n, python=python, scratch=deploy.state_dir() / 'merge-suite-test')
-        commit, rec['main'], out = merged_commit(d, n, head)
-        _save(repo, n, rec)  # the main that is tested now, not the one at the start
-        if commit is None:
-            state = 'conflict'
-        else:
-            ok, out, hung, _ = d.tests(commit)
-            state = 'pass' if ok else 'timeout' if hung is not None else 'fail'
-            if state == 'fail' and out.startswith('git worktree add failed'):
-                state = 'error'  # the host, not the PR
+        with d.turn():  # first the test lock: main can move while the run waits for it
+            commit, rec['main'], out = merged_commit(d, n, head)
+            _save(repo, n, rec)  # the main that is tested now, not the one at the start
+            if commit is None:
+                state = 'conflict'
+            else:
+                ok, out, hung, _ = d.tests(commit)
+                state = 'pass' if ok else 'timeout' if hung is not None else 'fail'
+                if state == 'fail' and out.startswith('git worktree add failed'):
+                    state = 'error'  # the host, not the PR
     except Exception as e:
         state, out = 'error', f"{type(e).__name__}: {str(e)[:400]}"
     rec = dict(rec, status=state, detail='' if state == 'pass' else out[-2000:], at=time.time(),
-               seconds=round(time.time() - rec['at']))
+               seconds=round(time.time() - rec['at']), suite=getattr(d, 'suite', None))
     if state != 'pass':
         try:
             log_path(repo, n).parent.mkdir(parents=True, exist_ok=True)
@@ -374,7 +376,7 @@ def main(argv=None):
     if a.cmd == 'status':
         for key, r in sorted(load().items()):
             print(f"{key} {(r.get('head') or '')[:8]} on main {(r.get('main') or '-')[:8]}: {r.get('status')} "
-                  f"(try {r.get('tries')}, {r.get('seconds', '-')} s) {failed_line(r)}".rstrip())
+                  f"(try {r.get('tries')}, {r.get('seconds', '-')} s) {suiteparts.line(r.get('suite'))} {failed_line(r)}".rstrip())
         return 0
     if not a.pr or not SHA_RE.match(a.head or ''):
         ap.error('--pr and the full --head sha are needed')

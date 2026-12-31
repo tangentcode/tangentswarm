@@ -338,6 +338,8 @@ tangentswarm/
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
   mergesuite.py    the deploy's test suite on a PR head merged onto main, before the merge (#977)
+  suiteparts.py    the unit set and the full set of that suite, its parallel parts and its passes (#1003, #1026)
+  hourlyci.py      every test of tangentswarm main, once an hour, and its report (#1026)
   fetchretry.py    run a git fetch again after a ref-lock race with another worktree's fetch (#916)
   selfparked.py    act on an In Progress card whose worker stopped by itself, and tell SwarmBot (#928)
   tmuxrecover.py   make a lost tmux server and agents session again, and wake their workers (#1013)
@@ -1967,7 +1969,7 @@ at load for a `merge` value that is not `"script"` or `"bot"`, for `"bot"` with 
 not run there, so nobody would merge).
 
 **The deploy's test suite runs before the merge (tangentswarm #977).** A tangentswarm PR merges
-only when the full suite passed on its head merged onto the `main` of now
+only when the unit set of the test suite passed on its head merged onto the `main` of now
 (`tangentswarm.mergesuite`). It is the tree that the merge makes, so it is the tree that the deploy
 tests. The run uses the deploy's own code: the same command, knobs, timeouts and scratch worktree,
 with no service setting and no live config. Both merge paths need it: the Ready merge, and a done
@@ -1985,12 +1987,61 @@ report or `MERGE-READY`.
   suite cannot start, the result is `error` (the host), not `fail` (the PR).
 - A run that hangs, breaks or dies is started again, `SWARM_MERGE_SUITE_TRIES` (2) times. Then the
   board's bot gets one exception, and a new run starts every `SWARM_MERGE_SUITE_RETRY` s (1800).
-- Cost (the deploy units of 2026-12-29): about 7 CPU minutes on one core, and 0.9 GB at the peak.
+- The run has the fixed unit set, not every test (#1026, below).
 - A merge by hand on GitHub does not go through this check.
 
 `python -m tangentswarm.mergesuite status` prints the last run of each PR. The log of a failed run
 is in `~/.local/state/swarm-flow/merge-suite/`. A suite that a signal ended has no result:
 it runs again, and the PR is not sent back. The log names the signal and the test that ran (#1013).
+
+**The unit set at a merge and a deploy, every test once an hour (tangentswarm #1026).** The rules are
+those of the platform:
+
+| Run | Tests | Code |
+|---|---|---|
+| a worker | the test files that it adds or changes, through `~/bin/test-slot` | `runners.TEST_RULE` |
+| the check before a merge | the unit set | `tangentswarm.mergesuite` |
+| the deploy | the unit set, or none when this git tree passed before the merge | `tangentswarm.deploy` |
+| each hour, when `main` has new merges | every test | `tangentswarm.hourlyci` |
+
+- The unit set is every test file that is not in `tests/full-only.txt`. It is the same for each change.
+  A new test file is in the unit set. Put a file in the list only when it is slow or heavy.
+- The test files run in up to `SWARM_DEPLOY_SHARDS` (3) pytest processes at once, balanced by their last
+  times (`suite-times.json`). Each part needs 1 GB of available memory. In the unit set, the first
+  failure stops the other parts (#1003).
+- One test suite runs at a time on the host (#1025). Each of the three runs takes
+  `~/.cache/test-slot/serial.lock` and then each `slot-N.lock`, as `~/bin/test-slot` does. It waits up to
+  `TEST_SLOT_SERIAL_WAIT` s (14400), and no test timeout has that wait. With the file
+  `~/.config/test-slot-serial.off` it takes no lock.
+- The passes are in `~/.local/state/swarm-flow/suite-pass/`. Delete them to run the tests of a tree again.
+- `swarm-deploy log` shows the set and the seconds of each test run, and `swarm-deploy log --slow` also
+  the 50 slowest tests. The row in `deploy.log` has them in `suite`.
+
+**The hourly full run.** `deploy/swarm-hourly-tests.timer` starts it at half past each hour, because the
+hourly run of the platform starts on the hour. It tests `main` in a scratch worktree and never in the
+live checkout.
+
+- A result is `pass` or `fail`. A setup error, a timeout or a killed run is `error`: no result. Then the
+  next hour runs the same `main` again.
+- Each run that has tests posts a commit status (`[hourly_tests] status_context`, default `swarm/hourly-full-ci`), one comment on the results
+  issue (`[hourly_tests] report_issue`), and one POST to the owner bot of the board (`kind`
+  `hourly-full-ci`). A red run opens a `bug` ticket on the board, while no earlier one is open.
+- A part of a report that fails is sent again by the next hourly check, for one day.
+- The status page shows the last result (web/README.md). The records are in
+  `~/.local/state/tangentswarm-full-ci/`.
+
+```
+python -m tangentswarm.hourlyci run --force --no-report   # now, with only the local record
+python -m tangentswarm.hourlyci status                    # the last result
+```
+
+To install it (needs Michal's OK): set `[hourly_tests] report_issue`, then
+
+```
+cp deploy/swarm-hourly-tests.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now swarm-hourly-tests.timer
+```
 
 **Protected branch names are per repo (tangentswarm #563).** A protected name is never the
 head of a PR: the handoff (the Stop hook, the MCP `handoff` tool, a done report) refuses a

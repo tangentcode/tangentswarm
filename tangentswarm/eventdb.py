@@ -116,6 +116,9 @@ def meta(event, payload):
             (p.get('sender') or {}).get('login'), lane)
 
 
+SYNC = 'FULL'  # each row is on the disk before the webhook answers 200; the tests turn it off (#1003)
+
+
 class EventStore:
     """Append-only SQLite log of hook deliveries and what was done with them."""
 
@@ -130,7 +133,7 @@ class EventStore:
         with self._lock, _init_lock(path):  # Codex on PR #33: two processes opening a new DB raced the ALTERs
             if path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute(f"PRAGMA synchronous={SYNC}")
             self._db.execute("""CREATE TABLE IF NOT EXISTS events(
                 id INTEGER PRIMARY KEY, delivery TEXT, event TEXT, action TEXT, lane TEXT,
                 headers TEXT, body BLOB, received REAL, received_at TEXT, reason TEXT,

@@ -1,8 +1,9 @@
-"""The last hourly full CI run of main, for the top of the status page (tangentswarm #918).
+"""The last hourly full CI runs of main, for the top of the status page (tangentswarm #918).
 
 A runner on the host, outside this repo, tests main once an hour when it has new merges, and writes
 the result of its last run to one JSON file ([web] full_ci_run). This module only reads that file:
-no GitHub call, no write.
+no GitHub call, no write. own() is the same for the swarm's own repo: hourlyci writes that record
+(tangentswarm #1026).
 """
 import json
 import math
@@ -47,14 +48,24 @@ def read(path):
     return d
 
 
+def own():
+    """status() of the last hourly run of the swarm's own tests, or None when there is none."""
+    from . import hourlyci
+    return _status(hourlyci.state_dir() / 'last-run.json', localcfg.SWARM_REPO)
+
+
 def status(path=None):
     """{repo, status, sha, subject, range, started, finished, total_s, slot_wait_s, error, log,
     suites: [{name, status, seconds}]} of the last run. status: pass | fail | error, or 'unknown'
     with the reason in error when the record cannot be read. None with no record. Never raises."""
+    return _status(path, localcfg.MAIN_REPO)
+
+
+def _status(path, repo):
     try:
         d = read(record_path() if path is None else path)
     except Exception as e:  # the windows must still show
-        return {'repo': localcfg.MAIN_REPO, 'status': 'unknown', 'error': f'{type(e).__name__}: {e}'[:200],
+        return {'repo': repo, 'status': 'unknown', 'error': f'{type(e).__name__}: {e}'[:200],
                 'suites': []}
     if d is None:
         return None
@@ -62,7 +73,7 @@ def status(path=None):
     out = {k: _text(d.get(k)) for k in ('sha', 'subject', 'range', 'error', 'log')}
     out.update({k: _num(d.get(k)) for k in ('started', 'finished', 'total_s', 'slot_wait_s')})
     out.update(
-        repo=localcfg.MAIN_REPO, status=_text(d.get('status')) or 'unknown',
+        repo=repo, status=_text(d.get('status')) or 'unknown',
         suites=[{'name': s['name'], 'status': _text(s.get('status')) or 'unknown', 'seconds': _num(s.get('seconds'))}
                 for s in (rows if isinstance(rows, list) else []) if isinstance(s, dict) and _text(s.get('name'))])
     return out

@@ -290,6 +290,8 @@ def test_the_windows_snapshot_carries_the_last_full_ci_run(dump_status, monkeypa
     want = {'status': 'pass', 'sha': 'a' * 40, 'suites': []}
     monkeypatch.setattr(ds.fullci, 'status', lambda: want)
     assert ds.snapshot('swarm-test')['full_ci'] == want
+    monkeypatch.setattr(ds.fullci, 'own', lambda: dict(want, sha='b' * 40))  # tangentswarm #1026
+    assert ds.snapshot('swarm-test')['swarm_ci']['sha'] == 'b' * 40
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):
