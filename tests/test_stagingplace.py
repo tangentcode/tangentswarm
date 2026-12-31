@@ -453,48 +453,12 @@ def git(cwd, *a):
     return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
 
-class Repo:
-    def __init__(self, path):
-        self.dir, self.main = str(path / '.git'), 'main'
-
-    def ensure_main(self):
-        pass
-
-    def ensure(self, *revs):
-        pass
-
-
-@pytest.fixture
-def repo(tmp_path):
-    w = tmp_path / 'w'
-    w.mkdir()
-    git(w, 'init', '-q', '-b', 'main')
-    git(w, 'config', 'user.email', 't@example.com')
-    git(w, 'config', 'user.name', 't')
-    (w / 'a.txt').write_text('1\n2\n3\n')
-    git(w, 'add', '.')
-    git(w, 'commit', '-qm', 'base')
-    main = git(w, 'rev-parse', 'HEAD')
-
-    def branch(name, path, text):
-        git(w, 'checkout', '-q', '-b', name, main)
-        (w / path).write_text(text)
-        git(w, 'add', '.')
-        git(w, 'commit', '-qm', name)
-        return git(w, 'rev-parse', 'HEAD')
-    heads = dict(main=main, hr=branch('hr', 'b.txt', 'hr\n'), bad=branch('bad', 'bad.txt', 'sent back\n'),
-                 x=branch('x', 'a.txt', '1\nX\n3\n'), y=branch('y', 'a.txt', '1\nY\n3\n'),
-                 z=branch('z', 'c.txt', 'z\n'))
-    git(w, 'checkout', '-q', 'main')
-    return w, Repo(w), heads
-
-
 def files(w, commit):
     return set(git(w, 'ls-tree', '--name-only', '-r', commit).split())
 
 
-def test_build_tree_starts_from_main_and_drops_a_sent_back_pr(repo):
-    w, r, h = repo
+def test_build_tree_starts_from_main_and_drops_a_sent_back_pr(place_repo):
+    w, r, h = place_repo
     tree, skipped, why = S.build_tree(r, h['main'], [(1, h['hr']), (2, h['x'])], 5, h['z'])
     assert why is None and skipped == []
     assert files(w, tree) == {'a.txt', 'b.txt', 'c.txt'}  # no bad.txt: the sent-back PR is gone
@@ -504,10 +468,10 @@ def test_build_tree_starts_from_main_and_drops_a_sent_back_pr(repo):
     assert tree is None and 'conflict' in why.lower()
 
 
-def test_prestage_pushes_the_tree_as_a_fast_forward_commit(repo):
+def test_prestage_pushes_the_tree_as_a_fast_forward_commit(place_repo):
     """Flow.work_commit keeps work as a parent (no force push) but takes the new tree only."""
     from tangentswarm import flow
-    w, r, h = repo
+    w, r, h = place_repo
     f = flow.Flow(dry_run=True, out=lambda line: None, g={})
     f.fetch_work = lambda scratch: h['bad']  # old work holds the sent-back PR
     g = {'origin_url': lambda: 'unused', 'ScratchRepo': None}
@@ -640,10 +604,10 @@ def test_a_body_template_wait_goes_to_the_worker_never_times_out_and_alerts():
 
 # -- the place pushes staging through Flow.push_work (Codex on PR #235, #209) -------------
 
-def test_prestage_pushes_through_the_one_push_to_work(repo):
+def test_prestage_pushes_through_the_one_push_to_work(place_repo):
     """With pre-staging on, Flow.push_work pushes only a tree that passed the smoke test."""
     from tangentswarm import flow
-    w, r, h = repo
+    w, r, h = place_repo
     f = flow.Flow(dry_run=False, out=lambda line: None, g={})
     f.fetch_work = lambda scratch: h['main']
     pushes = []

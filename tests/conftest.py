@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 
 import pytest
@@ -547,3 +548,44 @@ def tmux_server(tmp_path, monkeypatch):
     sock = realtmux.register(tmp_path)
     yield sock
     realtmux.kill(sock)
+
+
+class PlaceRepo:
+    def __init__(self, path):
+        self.dir, self.main = str(path / '.git'), 'main'
+
+    def ensure_main(self):
+        pass
+
+    def ensure(self, *revs):
+        pass
+
+
+@pytest.fixture
+def place_repo(tmp_path):
+    """(work tree, scratch repo, {name: sha}): a real local git repo with branches off main for the
+    pre-staging tree of the Merging place (x and y conflict; tangentswarm #211, #1032)."""
+    def git(cwd, *a):
+        return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+    w = tmp_path / 'w'
+    w.mkdir()
+    git(w, 'init', '-q', '-b', 'main')
+    git(w, 'config', 'user.email', 't@example.com')
+    git(w, 'config', 'user.name', 't')
+    (w / 'a.txt').write_text('1\n2\n3\n')
+    git(w, 'add', '.')
+    git(w, 'commit', '-qm', 'base')
+    main = git(w, 'rev-parse', 'HEAD')
+
+    def branch(name, path, text):
+        git(w, 'checkout', '-q', '-b', name, main)
+        (w / path).write_text(text)
+        git(w, 'add', '.')
+        git(w, 'commit', '-qm', name)
+        return git(w, 'rev-parse', 'HEAD')
+    heads = dict(main=main, hr=branch('hr', 'b.txt', 'hr\n'), bad=branch('bad', 'bad.txt', 'sent back\n'),
+                 x=branch('x', 'a.txt', '1\nX\n3\n'), y=branch('y', 'a.txt', '1\nY\n3\n'),
+                 z=branch('z', 'c.txt', 'z\n'))
+    git(w, 'checkout', '-q', 'main')
+    return w, PlaceRepo(w), heads

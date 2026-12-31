@@ -8,7 +8,7 @@ import pytest
 
 from tangentswarm import board, flow, stagingplace as S
 
-from test_stagingplace import F, G, H, H2, H3, card, git, ok, repo  # noqa: F401 (repo: a fixture)
+from test_stagingplace import F, G, H, H2, H3, card, git, ok
 
 HR, RD, ST = board.HUMAN_REVIEW, board.READY, board.STAGING
 
@@ -54,9 +54,9 @@ def test_a_card_with_no_own_labels_field_is_judged_by_its_labels():
 
 
 @pytest.mark.parametrize('own,passes', [(['blocked'], True), ([], False)])
-def test_a_conflict_with_a_held_pr_refuses_only_without_the_label(repo, own, passes):  # noqa: F811
+def test_a_conflict_with_a_held_pr_refuses_only_without_the_label(place_repo, own, passes):
     """The deadlock of platform #1576 and #1334, in a real git repo."""
-    w, r, h = repo
+    w, r, h = place_repo
     f = flow.Flow(dry_run=True, out=lambda line: None, g={})
     f.fetch_work = lambda scratch: h['main']
     out = []
