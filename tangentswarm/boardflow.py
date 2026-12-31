@@ -27,7 +27,7 @@ Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote
 """
 import hashlib
 
-from . import board, boards, localcfg
+from . import board, boards, harmless, localcfg
 
 
 def _say(adv, line):
@@ -216,7 +216,11 @@ def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
     if adv.dry:
         _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
         return True
-    board.move_card(adv.g, card['item'], to, n=n, b=b, frm=board.AUTO_REVIEW)  # no pass comment (#154)
+    try:
+        board.move_card(adv.g, card['item'], to, n=n, b=b, frm=board.AUTO_REVIEW)  # no pass comment (#154)
+    except harmless.Skip as e:  # tangentswarm #1017: opted out during the check
+        _say(adv, f"{repo}#{n} stays in Auto Review: {e}")
+        return False
     from . import readymerge  # tangentswarm #212: no staging site: this pass is the Merging step
     readymerge.note_staged(repo, n, card['head'], to)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
@@ -325,7 +329,11 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
         where = 'gone' if now is None else col if col != board.AUTO_REVIEW else f"head {(now.get('head') or '')[:8]}"
         _say(adv, f"{repo}#{n} {why}: the card changed during the relay ({where}): not moved")
         return why
-    board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
+    try:
+        board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
+    except harmless.Skip as e:  # tangentswarm #1017: opted out during the relay
+        _say(adv, f"{repo}#{n} {why}: not moved: {e}")
+        return why
     _say(adv, f"NEEDS_REWORK {repo}#{n} {why}: Auto Review -> In Progress, draft")
     from . import noissue
     start_rework_worker(adv, repo, n, branch, head, kind, text, why, d.get('url') or '',

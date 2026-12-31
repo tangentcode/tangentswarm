@@ -34,6 +34,13 @@ describe('mergeBoards', () => {
     expect(out[2].repos).toEqual([])
   })
 
+  it('passes the tracking-only flag and the card icon on (#1017)', () => {
+    const vid = {number: 9, owner: 'tangentcode', repos: ['tangentcode/avo-demos'], tracking_only: true, card_icon: 'triangle'}
+    const out = mergeBoards([...CONFIGURED, vid], PROJECTS, LABELS)
+    expect(out.map((b) => [b.number, b.trackingOnly, b.cardIcon])).toEqual([
+      [4, false, 'square'], [6, false, 'square'], [9, true, 'triangle'], [5, false, 'square'], [8, false, 'square']])
+  })
+
   it('leaves out a closed project, but keeps a configured board that GitHub says is closed', () => {
     const closed = PROJECTS.map((p) => ({...p, closed: p.number === 6 || p.closed}))
     expect(mergeBoards(CONFIGURED, closed, LABELS).map((b) => b.number)).toEqual([4, 6, 5, 8, 9])

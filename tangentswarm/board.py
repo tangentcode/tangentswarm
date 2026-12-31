@@ -70,6 +70,8 @@ FLOW_SWARM, FLOW_MANAGER = 'swarm', 'manager'  # tangentswarm #220: who runs a b
 FLOWS = (FLOW_SWARM, FLOW_MANAGER)
 MERGE_SCRIPT, MERGE_BOT = 'script', 'bot'  # tangentswarm #539: who merges a board's Ready column
 MERGES = (MERGE_SCRIPT, MERGE_BOT)
+# tangentswarm #1017: the shape of an issue card on the status page
+CARD_ICONS = ('square', 'triangle', 'play')
 DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
 # tangentswarm #563: the branch names no PR may have as its head are per repo. This list is
 # the platform one (work is its integration branch; the others are its deploy and asset
@@ -165,6 +167,12 @@ class Board:
       cloud_env    tangentswarm #1030: the cloud environments of the repos, {repo: {agent: id}} with
                    agent codex or claude. A card with the `cloud` label starts a cloud worker
                    only when its repo has an id for its agent. Default: none.
+      tracking_only tangentswarm #1017: true for a board that only tracks tickets whose work is done
+                   outside the swarm. The swarm leaves each card alone that has no `swarm` label
+                   (tracking.py). Not with staging. Keep flow = "swarm" for the opt-in label.
+      card_icon    the shape of the board's issue cards on the status page: "square", "triangle"
+                   or "play" (default: "triangle" with tracking_only, else "square"). An
+                   opted-in issue of a tracking-only board always has the square.
       protected    tangentswarm #563: the branch names that are never a PR head and never a
                    worker branch: one list for every repo, or {repo: list}. Default: main
                    (tangentcode/platform: PLATFORM_PROTECTED). The repo's base branch and its
@@ -172,9 +180,18 @@ class Board:
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None, merge=None, protected=None, stall_bot=None, cloud_env=None):
+                 exception_bot=None, merge=None, protected=None, stall_bot=None, cloud_env=None,
+                 tracking_only=None, card_icon=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
+        if tracking_only not in (None, True, False):  # a typo must not silently let workers start
+            raise ValueError(f"board {number}: tracking_only must be true or false (got {tracking_only!r})")
+        self.tracking_only = bool(tracking_only)
+        if self.tracking_only and self.staging:
+            raise ValueError(f"board {number}: tracking_only does not go with staging")
+        self.card_icon = card_icon or ('triangle' if self.tracking_only else 'square')
+        if self.card_icon not in CARD_ICONS:
+            raise ValueError(f"board {number}: card_icon must be one of {', '.join(CARD_ICONS)} (got {card_icon!r})")
         self.owner = str(owner or DEFAULT_OWNER)
         self.window_code = _per_repo(window_code, self.repos)
         self.checks = _per_repo(checks, self.repos)
@@ -287,7 +304,7 @@ def _board(d, options, default_staging):
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
                  hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
                  merge=d.get('merge'), protected=d.get('protected'), stall_bot=d.get('stall_bot'),
-                 cloud_env=d.get('cloud_env'))
+                 cloud_env=d.get('cloud_env'), tracking_only=d.get('tracking_only'), card_icon=d.get('card_icon'))
 
 
 def _staged(value, repos, number):
@@ -1102,6 +1119,22 @@ ITEM_COL_Q = ('query($id:ID!){node(id:$id){...on ProjectV2Item{fieldValueByName(
               '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}')
 
 
+def _left_alone(g, item, sh, b):
+    """tracking.item_alone of card item, read now with g's gql, else `gh api graphql` through sh."""
+    from . import tracking
+
+    def by_gh(q, **v):
+        argv = ['gh', 'api', 'graphql', '-f', f'query={q}', *(a for k, x in v.items() for a in ('-f', f'{k}={x}'))]
+        if sh:
+            out = _sh_checked(sh, argv)
+        else:
+            from . import tick
+            out = tick.sh(argv, check=True)
+        d = json.loads(getattr(out, 'stdout', out) or '{}')
+        return d.get('data', d)
+    return tracking.item_alone(g.get('gql') or by_gh, b, item)
+
+
 def item_column(g, item, sh=None, b=None):
     """The column of card item, read from the item itself (not the board cache). A
     rate-limit error is raised. With hr-gate's gql (g['gql']) for Project 4 or no board;
@@ -1134,7 +1167,7 @@ def still_in(g, item, cols):
 
 
 def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None, sleep=None, expect=None,
-              no_status=False):
+              no_status=False, sync=False):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
@@ -1167,8 +1200,18 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     already in col is not moved again, and a card that left frm (or the column read after the
     first limit) is not moved (cardmove.Changed, a ghretry.Stale; Codex on PR #301).
     no_status (tangentswarm #1018): the caller read the card with an empty Status, so a card
-    that has a Status before the retry is not moved (frm None alone means: not known)."""
+    that has a Status before the retry is not moved (frm None alone means: not known).
+
+    tangentswarm #1017 (Codex on PR #1034): on a tracking-only board, each try reads the labels of
+    the card first. A card that is not opted in is not moved: harmless.Skip. Free moves: to Done and
+    Canceled, a first column (no_status), and sync=True (the board sync, and a move by a person)."""
     from . import cardmove, eventdb
+
+    def go():
+        if not (sync or no_status or col in (DONE, CANCELED)) and _left_alone(g, item, sh, b):
+            from . import harmless
+            raise harmless.Skip(harmless.NOT_OPTED_IN, f"#{n} is not moved to {col}")
+        return _move(g, item, col, sh, b)
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
                                 "(only a move outside the swarm tools approves it, tangentswarm #210)")
@@ -1178,15 +1221,20 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     try:
         need_item(item, col, n=n, b=b, repo=row_repo)  # tangentswarm #573: before any GitHub call
         if sleep is None:
-            cardmove.retry(lambda: _move(g, item, col, sh, b), cardmove.DAEMON_WAIT, MOVE_SLEEP[0],
+            cardmove.retry(go, cardmove.DAEMON_WAIT, MOVE_SLEEP[0],
                            read=lambda: item_column(g, item, sh, b), target=col,
                            start=cardmove.UNSET if frm is None and not no_status else frm)
         else:
             from . import ghretry
             still = still_in(g, item, (*expect, col)) if expect else None
-            ghretry.retry(lambda: _move(g, item, col, sh, b), sleep, still=still)
+            ghretry.retry(go, sleep, still=still)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried
         from . import harmless
+        if harmless.is_(e, harmless.NOT_OPTED_IN):
+            eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
+                              decisions=[f'skipped: {harmless.NOT_OPTED_IN}'],
+                              detail={'item': item, 'col': col, 'board': (b or DEFAULT).number}, repo=row_repo)
+            raise
         if harmless.is_(e, harmless.CARD_ARCHIVED):  # tangentswarm #177 (#184): nothing to move
             eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                               decisions=[f'skipped: {harmless.CARD_ARCHIVED}'],
@@ -1214,12 +1262,17 @@ def pr_card(gql, repo, n, b=None):
     {state, draft, head, item, col} with the card on board b (default: the repo's board), or
     None when the PR is not found. It reads the PR's own projectItems, never the cache. When
     the repo's owner is not the board's, GitHub can leave the card out of them (tangentswarm
-    #544, #851): the card is then read from the project's own items (boards.content_item)."""
+    #544, #851): the card is then read from the project's own items (boards.content_item).
+    Also None for a PR of a tracking-only board that is not opted in now (tangentswarm #1017): each
+    caller then does nothing."""
     b = b or for_repo(repo) or DEFAULT
     owner, name = repo.split('/')
     d = gql(PR_CARD_Q, owner=owner, name=name, n=int(n))
     pr = ((d or {}).get('repository') or {}).get('pullRequest')
     if not pr:
+        return None
+    from . import tracking
+    if tracking.read_alone(gql, b, repo, n):
         return None
     item, col = None, None
     for it in (pr.get('projectItems') or {}).get('nodes') or []:

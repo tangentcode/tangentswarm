@@ -479,7 +479,8 @@ class Backfill:
         if self._ready:
             return self._ready()
         from . import boards
-        return [p for p in boards.open_prs(self.gql, self.b).get(board.READY, []) if p.get('repo') in self.b.repos]
+        return [p for p in boards.open_prs(self.gql, self.b).get(board.READY, []) if p.get('repo') in self.b.repos
+                and not boards._alone(self.gql, self.b, p)]  # tangentswarm #1017
 
     def card(self, p):
         """(column, card) of card p, read now from its own item (never the board read)."""

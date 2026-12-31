@@ -140,8 +140,9 @@ def read_cards(gql, b, org=None):
     """The open PR cards of board b's repos: [{board, repo, n, col, draft, branch, head, url,
     created, updated, reviews, mergeable, labels, issues: [(number, title)], issue_labels}].
     issue_labels: the labels of the issues it closes (a fast-track label there counts).
-    no_issue (tangentswarm #576): a Dependabot PR, which needs no closing issue."""
-    from . import noissue
+    no_issue (tangentswarm #576): a Dependabot PR, which needs no closing issue.
+    A PR of a tracking-only board that is not opted in is left out (tangentswarm #1017)."""
+    from . import boards, noissue, tracking
     out, cursor = [], None
     while True:
         items = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']  # #220
@@ -149,6 +150,9 @@ def read_cards(gql, b, org=None):
             c = it.get('content') or {}
             repo = (c.get('repository') or {}).get('nameWithOwner')
             if c.get('__typename') != 'PullRequest' or c.get('state') != 'OPEN' or repo not in b.repos:
+                continue
+            # this query has no page marks: a card with no label here is read again (Codex on PR #1034)
+            if tracking.seen_alone(gql, b, repo, c['number'], boards.route_fields(c)['review_labels'], False):
                 continue
             closing = [i for i in (c.get('closingIssuesReferences') or {}).get('nodes') or []
                        if (i.get('repository') or {}).get('nameWithOwner') == repo]

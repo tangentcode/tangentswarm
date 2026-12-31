@@ -12,6 +12,8 @@ export type Board = {
   owner?: string;
   columns?: string[];
   ticket_columns?: string[];  // the live columns that accept a ticket (#832)
+  tracking_only?: boolean;    // its cards are worked outside the swarm (#1017)
+  card_icon?: string;         // the shape of its issue cards: square, triangle or play (#1017)
   cards?: Card[];
   prefixes?: Record<string, string>;  // owner/repo (lower case) -> the ticket prefix of its rows (#770)
   [k: string]: unknown;

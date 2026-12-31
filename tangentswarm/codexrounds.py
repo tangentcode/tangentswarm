@@ -524,7 +524,7 @@ class _lock:
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
         retry_only=False, again=False, patch_of=None, compare_of=None, route=None, sleep=time.sleep, still=None,
-        no_silent_retry=False, guard_first=False):
+        no_silent_retry=False, guard_first=False, gql=None):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
     'ask' or 'retry' post, mark the once-key and log the row with the head. A dry run
@@ -550,8 +550,27 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     guard_first, still() is also checked right before every action (Codex on PR #543): the
     first post, the carry marker and the Needs Input at the round limit. When it says no,
     nothing is sent and nothing is recorded. The handoff callers do not set it: their guard
-    is for a retry, and their card can be on its way to Auto Review at the first post."""
-    from . import ghretry, tick
+    is for a retry, and their card can be on its way to Auto Review at the first post.
+    tangentswarm #1017: a PR of a tracking-only board gets a post only while it is opted in: the
+    labels are part of the guard, right before every action. gql: reads them (default hr-gate's)."""
+    from . import board, ghretry, tick, tracking
+    b = board.for_repo(repo)
+    if getattr(b, 'tracking_only', False):
+        if gql is None:
+            from .advance import hr_gate
+            gql = hr_gate()['gql']
+        caller_still, caller_first = still, guard_first
+
+        def still():
+            return not tracking.read_alone(gql, b, repo, n) and (caller_still is None or caller_still())
+
+        def first():  # the caller's own guard counts here only when it asked for it (guard_first)
+            return still() if caller_first else not tracking.read_alone(gql, b, repo, n)
+        guard_first = True
+        if tracking.read_alone(gql, b, repo, n):
+            return {'posted': False, 'kind': 'skip', 'why': tracking.why(b, repo, n), 'round': None}
+    else:
+        first = still
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
                 'round': None}
@@ -611,7 +630,7 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
                         'would send it to Needs Input', 'round': None}
             # Codex on PR #543 (class 1): the Needs Input route is an action too. With
             # guard_first, read the caller's guard right before it, as the GAVE_UP branch does.
-            if guard_first and still is not None and not still():
+            if guard_first and first is not None and not first():
                 return {'posted': False, 'kind': 'skip', 'round': None,
                         'why': f"at the limit of {LIMIT} Codex rounds: no Needs Input: the card changed "
                                'since the read'}
@@ -628,7 +647,7 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         # the caller's guard (the card column) is also checked here, right before the first
         # post of the ask or the carry marker, for a caller that asks for it (guard_first: the
         # periodic Auto Review check). A card that left its column gets no post.
-        if guard_first and still is not None and not still():
+        if guard_first and first is not None and not first():
             return {'posted': False, 'kind': 'skip', 'round': None,
                     'why': f"{why}: no post: the card changed since the read"}
         if kind == 'carry':

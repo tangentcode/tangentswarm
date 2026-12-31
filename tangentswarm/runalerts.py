@@ -338,10 +338,13 @@ def summary(repo, res):
 
 
 def sweep(repos=None, sh=None, out=None):
-    """The watchdog pass: check() on each swarm-flow repo. Returns the log lines."""
+    """The watchdog pass: check() on each swarm-flow repo, not of a tracking-only board (its runs
+    wake nobody, tangentswarm #1017). Returns the log lines."""
     from . import board
     lines = []
-    for repo in (board.flow_repos() if repos is None else repos):
+    if repos is None:
+        repos = [r for r in board.flow_repos() if not board.for_repo(r).tracking_only]
+    for repo in repos:
         try:
             lines.append('runs: ' + summary(repo, check(repo, sh=sh)))
         except Exception as e:  # one repo failing never stops the others

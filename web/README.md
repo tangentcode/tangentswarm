@@ -181,6 +181,9 @@ move an issue card.
     of that list that is on no loaded board is a dashed diamond in the issue's own column.
     A PR that closes no shown issue has its own row. It says "no linked issue" when it closes
     no issue, and "issue not shown" when its issues are not in the table.
+  - A ticket of a tracking-only board has a triangle in place of the square (tangentswarm #1017):
+    it never gets a PR. A ticket with the `swarm` label there has the square. The board's
+    `card_icon` in config.toml can pick another shape (`square`, `triangle` or `play`).
   - The color of a square or diamond comes from its column (tangentswarm #782, #843): gold for
     Triage, Discuss, Needs Input and Human Review. The legend lists every color.
   - The ticket column (tangentswarm #962) is one column with four parts: the ID, the hourglass, the

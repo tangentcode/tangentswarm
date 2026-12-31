@@ -476,12 +476,22 @@ class P6Merge:
         b = board.for_repo(self.repo)
         return bool(b and b.holds_merge(self.repo))
 
+    def alone(self):
+        """Why the swarm leaves this PR alone (a tracking-only board, tangentswarm #1017), or ''.
+        Its labels are read now."""
+        from . import tracking
+        b = board.for_repo(self.repo)
+        return tracking.why(b, self.repo, self.n) if tracking.read_alone(self.gql, b, self.repo, self.n) else ''
+
     # -- the run ----------------------------------------------------------------------------
     def run(self):
         if not board.is_flow_repo(self.repo):
             return {'merged': False, 'why': f"{self.repo} is not on a board that runs the swarm flow (no automatic merge)"}
         if not SHA_RE.match(self.head or ''):
             return {'merged': False, 'why': f"the full head sha is needed (got {self.head!r})"}
+        alone = self.trigger != 'merged' and self.alone()
+        if alone:
+            return {'merged': False, 'why': alone}
         st = self.st or alerts.state()
         once = f"p6merge:{self.repo}#{self.n}@{self.head}"
         with alerts.once_lock(once):
@@ -519,6 +529,8 @@ class P6Merge:
                         pr, late = self.verify()
                         if self.merged_here(pr):  # the Ready sweep merged it while this run waited
                             moved, late = None, []
+                    if not moved and not late and not self.merged_here(pr):
+                        late = [x for x in [self.alone()] if x]  # Codex on PR #1034: on every repo
                     if not moved and not late and not self.merged_here(pr):
                         try:
                             self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
@@ -569,7 +581,10 @@ class P6Merge:
         classifier denies it). Only a thread GitHub then shows resolved counts. Returns how many
         were resolved; a failure is a note, never fatal."""
         done = 0
-        for tid, fix in addressed_threads(pr, self.head):
+        threads = addressed_threads(pr, self.head)
+        if threads and self.alone():  # tangentswarm #1017: opted out while the PR was read
+            return 0
+        for tid, fix in threads:
             try:
                 r = self.gql(RESOLVE_Q, id=tid)
             except Exception as e:
@@ -658,7 +673,7 @@ class P6Merge:
         card = self._card_now
         if card['col'] == board.IN_PROGRESS:
             try:
-                board.move_card({}, card['item'], board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo,
+                board.move_card({'gql': self.gql}, card['item'], board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo,
                                 frm=board.IN_PROGRESS)
                 self.note(f"PR #{self.n} card {board.IN_PROGRESS} -> {board.AUTO_REVIEW}")
             except Exception as e:
@@ -695,6 +710,9 @@ class P6Merge:
             return {'ready': False, 'why': f"{self.repo} is not on a board that runs the swarm flow"}
         if not SHA_RE.match(self.head or ''):
             return {'ready': False, 'why': f"the full head sha is needed (got {self.head!r})"}
+        alone = self.alone()
+        if alone:
+            return {'ready': False, 'why': alone}
         from . import advance
         with alerts.once_lock(f"p6ready:{self.repo}#{self.n}@{self.head}"):
             pr, why = self.verify()
@@ -784,7 +802,7 @@ class P6Merge:
             if card['col'] in self.HOLD_COLS:
                 # the record first: the move wakes the sweep, and a Ready PR with no record is a question
                 readymerge.note_staged(self.repo, self.n, self.head, board.READY)
-                board.move_card({}, card['item'], board.READY, self.sh, n=self.n, b=b, repo=self.repo, frm=card['col'])
+                board.move_card({'gql': self.gql}, card['item'], board.READY, self.sh, n=self.n, b=b, repo=self.repo, frm=card['col'])
                 self.note(f"PR #{self.n} card {card['col']} -> {board.READY}")
                 self.note(readywake.wake(b.number, self.repo, self.n, self.head))
             elif card['col'] != board.READY:
@@ -812,6 +830,12 @@ class P6Merge:
         """No merge: one exception to MethBot (once per PR and head) and an events row."""
         from . import eventdb
         text = '; '.join(why)
+        try:
+            alone = self.trigger != 'merged' and self.alone()
+        except Exception:
+            alone = ''  # not known: the exception goes out, as on any board
+        if alone:  # tangentswarm #1017: opted out meanwhile: a card that nobody asked about wakes nobody
+            return {'merged': False, 'pr': self.n, 'repo': self.repo, 'head': self.head, 'why': alone}
         sent = self.tell('exception', self.repo, self.n, head=self.head,
                          reason=f"{self.repo}#{self.n} was not merged at {self.head[:8]} ({self.trigger}): {text}")
         eventdb.log_event('p6-merge', source='p6merge', action='refused', pr=self.n, repo=self.repo,
@@ -898,7 +922,7 @@ class P6Merge:
         item = self.card(n, repo)
         if not item:
             return self.note(f"{name} has no Project 6 card")
-        board.move_card({}, item, board.DONE, self.sh, n=n, b=board.for_repo(repo), repo=repo)
+        board.move_card({'gql': self.gql}, item, board.DONE, self.sh, n=n, b=board.for_repo(repo), repo=repo)
         self.note(f"{name} card -> Done")
 
     def cards(self, pr):
@@ -1338,7 +1362,7 @@ ISSUE_FIELDS = """ updatedAt isArchived
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}
   content{__typename ...on Issue{number state title updatedAt body subIssuesSummary{total} repository{nameWithOwner}
-   milestone{title dueOn} labels(first:15){nodes{name}}}}"""
+   milestone{title dueOn} labels(first:100){nodes{name}}}}"""
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:issue is:open"){pageInfo{hasNextPage endCursor} nodes{id
 %s}}}}}""" % ISSUE_FIELDS
@@ -1380,7 +1404,8 @@ def backlog_issues(gql, b, org=None, slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
-    A plan issue (umbrella.is_plan) is never pulled (tangentswarm #982).
+    A plan issue (umbrella.is_plan) is never pulled (tangentswarm #982), and neither is an issue of a
+    tracking-only board without the `swarm` label (tracking.alone, #1017).
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     return _backlog_rows(_issue_recs(gql, b, org), b, slow)
@@ -1399,7 +1424,7 @@ def _issue_recs(gql, b, org=None):
 
 
 def _backlog_rows(recs, b, slow):
-    from . import umbrella  # tangentswarm #982: a plan issue never gets a worker
+    from . import tracking, umbrella  # tangentswarm #982: a plan issue never gets a worker
     out = []
     for it in recs.values():
         c = it.get('content') or {}
@@ -1409,6 +1434,8 @@ def _backlog_rows(recs, b, slow):
         if board.column(it.get('fieldValueByName')) != board.BACKLOG or umbrella.is_plan(c):
             continue
         names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
+        if tracking.alone(b, names):  # tangentswarm #1017
+            continue
         due, ms = board.soonest_due([c.get('milestone') or {}])
         out.append(dict(number=c['number'], repo=repo, title=c.get('title') or '', item=it['id'],
                         labels=names, ft=board.starts_first(names, c.get('title')), due=due, milestone=ms,

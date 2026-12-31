@@ -545,6 +545,9 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .wicon[data-tone="queue"], .sq[data-tone="queue"] { --mk: var(--merging); }
 .wicon[data-tone="done"], .sq[data-tone="done"] { --mk: var(--shell); }
 .sq.issue { background: var(--mk); border-radius: 2px; }
+/* an issue of a tracking-only board (#1017): a shape with rounded corners in place of the square */
+.sq.issue.triangle, .sq.issue.play { background: none; }
+.sq.issue svg { display: block; width: 100%; height: 100%; fill: var(--mk); stroke: var(--mk); stroke-width: 2; stroke-linejoin: round; }
 .sq.pr { background: var(--mk); transform: rotate(45deg) scale(0.78); border-radius: 2px; }
 .sq.pr.draft { background: transparent; border: 2px solid var(--mk); }
 .sq.pr.offboard { background: transparent; border: 2px dashed var(--mk); }

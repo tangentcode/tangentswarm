@@ -319,6 +319,14 @@ owner = "tangentcode"
 # no-AI launch) or "manager" (a manager bot merges from Ready and launches its own workers:
 # no automatic merge, no pull, no no-live-claude incident; human-review issues stay in Triage).
 flow = "swarm"
+# tracking_only (tangentswarm #1017): true for a board that only tracks tickets whose work is done
+# outside the swarm. The swarm starts no worker, makes no PR, moves no card by a gate and reports
+# no card there. An issue with the `swarm` label is opted in: it is handled as on any other board.
+# Not with staging. Keep flow = "swarm": with "manager" the label does nothing.
+# tracking_only = true
+# card_icon: the shape of the board's issue cards on the status page: "square", "triangle" or
+# "play". Default: "triangle" with tracking_only, else "square".
+# card_icon = "play"
 # The worker windows are <code>-<PR>-<slug> (default code: the repo name).
 window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" = "meth", "tangentcode/minbot" = "minbot" }
 # The test command in the worker brief: one string, or one per repo.

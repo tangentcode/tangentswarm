@@ -1261,3 +1261,34 @@ describe('Ready between Merging and Done (#892)', () => {
     expect(t.columns).toEqual(['Human Review', 'Merging', 'Ready', 'Done'])
   })
 })
+
+describe('the shape of an issue mark (#1017)', () => {
+  const VID = 'tangentcode/avo-demos'
+  const vid = (extra: Partial<Board> = {}): Board => ({number: 13, key: 'tangentcode/13', owner: 'tangentcode', label: 'vid', title: 'Videos',
+    columns: ['Triage', 'Backlog', 'Active', 'In Progress', 'Done'], tracking_only: true, card_icon: 'triangle',
+    cards: [issue(VID, 1, 'Active'), issue(VID, 2, 'Active', {labels: ['swarm']}), pr(VID, 3, 'In Progress', [`${VID}#2`])], ...extra})
+  const icons = (b: Board) => tableRows([b]).flatMap((r) => r.marks.map((m) => [m.kind, m.number, m.icon || '']))
+  const html = (b: Board) => tableHtml(buildTable([b], 'all', false, {now: NOW}))
+
+  it('is a triangle on a tracking-only board, and a square and a diamond for an opted-in ticket', () => {
+    expect(icons(vid())).toEqual([['issue', 1, 'triangle'], ['issue', 2, ''], ['pr', 3, '']])
+  })
+
+  it('stays a square on every other board, also for a ticket with the label', () => {
+    expect(icons(vid({tracking_only: false, card_icon: 'square'})).every((m) => m[2] === '')).toBe(true)
+    expect(icons(P6).every((m) => m[2] === '')).toBe(true)
+  })
+
+  it('can be another shape per board, and an unknown shape is a square', () => {
+    expect(icons(vid({card_icon: 'play'}))[0]).toEqual(['issue', 1, 'play'])
+    expect(icons(vid({card_icon: 'constructor'}))[0]).toEqual(['issue', 1, ''])
+  })
+
+  it('draws the triangle as an SVG path in the color of its column', () => {
+    const h = html(vid())
+    expect(h.match(/<span class="sq issue triangle" data-tone="active"[^>]*><svg [^>]*><path d="[^"]+"\/><\/svg><\/span>/g)).toHaveLength(1)
+    expect(h.match(/<span class="sq issue" data-tone="active"[^>]*><\/span>/g)).toHaveLength(1)
+    const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+    expect(css).toMatch(/\.sq\.issue svg \{[^}]*stroke-linejoin: round/)
+  })
+})

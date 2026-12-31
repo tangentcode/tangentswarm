@@ -89,7 +89,7 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
          'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}}}')
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
-  ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
+  ...on Issue{state labels(first:100){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
    closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner} %s}}}
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title state repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
@@ -293,6 +293,23 @@ def search_all(gql, query, q, pages=None):
     raise RuntimeError(f"the search has more than {pages} pages ({len(out)} items read): not all items are read")
 
 
+def _alone(gql, item, repo, n):
+    """Why the swarm leaves the item (a read_item answer) alone, or '' (a card of a tracking-only
+    board that is not opted in, tangentswarm #1017)."""
+    from . import board, tracking
+    b = board.for_repo(repo)
+    # ITEM_Q can cut the labels or the closing issues: no label there is read again (Codex on PR #1034)
+    return tracking.why(b, repo, n) if tracking.seen_alone(gql, b, repo, n, tracking.labels_of(item), False) else ''
+
+
+def _act_item(gql, repo, n):
+    """read_item for a step that is right before an action: {} (not there) when the swarm leaves the item
+    alone now, so the step stops as for an item that is gone (tangentswarm #1017, Codex on PR #1034).
+    A rollback and a read of another item (a blocker) use read_item."""
+    item = read_item(gql, repo, n)
+    return {} if item and _alone(gql, item, repo, n) else item
+
+
 def read_item(gql, repo, n):
     owner, name = repo.split('/')
     d = gql(ITEM_Q, owner=owner, name=name, n=int(n))
@@ -491,6 +508,9 @@ def _check(repo, n, gql, sh, wake, dry):
         return _res('error', f"{what} could not be read")
     if item.get('state') != 'OPEN':
         return _res('no-hold', f"{what} is {(item.get('state') or '?').lower()}")
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('no-hold', alone)
     labeled = is_blocked(_names(item))
     said, at, lifted = hold_state(_comments(item))
     if not labeled:
@@ -523,13 +543,13 @@ def _check(repo, n, gql, sh, wake, dry):
         return _current(now) != (hold_id, said) or _native_open(sh, repo, n, now)
 
     tag = _tag(blockers)
-    now = read_item(gql, repo, n)
+    now = _act_item(gql, repo, n)
     if stale(now):
         return _res('held', changed)
     if not _lifted(now, at, tag):
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f',
             f'body={lift_body(blockers, states)}'])
-        now = read_item(gql, repo, n)
+        now = _act_item(gql, repo, n)
         if stale(now):
             return _res('held', changed)
     key = f"blocked-lift:{repo}#{int(n)}:{tag}:{hold_id}"
@@ -724,6 +744,9 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
     item = read_item(gql, repo, n)
     if not item or item.get('state') != 'OPEN':
         return f"{repo}#{n} is {((item or {}).get('state') or 'gone').lower()}: no next step"
+    alone = _alone(gql, item, repo, n)  # tangentswarm #1017: a wake that was kept, and the card was opted out since
+    if alone:
+        return alone
     kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
     card, col = card_now(gql, item, repo, n)
     if key.startswith(UNHELD_KEY) and (col not in (board.BLOCKED, board.IN_PROGRESS) or is_blocked(_names(item))):
@@ -747,6 +770,8 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
     if col == board.BLOCKED:
         (move or _move)(repo, n, kind, card, board.IN_PROGRESS, col)
+        if not _act_item(gql, repo, n):  # opted out during the move
+            return f"moved {repo}#{n} Blocked -> In Progress; its worker is not resumed: it is not opted in now"
         note = (resume or resume_worker)(repo, n, item, _why(blockers), key)
         return f"moved {repo}#{n} Blocked -> In Progress; {note}"
     if col == board.IN_PROGRESS:
@@ -1079,6 +1104,9 @@ def _follow_pr(repo, n, gql, sh, move):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('skip', alone)
     issues = _held_issues(item, repo)
     if not issues:
         return _res('skip', f"{what}: no issue it closes has the {LABEL} label now")
@@ -1095,7 +1123,7 @@ def _follow_pr(repo, n, gql, sh, move):
         if at is None or lifted:  # a new hold: its own comment, so its lift gets its own key
             sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_body(issues)}'])
         _label(sh, repo, n)
-        item = read_item(gql, repo, n)
+        item = _act_item(gql, repo, n)
         if not is_blocked(_names(item)):
             return _res('error', f"{what}: the {LABEL} label is not on it; the next pass tries again")
         card, col = card_of(item, repo)
@@ -1124,7 +1152,7 @@ def _follow_in_blocked(repo, n, item, issues, gql, sh):
     at, lifted = follow_state(_comments(item))
     if at is None or lifted:
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_body(issues)}'])
-        now = read_item(gql, repo, n)  # Codex on PR #853: the card can move while the comment is posted
+        now = _act_item(gql, repo, n)  # Codex on PR #853: the card can move while the comment is posted
         if now.get('state') != 'OPEN' or card_of(now, repo)[1] != board.BLOCKED or not _held_issues(now, repo):
             return _res('skip', f"{what} left Blocked or its issue lost the {LABEL} label: no label")
     _label(sh, repo, n)
@@ -1152,6 +1180,9 @@ def _unfollow_pr(repo, n, gql, sh, wake):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('skip', alone)
     at, lifted = follow_state(_comments(item))
     if not is_blocked(_names(item)) or at is None:
         return _res('skip', f"{what} has no follow hold")
@@ -1182,7 +1213,7 @@ def _unfollow_pr(repo, n, gql, sh, wake):
 
     if not lifted:
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_lift_body(fid)}'])
-    now = read_item(gql, repo, n)
+    now = _act_item(gql, repo, n)
     if stale(now):
         return _res('held', changed)
     # the key ends with the current hold comment id, as retry_wakes() compares it
@@ -1341,11 +1372,11 @@ def _held_now(gql, sh, repo, n, col):
     in col without the label, or changed during the reads. The PR is read, then its blockers, then
     the PR again (Codex on PR #853): so the step follows a card read that is newer than the
     blocker reads, and blocker reads that belong to that card."""
-    item = read_item(gql, repo, n)
+    item = _act_item(gql, repo, n)
     if not _sits_unheld(item, repo, col):
         return item, None
     held = any(_open_holds(gql, sh, repo, n, item))
-    now = read_item(gql, repo, n)
+    now = _act_item(gql, repo, n)
     if not _sits_unheld(now, repo, col) or _unheld_seen(now, repo) != _unheld_seen(item, repo):
         return now, None
     return now, held
@@ -1389,7 +1420,7 @@ def _unheld_pr(repo, n, gql, sh, wake, now):
 
     def sits(x):
         return _sits_unheld(x, repo, board.BLOCKED)
-    item = read_item(gql, repo, n)
+    item = _act_item(gql, repo, n)
     if not sits(item):
         return _res('skip', f"{what} is not an open PR in Blocked without the {LABEL} label")
     if _too_new(_since(item, repo), now):
@@ -1403,13 +1434,13 @@ def _unheld_pr(repo, n, gql, sh, wake, now):
         if by and not _open_closes(item, repo):
             raise HoldError("an open blocker holds it, but it closes no open issue that can carry the hold: "
                             "add a closing link")
-    fresh = read_item(gql, repo, n)  # the blocker reads take time: the card may have moved on
+    fresh = _act_item(gql, repo, n)  # the blocker reads take time: the card may have moved on
     if not sits(fresh) or _unheld_seen(fresh, repo) != _unheld_seen(item, repo):
         return _res('skip', f"{what} changed during the check; the next pass looks again")
     if by:
         held = _open_closes(fresh, repo)
         for i in held:
-            if not sits(read_item(gql, repo, n)):
+            if not sits(_act_item(gql, repo, n)):
                 return _res('skip', f"{what} left Blocked or got the {LABEL} label during the hold")
             link(sh, i, by)
     if held:
@@ -1447,14 +1478,14 @@ def _hold_unheld(repo, n, held, gql, sh, sits):
         # Codex on PR #853: the cards are read after the links, right before the label
         if read_item(gql, i[0], i[1]).get('state') != 'OPEN':
             return _res('error', f"{ref(i)} is not open now; {repo}#{n} is not held; the next pass looks again")
-        pr = read_item(gql, repo, n)
+        pr = _act_item(gql, repo, n)
         if not sits(pr) or i not in _open_closes(pr, repo):
             return left
         _label(sh, i[0], i[1])
         if not is_blocked(_names(read_item(gql, i[0], i[1]))):
             return _res('error', f"{ref(i)}: the {LABEL} label is not on it; {repo}#{n} is not held; the next "
                                  "pass tries again")
-    item = read_item(gql, repo, n)
+    item = _act_item(gql, repo, n)
     if not sits(item):
         return left
     return _follow_in_blocked(repo, n, item, held, gql, sh)
@@ -1573,7 +1604,7 @@ def _hold_backlog(repo, n, gql, sh, wake, move):
 
     def sits():
         """(item, card) read now, card None when it is not an open item in Backlog."""
-        x = read_item(gql, repo, n)
+        x = _act_item(gql, repo, n)
         card, col = card_now(gql, x, repo, n) if x and x.get('state') == 'OPEN' else (None, None)
         return x, card if col == board.BACKLOG else None
     left = _res('skip', f"{what} is not an open item in {board.BACKLOG} now: left as it is")
@@ -1727,7 +1758,7 @@ def label_findings(gql=None, repos=None, open_of=None):
     open_of(repo, n) -> the open blockers of an issue (default: blockers.open_blockers, through
     its cache). An issue whose blockers cannot be read is left out of this pass: unknown is not
     a finding. A failed search raises."""
-    from . import blockers as N, board, gqlmeter
+    from . import blockers as N, board, gqlmeter, tracking
     gql = gql or _gql()
     repos = list(repos if repos is not None else board.all_repos())
     if not repos:
@@ -1737,6 +1768,8 @@ def label_findings(gql=None, repos=None, open_of=None):
     for node in search_all(gql, LABELED_Q, f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)):
         repo, n = ((node or {}).get('repository') or {}).get('nameWithOwner'), (node or {}).get('number')
         if not repo or not n or repo not in repos:
+            continue
+        if tracking.read_alone(gql, board.for_repo(repo), repo, n):  # tangentswarm #1017
             continue
         if node.get('__typename') == 'PullRequest':
             closes = ((node.get('closingIssuesReferences') or {}).get('nodes') or [])
@@ -1884,7 +1917,7 @@ def unlabeled(repo, n, stamp, gql=None, wake=None, now=None):
         if take_own_unlabel(repo, n, now):
             return f"{what}: the label removal was the swarm's own lift: nothing more"
         gql = gql or _gql()
-        item = read_item(gql, repo, n)
+        item = _act_item(gql, repo, n)
         if not item or item.get('state') != 'OPEN':
             return f"{what} is {((item or {}).get('state') or 'gone').lower()}: nothing to do"
         if is_blocked(_names(item)):

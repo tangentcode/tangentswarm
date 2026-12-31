@@ -609,7 +609,7 @@ def active_pass(ops, cards, repos, d, now, dry, listed=store_active, flying=None
     """Tell SwarmBot of each issue in Active with no open PR and no launch in flight for
     START_GRACE s, on the boards whose issues the sanity check does not read. The store only
     names the issues: each one is read from GitHub before the alert."""
-    from . import blocked, tslaunch
+    from . import blocked, tracking, tslaunch
     have = {(c['repo'], i) for c in cards for i in c['closes']}
     lines, seen = [], set()
     flying = tslaunch.in_flight() if flying is None else flying
@@ -625,10 +625,14 @@ def active_pass(ops, cards, repos, d, now, dry, listed=store_active, flying=None
                 continue
             seen.add(k)
             rec = d.setdefault(k, {'issue': True})
-            if now - rec.setdefault('since', now) < START_GRACE or now - rec.get('looked_at', 0) < REALERT:
+            if now - rec.setdefault('since', now) < START_GRACE or \
+                    now - max(rec.get('looked_at', 0), rec.get('alone_at', 0)) < REALERT:
                 continue
             it = (read or blocked.read_item)(ops.g['gql'], repo, n)
             if (it or {}).get('state') != 'OPEN' or blocked.card_of(it, repo)[1] != board.ACTIVE:
+                continue
+            if tracking.alone(b, tracking.labels_of(it)):  # tangentswarm #1017: it is worked outside the swarm
+                rec['alone_at'] = now  # read again after REALERT s: it can be opted in later
                 continue
             text = (f"{repo}#{n} is in {board.ACTIVE} with no open PR, no worker and no launch on its way. "
                     "Start it again, or move it back to Backlog.")

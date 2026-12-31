@@ -68,7 +68,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board
+from . import board, tracking
 
 ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACTIVE)
 PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING,
@@ -80,6 +80,10 @@ NO_TICKET_COLS = PR_FLOW_COLS + (board.DONE,) + HOLD_ISSUE_COLS + (board.NEEDS_I
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
 PLATFORM = board.PLATFORM_REPO
 NO_STATUS = 'open-issue-no-status'  # tangentswarm #1018
+CLOSED_ISSUE = 'closed-issue'
+# tangentswarm #1017: the rules that only keep the board in step with GitHub. They are the only ones
+# for a card of a tracking-only board that is not opted in.
+SYNC_RULES = (NO_STATUS, CLOSED_ISSUE)
 
 _CONTENT = """content{__typename
    ...on Issue{number state stateReason url repository{nameWithOwner} labels(first:20){nodes{name}}
@@ -171,7 +175,7 @@ def decide(c):
             if col == to:
                 return None
             how = 'completed' if to == board.DONE else str(c['reason']).lower().replace('_', ' ')
-            return 'closed-issue', 'move', to, f"issue #{n} is closed ({how}) but its card is in {col}"
+            return CLOSED_ISSUE, 'move', to, f"issue #{n} is closed ({how}) but its card is in {col}"
         if col == board.BLOCKED and BLOCKED_LABEL in (c.get('labels') or ()):
             return None  # tangentswarm #432: it waits for its blockers; the unblock step moves it
         if col == board.CANCELED:
@@ -210,6 +214,12 @@ def decide(c):
     state = (f"merged (into {c.get('base')})" if c['merged'] else
              'open' if c['state'] == 'OPEN' else 'closed')
     return 'pr-issue-col', 'move', to, f"{state} PR #{n} sits in {col}, an issue column"
+
+
+def left_alone(gql, b, c, d):
+    """True when rule d is not for card c: a card of a tracking-only board that is not opted in
+    (tangentswarm #1017). Its labels are read now."""
+    return d[0] not in SYNC_RULES and tracking.read_alone(gql, b, c['repo'], c['n'])
 
 
 def done_labels_due(c):
@@ -326,6 +336,8 @@ def act(gql, c, b, d, apply, move, close, record):
         now = 'gone' if not fresh else f"now in {fresh['col'] or 'no column'} ({str(fresh['state']).lower()})"
         return f"{name} ({rule}): changed since the read ({now}): skipped; the next pass looks again"
     try:
+        if left_alone(gql, b, fresh, d):
+            return f"{name}: {tracking.why(b, c['repo'], c['n'])}"
         if action == 'close':
             close(fresh, why)
         elif to == board.BACKLOG:
@@ -377,6 +389,12 @@ def run(gql, apply=False, boards=None, held=None, move=None, close=None, record=
                     lines.append(unlabel_done(c, apply, unlabel, record))
                 d = decide(c)
                 if not d:
+                    continue
+                try:
+                    if left_alone(gql, b, c, d):
+                        continue
+                except Exception as e:  # not known: the next pass tries again
+                    lines.append(f"{c['repo']}#{c['n']} ({d[0]}): its labels were not read: {type(e).__name__}: {str(e)[:160]}")
                     continue
                 lines.append(_one(gql, c, b, d, apply, held, move, close, record))
         return lines or ['every card is in a valid column']

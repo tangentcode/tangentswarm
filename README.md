@@ -1986,6 +1986,26 @@ at load for a `merge` value that is not `"script"` or `"bot"`, for `"bot"` with 
 `owner_bot`, and for `"script"` on a "manager" flow board with no staging (the script does
 not run there, so nobody would merge).
 
+**Tracking-only boards (tangentswarm #1017).** `tracking_only = true` on a `[[boards]]` entry is
+for a board that only tracks tickets. The work is done outside the swarm, for example live with
+Claude in Minavo. Active means that somebody works on the card there. The rule is in
+`tangentswarm/tracking.py`:
+
+- A card without the `swarm` label is left alone: no launch, no worktree, no branch, no PR, no
+  move by a gate or a sweep, no merge, no stall or sitting report, and no bot wake.
+- An issue with the `swarm` label is opted in. The Backlog pull can start a worker for it, and its
+  PR uses the PR columns and the gates. A PR is opted in when it, or an issue that it closes,
+  has the label. The swarm reads the label each time it acts. Remove the label to go back. A
+  worker that runs already is not stopped.
+- The board sync still runs: a new issue goes to Triage, and a closed issue goes to Done or
+  Canceled. The hourly column sweep keeps only these two rules.
+- Put the label on an issue in Backlog to ask for a pull at once. An issue that is in Active is not
+  pulled: move it to Backlog.
+- The status page shows a triangle for a ticket that is not opted in (`card_icon` can pick
+  `"square"`, `"triangle"` or `"play"`).
+- The flag is refused at load when it is not true or false, or with `staging`. Do not set
+  `flow = "manager"` with it: then the label does nothing.
+
 **The deploy's test suite runs before the merge (tangentswarm #977).** A tangentswarm PR merges
 only when the unit set of the test suite passed on its head merged onto the `main` of now
 (`tangentswarm.mergesuite`). It is the tree that the merge makes, so it is the tree that the deploy
