@@ -7,12 +7,15 @@ already there, or that there is nothing to change:
                         moved (tangentswarm #184)
   label already gone    "Label does not exist" on a label removal: the label is gone already
                         (tangentswarm #206)
+  not opted in          no GitHub reply: board.move_card does not move the card of a tracking-only
+                        board that has no `swarm` label (tangentswarm #1017)
 
 Such a reply is logged as done or skipped, never as a failure, and it wakes nobody."""
 
 ALREADY_ON_BOARD = 'already on the board'
 CARD_ARCHIVED = 'card archived'
 LABEL_GONE = 'label already gone'
+NOT_OPTED_IN = 'not opted in on a tracking-only board'
 
 _TEXT = ((ALREADY_ON_BOARD, 'content already exists in this project'),
          (CARD_ARCHIVED, 'the item is archived and cannot be updated'))

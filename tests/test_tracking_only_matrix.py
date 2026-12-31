@@ -69,9 +69,13 @@ class Labels:
                 'closingIssuesReferences': {'nodes': [{'labels': names(x)} for x in self.closes.get(k, ())]}}
 
     def __call__(self, q, **v):
-        assert q in (tracking.CARD_Q, tracking.NODE_Q), q[:80]
+        assert q in (tracking.CARD_Q, tracking.NODE_Q, tracking.ITEM_Q), q[:80]
         if self.fail:
             raise RuntimeError('GitHub is down')
+        if q == tracking.ITEM_Q:  # the item id of card #7 is I7
+            k = (VID, int(v['id'].lstrip('I')))
+            self.reads.append(k)
+            return {'node': {'content': self.item(k)}}
         k = self.nodes[v['id']] if q == tracking.NODE_Q else (f"{v['owner']}/{v['name']}", v['n'])
         self.reads.append(k)
         return {'node': self.item(k)} if q == tracking.NODE_Q else {'repository': {'issueOrPullRequest': self.item(k)}}
@@ -405,6 +409,13 @@ def test_the_fresh_card_read_before_an_action_has_no_card_for_an_opted_out_pr(vi
     assert board.pr_card(gql, VID, 7) is None
 
 
+def test_a_label_removed_during_a_launch_stops_its_card_moves(tmp_path, vid):
+    w = VidWorld(tmp_path, labels=OFF)
+    with pytest.raises(tracking.TrackingOnly):
+        w.launcher().move('PRITEM', board.IN_PROGRESS, 108, 'pr')
+    assert w.moves() == []
+
+
 def test_a_label_removed_during_the_wait_for_a_slot_makes_no_branch_and_no_pr(tmp_path, vid):
     w = VidWorld(tmp_path, labels=ON)
 
@@ -420,7 +431,7 @@ def test_a_label_removed_during_the_wait_for_a_slot_makes_no_branch_and_no_pr(tm
 
 def test_a_label_removed_during_a_webhook_action_stops_its_move(vid, monkeypatch):
     moved = []
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: moved.append(k['n']))
+    monkeypatch.setattr(board, '_move', lambda g, item, col, sh=None, b=None: moved.append(int(item[1:])))
     labels = Labels({(VID, 7): ON})
     ex = W.Executor(g={'gql': labels}, sh=lambda a: '')
 
@@ -450,6 +461,191 @@ def test_a_held_relay_goes_only_to_the_worker_of_an_opted_in_card(vid, labels, w
     from tangentswarm import parking
     got = parking.pr_gate(VID, 7, state_fn=lambda r, n: 'OPEN', col_fn=lambda r, n: board.IN_PROGRESS, gql=labels)
     assert (got or '').startswith(want) if want else got is None
+
+
+# -- Codex on PR #1034, round 2: the check sits in the one mover, asker and step read ------------
+
+class Moves:
+    """The board writes: board._move and board.make_draft are fakes, board.move_card is real."""
+
+    def __init__(self, monkeypatch, fail=()):
+        self.moves, self.drafts, self.fail = [], [], list(fail)
+        monkeypatch.setattr(board, '_move', self.move)
+        monkeypatch.setattr(board, 'make_draft', lambda n, repo, sh=None: self.drafts.append(n) or True)
+
+    def move(self, g, item, col, sh=None, b=None):
+        if self.fail:
+            raise self.fail.pop(0)
+        self.moves.append((item, col))
+
+
+def test_a_label_removed_during_the_send_back_comment_stops_the_move(vid, monkeypatch):
+    """The scenario of the finding, with the real Executor that ReadyMerge makes: run() never ran on it."""
+    done, labels = Moves(monkeypatch), Labels({(VID, 7): ON})
+    ran = []
+
+    def sh(argv):
+        ran.append(argv[:3])
+        labels.own[(VID, 7)] = OFF  # a person removes the label while the comment is posted
+        return ''
+    ex = W.Executor(g={'gql': labels}, sh=sh)
+    ex.repo, ex.board_ = VID, vid
+    m = readymerge.ReadyMerge(VID, 7, head=MERGE_HEAD, gql=labels, sh=sh, ex=ex, sleep=lambda s: None)
+    m.b = vid
+    res = m.send_back('I7', 'a reason')
+    assert ran == [['gh', 'pr', 'comment']]
+    assert res['state'] == 'refused' and done.moves == [] and done.drafts == []
+
+
+@pytest.mark.parametrize('labels, col, kw, moved', [
+    (OFF, board.IN_PROGRESS, {}, False), (ON, board.IN_PROGRESS, {}, True), (OFF, board.READY, {}, False),
+    (OFF, board.DONE, {}, True), (OFF, board.CANCELED, {}, True),         # GitHub closed it
+    (OFF, board.TRIAGE, {'no_status': True}, True), (OFF, board.TRIAGE, {}, False),
+    (OFF, board.ACTIVE, {'sync': True}, True)])                           # the board sync, or a person
+@pytest.mark.parametrize('by_gh', [True, False])
+def test_the_one_mover_reads_the_label(vid, monkeypatch, labels, col, kw, moved, by_gh):
+    from tangentswarm import harmless
+    done, g = Moves(monkeypatch), Labels({(VID, 7): labels})
+
+    def sh(argv):  # a caller with g = {}: the read goes through gh
+        q = next(a[6:] for a in argv if a.startswith('query='))
+        return json.dumps({'data': g(q, id=next(a[3:] for a in argv if a.startswith('id=')))})
+    go = lambda: board.move_card({} if by_gh else {'gql': g}, 'I7', col, sh, n=7, b=vid, repo=VID, **kw)  # noqa: E731
+    if moved:
+        go()
+    else:
+        with pytest.raises(harmless.Skip, match='not opted in'):
+            go()
+    assert done.moves == ([('I7', col)] if moved else []) and bool(done.drafts) is (moved and col in board.DRAFT_COLS)
+
+
+def test_a_label_removed_during_the_wait_of_a_move_retry_stops_the_second_try(vid, monkeypatch):
+    from tangentswarm import harmless
+    labels = Labels({(VID, 7): ON})
+    done = Moves(monkeypatch, fail=[RuntimeError('API rate limit exceeded')])
+    monkeypatch.setattr(board, 'item_column', lambda *a, **k: board.AUTO_REVIEW)
+    with pytest.raises(harmless.Skip, match='not opted in'):
+        board.move_card({'gql': labels}, 'I7', board.READY, None, n=7, b=vid, repo=VID, expect=(board.AUTO_REVIEW,),
+                        sleep=lambda s: labels.own.update({(VID, 7): OFF}))
+    assert done.moves == [] and len(labels.reads) == 2
+
+
+def test_a_move_whose_label_read_fails_does_not_happen(vid, monkeypatch):
+    done = Moves(monkeypatch)
+    with pytest.raises(RuntimeError, match='GitHub is down'):
+        board.move_card({'gql': Labels(fail=True)}, 'I7', board.READY, None, n=7, b=vid, repo=VID)
+    assert done.moves == []
+
+
+def test_the_mover_reads_no_label_on_a_normal_board(monkeypatch):
+    b, done = use(monkeypatch, make_board(False)), Moves(monkeypatch)
+    board.move_card({'gql': Labels(fail=True)}, 'I7', board.READY, None, n=7, b=b, repo=VID)
+    assert done.moves == [('I7', board.READY)]
+
+
+def test_a_label_removed_after_the_move_of_an_action_stops_its_draft_and_relay(vid, monkeypatch):
+    done, sent, labels = Moves(monkeypatch), [], Labels({(VID, 7): ON})
+    ex = W.Executor(g={'gql': labels}, sh=lambda a: '')
+    ex.give = lambda n, text: sent.append(n) or (True, 'sent')
+
+    def handler(self, a):
+        self.move(7, 'I7', board.AUTO_REVIEW)
+        labels.own[(VID, 7)] = OFF
+        self.draft(7)
+        assert self.to_worker(7, 'go on')[0] is True  # nothing to wake a bot for
+    monkeypatch.setattr(W.Executor, 'do_reject', handler)
+    ex.run(W.Action('reject', 7, 'test', dict(repo=VID)))
+    assert ex.errors == [] and done.moves == [('I7', board.AUTO_REVIEW)] and done.drafts == [] and sent == []
+
+
+@pytest.mark.parametrize('labels, still, first, posts', [
+    (ON, True, False, 1), (OFF, True, False, 0),
+    (ON, False, False, 1),    # a handoff: its card can still be on its way to Auto Review
+    (ON, False, True, 0)])    # guard_first: the caller's own guard counts
+def test_the_one_asker_posts_only_for_an_opted_in_pr(vid, monkeypatch, tmp_path, labels, still, first, posts):
+    from tangentswarm import codexrounds, ghretry, tick
+    sent = []
+    monkeypatch.setattr(ghretry, 'comment', lambda sh, repo, n, body, **kw: sent.append(body))
+    full = {'headRefOid': HEAD, 'state': 'OPEN', 'commits': {'nodes': []}, 'comments': {'nodes': []},
+            'reviews': {'nodes': []}}
+    r = codexrounds.ask(7, HEAD, 'test', full, repo=VID, sh=lambda a: '', state=tick.State(tmp_path / 's.json'),
+                        gql=Labels({(VID, 7): labels}), still=lambda: still, guard_first=first)
+    assert len(sent) == posts and bool(r.get('posted')) is bool(posts)
+
+
+def test_a_label_removed_before_the_post_of_the_ask_stops_it(vid, monkeypatch, tmp_path):
+    from tangentswarm import codexrounds, ghretry, tick
+    monkeypatch.setattr(ghretry, 'comment', lambda *a, **kw: pytest.fail('a post'))
+    full = {'headRefOid': HEAD, 'state': 'OPEN', 'commits': {'nodes': []}, 'comments': {'nodes': []},
+            'reviews': {'nodes': []}}
+    r = codexrounds.ask(7, HEAD, 'test', full, repo=VID, sh=lambda a: '', state=tick.State(tmp_path / 's.json'),
+                        gql=OptOut(1))
+    assert r['posted'] is False and r['round'] is None
+
+
+def blocked_pr(col, b, labels=()):
+    return {'__typename': 'PullRequest', 'state': 'OPEN', 'headRefOid': HEAD, 'labels': names(labels),
+            'comments': {'nodes': []}, 'closingIssuesReferences': {'nodes': [
+                {'number': 5, 'state': 'OPEN', 'repository': {'nameWithOwner': VID}, 'labels': names(('blocked',))}]},
+            'projectItems': {'nodes': [{'id': 'I7', 'project': {'id': b.id}, 'fieldValueByName': {
+                'name': col, 'optionId': b.option[col]}}]}}
+
+
+def test_a_label_removed_during_the_follow_comment_stops_the_blocked_label(vid, monkeypatch):
+    labels, ran = Labels({(VID, 7): ON}), []
+    monkeypatch.setattr(blocked, 'read_item', lambda *a: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
+
+    def sh(argv):
+        ran.append(argv)
+        labels.own[(VID, 7)] = OFF
+        return ''
+    r = blocked.follow_pr(VID, 7, gql=labels, sh=sh, move=lambda *a: pytest.fail('a move'))
+    assert r['state'] == 'skip' and len(ran) == 1 and ran[0][4].endswith('/comments')
+
+
+def test_a_label_removed_during_the_unblock_move_stops_the_resume(vid, monkeypatch):
+    labels, moved = Labels({(VID, 7): ON}), []
+    monkeypatch.setattr(blocked, 'read_item', lambda *a: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
+
+    def move(*a):
+        moved.append(a)
+        labels.own[(VID, 7)] = OFF
+    note = blocked.next_step(VID, 7, [], HEAD, 'k', gql=labels, move=move, resume=lambda *a: pytest.fail('a resume'))
+    assert len(moved) == 1 and 'not resumed' in note
+
+
+def test_a_blocker_on_a_tracking_only_board_is_still_read(vid, monkeypatch):
+    """The guard is for the item that the step acts on, never for the item that blocks it."""
+    monkeypatch.setattr(blocked, 'read_item', lambda *a: {'__typename': 'Issue', 'state': 'CLOSED', 'labels': names(OFF)})
+    assert blocked.blocker_states(Labels({(VID, 5): OFF}), [(VID, 5)]) == {(VID, 5): 'CLOSED'}
+
+
+def test_a_label_removed_during_the_minbot_check_moves_and_records_nothing(vid, monkeypatch):
+    import types
+    from tangentswarm import advance, boardflow
+    done, labels, said = Moves(monkeypatch), Labels({(VID, 7): OFF}), []
+    card = {'number': 7, 'repo': VID, 'head': HEAD, 'item': 'I7', 'draft': False}
+    monkeypatch.setattr(boards, 'item_card', lambda *a: (board.AUTO_REVIEW, card))
+    monkeypatch.setattr(boards, 'review_route', lambda *a, **k: board.READY)
+    monkeypatch.setattr(advance, 'codex_details', lambda *a, **k: {'headRefOid': HEAD})
+    monkeypatch.setattr(boardflow, 'quiet', lambda *a: None)
+    monkeypatch.setattr(boardflow, 'gate_fail', lambda *a: None)
+    monkeypatch.setattr(readymerge, 'closing_problem', lambda d: None)
+    monkeypatch.setattr(readymerge, 'note_staged', lambda *a: pytest.fail('a staged record'))
+    adv = types.SimpleNamespace(g={'gql': labels}, dry=False, out=said.append)
+    assert boardflow.minbot_repo(adv, 7, VID, card=card, details=({'headRefOid': HEAD}, False)) is False
+    assert done.moves == [] and any('not opted in' in x for x in said)
+
+
+@pytest.mark.parametrize('labels', [ON, OFF])
+def test_a_person_moves_any_card_on_the_page(vid, monkeypatch, labels):
+    from tangentswarm import status_api
+    done = Moves(monkeypatch)
+    cls = next(c for c in vars(status_api).values() if isinstance(c, type) and 'move' in vars(c) and 'gate' in dir(c))
+    api = cls.__new__(cls)
+    api.sh, api._cards = (lambda a: pytest.fail('a read')), {}
+    api.move(vid, {'item': 'I7', 'number': 7, 'repo': VID, 'kind': 'issue'}, board.ACTIVE)
+    assert done.moves == [('I7', board.ACTIVE)]
 
 
 # -- Codex on PR #1034, P2: a label list that was cut does not decide ---------------------------

@@ -372,7 +372,9 @@ class Sources:
                             kind=card.get('kind') or 'pr')
         else:
             board.move_card({}, card['item'], col, sh=self.sh, n=card['number'], b=b, repo=card.get('repo'),
-                            kind=card.get('kind') or 'pr')
+                            kind=card.get('kind') or 'pr',
+                            # tangentswarm #1017: a person moves this card, with or without the label
+                            **({'sync': True} if b.tracking_only else {}))
             self._cards.pop((b.number, b.repos), None)
 
 

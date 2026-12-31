@@ -958,7 +958,11 @@ class TSLauncher:
         self.note(f"label {', '.join(names)} on PR #{pr}")
 
     def move(self, item, col, n, kind):
-        board.move_card({}, item, col, lambda argv: self.sh(argv), n=n, b=self.board, repo=self.repo, kind=kind)
+        # tangentswarm #1017: the label of the item that this launch is for, read now. GitHub may not
+        # show yet that the new PR closes the issue, so the mover's own check could refuse its card.
+        tracking.check(self.gql, self.board, self.repo, self.n)
+        board.move_card({}, item, col, lambda argv: self.sh(argv), n=n, b=self.board, repo=self.repo, kind=kind,
+                        **({'sync': True} if self.board.tracking_only else {}))
 
     def cards(self, pr, branch=None):
         """The PR card on Project 6 in In Progress; the issue card Backlog -> Active. Then

@@ -673,7 +673,7 @@ class P6Merge:
         card = self._card_now
         if card['col'] == board.IN_PROGRESS:
             try:
-                board.move_card({}, card['item'], board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo,
+                board.move_card({'gql': self.gql}, card['item'], board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo,
                                 frm=board.IN_PROGRESS)
                 self.note(f"PR #{self.n} card {board.IN_PROGRESS} -> {board.AUTO_REVIEW}")
             except Exception as e:
@@ -802,7 +802,7 @@ class P6Merge:
             if card['col'] in self.HOLD_COLS:
                 # the record first: the move wakes the sweep, and a Ready PR with no record is a question
                 readymerge.note_staged(self.repo, self.n, self.head, board.READY)
-                board.move_card({}, card['item'], board.READY, self.sh, n=self.n, b=b, repo=self.repo, frm=card['col'])
+                board.move_card({'gql': self.gql}, card['item'], board.READY, self.sh, n=self.n, b=b, repo=self.repo, frm=card['col'])
                 self.note(f"PR #{self.n} card {card['col']} -> {board.READY}")
                 self.note(readywake.wake(b.number, self.repo, self.n, self.head))
             elif card['col'] != board.READY:
@@ -922,7 +922,7 @@ class P6Merge:
         item = self.card(n, repo)
         if not item:
             return self.note(f"{name} has no Project 6 card")
-        board.move_card({}, item, board.DONE, self.sh, n=n, b=board.for_repo(repo), repo=repo)
+        board.move_card({'gql': self.gql}, item, board.DONE, self.sh, n=n, b=board.for_repo(repo), repo=repo)
         self.note(f"{name} card -> Done")
 
     def cards(self, pr):

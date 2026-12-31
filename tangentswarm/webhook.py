@@ -1383,12 +1383,10 @@ class Executor:
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
-        if self.gated and tracking.read_alone(self.g['gql'], self.board_, repo or self.repo, n):
-            self.note(f"{name} not moved to {col}: {tracking.why(self.board_, repo or self.repo, n)}")
-            return False
         try:
             board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
-                            sleep=self.gh_sleep if retry else None, expect=expect, frm=frm)
+                            sleep=self.gh_sleep if retry else None, expect=expect, frm=frm,
+                            **({'sync': True} if self.sync and self.board_.tracking_only else {}))
         except harmless.Skip as e:
             self.note(f"{name} not moved to {col}: skipped ({e.reason})")
             return False
@@ -1402,6 +1400,9 @@ class Executor:
             return
         if self.dry:
             return self.note(f"would convert #{n} to a draft")
+        out = self.opted_out(n)
+        if out:
+            return self.note(f"no draft: {out}")
         if board.make_draft(n, self.repo, self._sh):
             self.note(f"#{n} is a draft")
         else:
@@ -1568,6 +1569,9 @@ class Executor:
         action and PR: a replay after a rate limit does not send it again (tangentswarm #308)."""
         if self.dry:
             return True, 'would relay to the worker'
+        out = self.opted_out(n)
+        if out:
+            return True, f"no relay: {out}"  # nothing to try again, and nobody to wake
         return self.once('relay', n, lambda: self._to_worker(n, text), done=lambda r: bool(r and r[0]),
                          skipped=(True, 'sent before the rate limit'))
 
@@ -1695,7 +1699,14 @@ class Executor:
     SYNC_KINDS = ('skip', 'card', 'issue_closed', 'done_labels', 'merged', 'closed', 'closed_issue', 'cascade',
                   'fill', 'cleanup', 'deploy', 'repo_deploy')
 
-    gated = False  # the action that runs now needs the opt-in: move() reads the label again
+    sync = False  # the action that runs now keeps the board in step: its moves need no opt-in (#1017)
+
+    def opted_out(self, n):
+        """Why PR or issue n gets nothing more from this action, or '': its labels are read now, after
+        the steps before (Codex on PR #1034)."""
+        if self.sync or not tracking.read_alone(self.g.get('gql'), self.board_, self.repo, n):
+            return ''
+        return tracking.why(self.board_, self.repo, n)
 
     def alone(self, a):
         """Why action a does not run, or '': its card is on a tracking-only board and is not opted
@@ -1723,7 +1734,7 @@ class Executor:
             return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit or tooling error)")
         from . import harmless, proc
         try:
-            self.gated = a.kind not in self.SYNC_KINDS
+            self.sync = a.kind in self.SYNC_KINDS and a.kind != 'closed_issue'  # that one is per issue
             alone = self.alone(a)
             if alone:
                 return self.note(f"{a.kind} #{a.pr}: {alone}")

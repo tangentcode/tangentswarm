@@ -18,8 +18,9 @@ already is not stopped.
 What still runs for each card: the board sync (a new issue gets its card in Triage, a closed issue
 goes to Done or Canceled) and the status page.
 
-A label can go away while a run waits. So a run that takes time reads it again right before it acts
-(a merge, a card move, a start, a relay). A list of labels that was cut never decides that a card is
+A label can go away while a run waits. So it is read again right before each action. The check sits
+where all callers meet: each try of board.move_card, codexrounds.ask, board.pr_card (the last read
+before an action), tslaunch.make, the merges, and blocked._act_item. A list of labels that was cut never decides that a card is
 not opted in (seen_alone). Codex on PR #1034.
 
 A failed read raises: the caller does nothing, and its next pass tries again. A board without the
@@ -57,6 +58,7 @@ _FIELDS = """__typename
 CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){%s}}}""" % _FIELDS
 NODE_Q = 'query($id:ID!){node(id:$id){%s}}' % _FIELDS
+ITEM_Q = 'query($id:ID!){node(id:$id){...on ProjectV2Item{content{%s}}}}' % _FIELDS
 
 
 def labels_of(node):
@@ -99,6 +101,13 @@ def node_alone(gql, b, node):
     if not getattr(b, 'tracking_only', False):
         return False
     return _node_alone(gql, b, (gql(NODE_Q, id=node) or {}).get('node'))
+
+
+def item_alone(gql, b, item):
+    """read_alone() of the card with this project item id."""
+    if not getattr(b, 'tracking_only', False):
+        return False
+    return _node_alone(gql, b, ((gql(ITEM_Q, id=item) or {}).get('node') or {}).get('content'))
 
 
 def why(b, repo, n):
