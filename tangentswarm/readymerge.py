@@ -367,6 +367,10 @@ class ReadyMerge:
         self.b = board.for_repo(self.repo)
         if self.b is None:
             return self.result('refused', f"{self.repo} is not on a swarm board")
+        from . import tracking
+        if tracking.read_alone(self.gql, self.b, self.repo, self.n):  # tangentswarm #1017
+            self.wait = self.gone = True
+            return self.result('refused', tracking.why(self.b, self.repo, self.n))
         item, col = self.ex.card_direct(self.n)
         if col != board.READY:
             self.wait = self.gone = True  # it left Ready: nothing to judge here

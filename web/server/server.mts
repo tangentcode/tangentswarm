@@ -1165,6 +1165,8 @@ async function getBoards(params, wait = true) {
       url: (g && g.url) || b.url || '',
       columns,
       ticket_columns: ticketColumns,
+      tracking_only: b.trackingOnly,   // #1017
+      card_icon: b.cardIcon,
       cards,
       fetched_at: hit.at ? Math.round(hit.at / 1000) : null,
       snapshot_at: snapshotAt,

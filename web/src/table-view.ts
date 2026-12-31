@@ -1,7 +1,8 @@
 // The Table view of the status page (tangentswarm #629): one row per open issue, with a matrix
 // of narrow columns on the left that works like a Kanban board. The issue has a green square in
 // its column, and each PR that closes it has a blue diamond in the PR's own column. A PR that
-// closes no shown issue has its own row with only its diamond. Canceled items are left out, and
+// closes no shown issue has its own row with only its diamond. A ticket of a tracking-only board
+// that never gets a PR has a triangle (#1017). Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, columnOfStatus, columnOrder, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { WINDOW_PREFIX, isInteractive, windowKey } from '../server/worker-index.mts';
@@ -12,6 +13,20 @@ import { fmtStamp } from './display-tz.ts';
 import { labelClass, labelHtml, mergeLabels } from './label-pill.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
+// The shape of an issue mark (#1017): a square is a ticket that should get a PR, a triangle is a
+// ticket of a tracking-only board that never gets one. Its board can pick another shape (card_icon).
+// The path is drawn in a 12 x 12 box with a 2 wide stroke and round joins: rounded corners. Both
+// are equilateral (side 10).
+const ICON_PATHS = { triangle: 'M6 1.67L11 10.33H1Z', play: 'M10.33 6L1.67 11V1Z' } as const;
+export type CardIcon = keyof typeof ICON_PATHS;
+const OPT_IN_LABEL = 'swarm';   // tracking.LABEL: this ticket is worked by the swarm after all
+export function cardIcon(b: Board, labels: unknown): CardIcon | null {
+  if (b.tracking_only && Array.isArray(labels) && labels.some((l) => String(l).trim().toLowerCase() === OPT_IN_LABEL)) return null;
+  const k = String(b.card_icon || '');
+  return Object.hasOwn(ICON_PATHS, k) ? k as CardIcon : null;
+}
+const iconSvg = (k: CardIcon): string => `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="${ICON_PATHS[k]}"/></svg>`;
+
 export type Mark = {
   kind: 'issue' | 'pr' | 'note';
   column: string;
@@ -21,6 +36,7 @@ export type Mark = {
   draft: boolean;
   url: string;                // its GitHub link ('' when not known)
   tag: string;                // its ID prefix: its repo's prefix, else its card's board label (#770; '' for a PR on no loaded board)
+  icon?: CardIcon;            // the shape of an issue mark that is no square (#1017)
   offboard?: true;            // a PR that is on no loaded board: drawn in the column of its issue
 };
 export type Row = {
@@ -225,10 +241,14 @@ const refOf = (repo: string | undefined, n: number | null | undefined): string =
 const kindOf = (c: TCard): 'issue' | 'pr' | 'note' => (c.kind === 'pr' ? 'pr' : c.kind === 'issue' ? 'issue' : 'note');
 // A done card shows in the Done column of its board, also when its card was not moved there.
 const doneColOf = (b: Board): string => (b.columns || []).find((x) => x.toLowerCase() === 'done') || 'Done';
-const markOf = (b: Board, c: TCard, column: string): Mark => ({
-  kind: kindOf(c), column, repo: c.repo || '', number: c.number ?? null,
-  title: c.title || '', draft: !!c.draft, url: typeof c.url === 'string' ? c.url : '', tag: idPrefix(boardTag(b), c.repo),
-});
+const markOf = (b: Board, c: TCard, column: string): Mark => {
+  const icon = kindOf(c) === 'issue' ? cardIcon(b, c.labels) : null;
+  return {
+    kind: kindOf(c), column, repo: c.repo || '', number: c.number ?? null,
+    title: c.title || '', draft: !!c.draft, url: typeof c.url === 'string' ? c.url : '', tag: idPrefix(boardTag(b), c.repo),
+    ...(icon ? { icon } : {}),
+  };
+};
 
 function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
   const ref = refOf(c.repo, c.number);
@@ -681,11 +701,11 @@ export function markTone(m: Pick<Mark, 'column' | 'offboard'>): MarkTone {
 // why: the row's answer of /status/api/why (#788), when it is loaded: a mark in Needs Input or
 // Blocked adds a one-line preview of the question or the blockers to its tooltip.
 function markHtml(m: Mark, cue?: MarkCue, why?: WhyState): string {
-  const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : 'issue';
+  const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : `issue${m.icon ? ` ${m.icon}` : ''}`;
   const c = cue && !m.offboard ? cue(m) : null;
   const tone = markTone(m);
   const more = !m.offboard ? whyTip(why, m.column) : '';
-  return `<span class="sq ${cls}${c ? ' moved' : ''}"${tone ? ` data-tone="${tone}"` : ''} title="${esc(markTip(m) + (c ? ` (${c.tip})` : '') + (more ? ` - ${more}` : ''))}"></span>`;
+  return `<span class="sq ${cls}${c ? ' moved' : ''}"${tone ? ` data-tone="${tone}"` : ''} title="${esc(markTip(m) + (c ? ` (${c.tip})` : '') + (more ? ` - ${more}` : ''))}">${m.icon ? iconSvg(m.icon) : ''}</span>`;
 }
 
 // ---- why a card waits (#788) ----------------------------------------------------------------
@@ -1163,6 +1183,7 @@ export const AGE_TIP = 'time since the last real work or move on the issue or it
 
 export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq issue" data-tone="active"></span> issue: its column</span>
+  <span class="k"><span class="sq issue triangle" data-tone="active">${iconSvg('triangle')}</span> ticket of a tracking-only board: no PR</span>
   <span class="k"><span class="sq pr" data-tone="active"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft" data-tone="active"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>

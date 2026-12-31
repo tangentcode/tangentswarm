@@ -70,6 +70,8 @@ FLOW_SWARM, FLOW_MANAGER = 'swarm', 'manager'  # tangentswarm #220: who runs a b
 FLOWS = (FLOW_SWARM, FLOW_MANAGER)
 MERGE_SCRIPT, MERGE_BOT = 'script', 'bot'  # tangentswarm #539: who merges a board's Ready column
 MERGES = (MERGE_SCRIPT, MERGE_BOT)
+# tangentswarm #1017: the shape of an issue card on the status page
+CARD_ICONS = ('square', 'triangle', 'play')
 DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
 # tangentswarm #563: the branch names no PR may have as its head are per repo. This list is
 # the platform one (work is its integration branch; the others are its deploy and asset
@@ -165,6 +167,12 @@ class Board:
       cloud_env    tangentswarm #1030: the cloud environments of the repos, {repo: {agent: id}} with
                    agent codex or claude. A card with the `cloud` label starts a cloud worker
                    only when its repo has an id for its agent. Default: none.
+      tracking_only tangentswarm #1017: true for a board that only tracks tickets whose work is done
+                   outside the swarm. The swarm leaves each card alone that has no `swarm` label
+                   (tracking.py). Not with staging. Keep flow = "swarm" for the opt-in label.
+      card_icon    the shape of the board's issue cards on the status page: "square", "triangle"
+                   or "play" (default: "triangle" with tracking_only, else "square"). An
+                   opted-in issue of a tracking-only board always has the square.
       protected    tangentswarm #563: the branch names that are never a PR head and never a
                    worker branch: one list for every repo, or {repo: list}. Default: main
                    (tangentcode/platform: PLATFORM_PROTECTED). The repo's base branch and its
@@ -172,9 +180,18 @@ class Board:
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None, merge=None, protected=None, stall_bot=None, cloud_env=None):
+                 exception_bot=None, merge=None, protected=None, stall_bot=None, cloud_env=None,
+                 tracking_only=None, card_icon=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
+        if tracking_only not in (None, True, False):  # a typo must not silently let workers start
+            raise ValueError(f"board {number}: tracking_only must be true or false (got {tracking_only!r})")
+        self.tracking_only = bool(tracking_only)
+        if self.tracking_only and self.staging:
+            raise ValueError(f"board {number}: tracking_only does not go with staging")
+        self.card_icon = card_icon or ('triangle' if self.tracking_only else 'square')
+        if self.card_icon not in CARD_ICONS:
+            raise ValueError(f"board {number}: card_icon must be one of {', '.join(CARD_ICONS)} (got {card_icon!r})")
         self.owner = str(owner or DEFAULT_OWNER)
         self.window_code = _per_repo(window_code, self.repos)
         self.checks = _per_repo(checks, self.repos)
@@ -287,7 +304,7 @@ def _board(d, options, default_staging):
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
                  hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
                  merge=d.get('merge'), protected=d.get('protected'), stall_bot=d.get('stall_bot'),
-                 cloud_env=d.get('cloud_env'))
+                 cloud_env=d.get('cloud_env'), tracking_only=d.get('tracking_only'), card_icon=d.get('card_icon'))
 
 
 def _staged(value, repos, number):

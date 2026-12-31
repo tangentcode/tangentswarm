@@ -12,7 +12,7 @@ import re
 import time
 from pathlib import Path
 
-from . import board, boardfold
+from . import board, boardfold, tracking
 
 STATUS_FIELD = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 PR_FIELDS = """number state isDraft headRefName headRefOid mergeable updatedAt
@@ -100,8 +100,13 @@ def item_card(gql, b, item):
     """(column key, card dict) of the one board item item, read now; (None, None) when it is
     gone or not an open PR of b's repos (tangentswarm #332: the board pass reads the board once,
     and each move re-reads only its own card)."""
-    got = _card((gql(ITEM_Q, id=item) or {}).get('node'), b)
-    return got or (None, None)
+    return _seen(_card((gql(ITEM_Q, id=item) or {}).get('node'), b), b)
+
+
+def _seen(got, b):
+    """got (a _card answer) for a caller that acts on it: (None, None) for no card, and for a PR of a
+    tracking-only board that is not opted in (tangentswarm #1017): the swarm has no such card."""
+    return (None, None) if not got or tracking.alone(b, got[1]['review_labels']) else got
 
 
 def item_cards(gql, b, items):
@@ -115,7 +120,7 @@ def item_cards(gql, b, items):
     got = _aliased(gql, items, ITEM_FIELDS)
     if got is None:
         return {item: item_card(gql, b, item) for item in items}
-    return {item: _card(got[item], b) or (None, None) for item in items}
+    return {item: _seen(_card(got[item], b), b) for item in items}
 
 
 def _aliased(gql, items, fields):
@@ -168,7 +173,7 @@ def pr_item(gql, b, repo, n):
     if cut:
         return next(((col, p) for col, rows in snapshot(gql, b, max_age=0).items() for p in rows
                      if p['number'] == int(n) and p['repo'] == repo), (None, None))
-    return _card(node, b) or (None, None)
+    return _seen(_card(node, b), b)
 
 
 def _pr_node(gql, b, repo, n):
@@ -434,12 +439,16 @@ def _whole(b):
 
 def _own(cols, b):
     """The cards of board b's own repos in cols. The file's repo list is checked by the reader
-    (a config that got a repo since the file was written reads the board again)."""
-    if all(p.get('repo') in b.repos for rows in cols.values() for p in rows):
+    (a config that got a repo since the file was written reads the board again). A PR of a
+    tracking-only board that is not opted in is left out (tangentswarm #1017). It stays in the
+    file, so a label event can bring it back."""
+    def own(p):
+        return p.get('repo') in b.repos and not tracking.alone(b, p.get('review_labels'))
+    if all(own(p) for rows in cols.values() for p in rows):
         return cols
     out = {}
     for col, rows in cols.items():
-        mine = [p for p in rows if p.get('repo') in b.repos]
+        mine = [p for p in rows if own(p)]
         if mine:
             out[col] = mine
     return out

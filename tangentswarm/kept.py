@@ -30,7 +30,7 @@ import re
 import time
 from pathlib import Path
 
-from . import board
+from . import board, tracking
 
 COMMENTS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  pullRequest(number:$n){comments(last:50){nodes{body author{__typename login}}}}}}"""
@@ -293,6 +293,8 @@ def release(gql, move, launching, only=None, dry=False, sh=None):
         if (only and (repo, kept) != tuple(only)) or b is None or b.manager:
             continue
         try:
+            if tracking.read_alone(gql, b, repo, n):  # tangentswarm #1017
+                continue
             if pr_state(gql, repo, kept) in ('CLOSED', 'MERGED'):  # else open, or not known: it waits
                 lines.append(settle(gql, repo, n, rec['item'], b, move, launching, dry=dry, sh=sh))
         except Exception as e:

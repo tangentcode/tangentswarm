@@ -43,7 +43,8 @@ An issue with an open blocker (GitHub's native "Blocked by" relationship, blocke
 tangentswarm #189) is not launched: run() reads its blockers again right before anything is
 made, raises blockers.Blocked, and drops a held record of it. The issue stays in Backlog,
 and the pull picks it once its blockers are closed. A plan issue that only groups child issues is
-refused the same way (umbrella.py, tangentswarm #982).
+refused the same way (umbrella.py, tangentswarm #982), and so is a card of a tracking-only board
+without the `swarm` label (tracking.py, tangentswarm #1017).
 
 Each step is safe to run again: an existing branch, open PR, card, brief, worktree or window
 is reused. A window that already runs an agent, or a worktree with a live Claude, starts
@@ -102,7 +103,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, localcfg, nocode, p6cap, runnerfield, runners, stacked, startgate, umbrella, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, nocode, p6cap, runnerfield, runners, stacked, startgate, tracking, umbrella, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -1265,6 +1266,7 @@ class TSLauncher:
             return
         self.same_repo(node)
         try:  # tangentswarm #189: a fresh read right before anything is made
+            tracking.check(self.gql, self.board, self.repo, self.n)  # tangentswarm #1017: only with the `swarm` label
             umbrella.check(self.repo, self.n, node)  # tangentswarm #982: a plan never gets a worker
             blockers.check(self.repo, self.n, **({'allow': self.allow} if self.allow else {}))
         except blockers.Blocked:
@@ -1399,6 +1401,8 @@ class TSLauncher:
         or it has a hold label (sweep.HOLD_COLS, sweep.HOLD_LABELS: the idle sweep's own test).
         Read now: a person may have set the hold after the launch was queued or kept."""
         from .sweep import HOLD_COLS, HOLD_LABELS
+        if tracking.read_alone(self.gql, self.board, self.repo, self.n):  # tangentswarm #1017: opted out meanwhile
+            return f"{self.repo}#{self.n} has no `{tracking.LABEL}` label on a tracking-only board"
         node = self.node(pr)
         # Codex on PR #480 (class 1): a PR closed or merged during the worktree or card steps
         # gets no worker; this is the read right before each step and the start
@@ -1593,6 +1597,11 @@ class TSPRLauncher(TSLauncher):
         branch = node.get('headRefName')
         if not branch:
             raise RuntimeError(f"{self.repo}#{self.n} is not an open PR with a head branch: no worker start")
+        try:
+            tracking.check(self.gql, self.board, self.repo, self.n)  # tangentswarm #1017
+        except blockers.Blocked:
+            drop_held(self.repo, self.n)
+            raise
         self.pick_agent(node)
         if self.cloud:  # tangentswarm #1030: as in TSLauncher.launch
             self.make_on(branch)

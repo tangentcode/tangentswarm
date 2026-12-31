@@ -48,7 +48,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, localcfg, sitting
+from . import board, localcfg, sitting, tracking
 from . import config as _config
 
 HOURS = float(_config.get('sitting', 'auto_review_hours', default=4))
@@ -78,7 +78,7 @@ def prs_from_board(gql, b, org=None):
                     or board.column(st) != board.AUTO_REVIEW):
                 continue
             since = sitting.ts(st.get('updatedAt'))
-            if since is None:
+            if since is None or tracking.read_alone(gql, b, repo, c['number']):  # tangentswarm #1017
                 continue
             commit = (((c.get('commits') or {}).get('nodes') or [{}])[-1] or {}).get('commit') or {}
             pushed = sitting.ts(commit.get('committedDate'))

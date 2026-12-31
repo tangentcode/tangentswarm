@@ -8,7 +8,8 @@
 // shows the configured boards. board-list.test.mts tests this module without GitHub.
 import { boardKey } from './board-store.mts'
 
-export type Configured = {number: number; owner: string; repos?: string[]; columns?: string[]; name?: string}
+export type Configured = {number: number; owner: string; repos?: string[]; columns?: string[]; name?: string;
+  tracking_only?: boolean; card_icon?: string}
 export type Project = {owner: string; number: number; title?: string; url?: string; closed?: boolean}
 export type ListedBoard = {
   number: number
@@ -21,6 +22,8 @@ export type ListedBoard = {
   columns: string[]
   swarm: boolean     // false: the swarm does not run this board
   prefixes: Record<string, string>  // owner/repo (lower case) -> ticket prefix of its rows (#770)
+  trackingOnly: boolean   // its cards are worked outside the swarm (#1017)
+  cardIcon: string        // the shape of its issue cards: square, triangle or play (#1017)
 }
 
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/
@@ -70,6 +73,7 @@ export function mergeBoards(configured: Configured[], projects: Project[], label
     out.push({
       number: b.number, owner: b.owner, key, label: labelOf(labels, b.owner, b.number, name || b.name || ''),
       name, url: (p && p.url) || '', repos: [...(b.repos || [])], columns: [...(b.columns || [])], swarm: true, prefixes: {...prefixes},
+      trackingOnly: b.tracking_only === true, cardIcon: b.card_icon || 'square',
     })
   }
   const rest = [...byKey.entries()].filter(([key, p]) => !seen.has(key) && !p.closed)
@@ -78,6 +82,7 @@ export function mergeBoards(configured: Configured[], projects: Project[], label
     out.push({
       number: p.number, owner: p.owner, key, label: labelOf(labels, p.owner, p.number, p.title || ''),
       name: p.title || '', url: p.url || '', repos: [], columns: [], swarm: false, prefixes: {...prefixes},
+      trackingOnly: false, cardIcon: 'square',
     })
   }
   return out

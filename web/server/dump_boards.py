@@ -7,7 +7,8 @@ option ids and bot files are left out. "labels" is the short label of each board
 keyed owner/number (webconfig.board_labels, tangentswarm #512). "prefixes" is the ticket
 prefix of a repo, keyed owner/repo (webconfig.repo_prefixes, tangentswarm #770).
 "no_ticket_columns" names the columns that do not accept an open issue
-(colsweep.NO_TICKET_COLS, tangentswarm #832). The Node server adds the other open projects of
+(colsweep.NO_TICKET_COLS, tangentswarm #832). "tracking_only" and "card_icon" give the shape
+of a board's issue cards (tangentswarm #1017). The Node server adds the other open projects of
 the owners from GitHub (web/server/board-list.mts).
 """
 import json
@@ -28,6 +29,8 @@ def main():
             'repos': list(board.project_repos(b)),
             'name': ' + '.join(dict.fromkeys(x.name for x in board.parts(b))),
             'columns': [c for c, opt in b.option.items() if opt],
+            'tracking_only': b.tracking_only,  # tangentswarm #1017
+            'card_icon': b.card_icon,
         } for b in board.projects()]
         print(json.dumps({'ok': True, 'boards': boards, 'labels': webconfig.board_labels(),
                           'prefixes': webconfig.repo_prefixes(),

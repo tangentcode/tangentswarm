@@ -49,7 +49,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, boards, localcfg
+from . import board, boards, localcfg, tracking
 from . import config as _config
 
 WATCH_COLS = (board.NEEDS_INPUT, board.TRIAGE, board.DISCUSS, board.HUMAN_REVIEW)
@@ -111,7 +111,8 @@ def cards_from_board(gql, b, org=None):
     """[{board, repo, number, title, url, col, since, comments}] of the open issues and PRs of
     board b's repos in WATCH_COLS. since: when the card entered its column (epoch s).
     comments: the card's own comments, and for a PR also those of the issues it closes in
-    its repo. A card with no Status time is skipped."""
+    its repo. A card with no Status time is skipped, and so is a card of a tracking-only board
+    that is not opted in (tangentswarm #1017)."""
     out, cursor = [], None
     while True:
         d = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)
@@ -128,7 +129,7 @@ def cards_from_board(gql, b, org=None):
                     and not boards.issue_tagged(c):
                 continue  # tangentswarm #220: the board manager approves an untagged Triage issue, not Michal
             since = ts(st.get('updatedAt'))
-            if since is None:
+            if since is None or tracking.read_alone(gql, b, repo, c['number']):  # tangentswarm #1017
                 continue
             comments = list((c.get('comments') or {}).get('nodes') or [])
             for i in (c.get('closingIssuesReferences') or {}).get('nodes') or []:

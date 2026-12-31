@@ -476,12 +476,22 @@ class P6Merge:
         b = board.for_repo(self.repo)
         return bool(b and b.holds_merge(self.repo))
 
+    def alone(self):
+        """Why the swarm leaves this PR alone (a tracking-only board, tangentswarm #1017), or ''.
+        Its labels are read now."""
+        from . import tracking
+        b = board.for_repo(self.repo)
+        return tracking.why(b, self.repo, self.n) if tracking.read_alone(self.gql, b, self.repo, self.n) else ''
+
     # -- the run ----------------------------------------------------------------------------
     def run(self):
         if not board.is_flow_repo(self.repo):
             return {'merged': False, 'why': f"{self.repo} is not on a board that runs the swarm flow (no automatic merge)"}
         if not SHA_RE.match(self.head or ''):
             return {'merged': False, 'why': f"the full head sha is needed (got {self.head!r})"}
+        alone = self.trigger != 'merged' and self.alone()
+        if alone:
+            return {'merged': False, 'why': alone}
         st = self.st or alerts.state()
         once = f"p6merge:{self.repo}#{self.n}@{self.head}"
         with alerts.once_lock(once):
@@ -517,6 +527,7 @@ class P6Merge:
                         # Codex on PR #980: the lock and the read of main took time, so every
                         # blocker is read again: a new `blocked` label or thread moves no sha
                         pr, late = self.verify()
+                        late = late + [x for x in [self.alone()] if x]
                         if self.merged_here(pr):  # the Ready sweep merged it while this run waited
                             moved, late = None, []
                     if not moved and not late and not self.merged_here(pr):
@@ -695,6 +706,9 @@ class P6Merge:
             return {'ready': False, 'why': f"{self.repo} is not on a board that runs the swarm flow"}
         if not SHA_RE.match(self.head or ''):
             return {'ready': False, 'why': f"the full head sha is needed (got {self.head!r})"}
+        alone = self.alone()
+        if alone:
+            return {'ready': False, 'why': alone}
         from . import advance
         with alerts.once_lock(f"p6ready:{self.repo}#{self.n}@{self.head}"):
             pr, why = self.verify()
@@ -1380,7 +1394,8 @@ def backlog_issues(gql, b, org=None, slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
-    A plan issue (umbrella.is_plan) is never pulled (tangentswarm #982).
+    A plan issue (umbrella.is_plan) is never pulled (tangentswarm #982), and neither is an issue of a
+    tracking-only board without the `swarm` label (tracking.alone, #1017).
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     return _backlog_rows(_issue_recs(gql, b, org), b, slow)
@@ -1399,7 +1414,7 @@ def _issue_recs(gql, b, org=None):
 
 
 def _backlog_rows(recs, b, slow):
-    from . import umbrella  # tangentswarm #982: a plan issue never gets a worker
+    from . import tracking, umbrella  # tangentswarm #982: a plan issue never gets a worker
     out = []
     for it in recs.values():
         c = it.get('content') or {}
@@ -1409,6 +1424,8 @@ def _backlog_rows(recs, b, slow):
         if board.column(it.get('fieldValueByName')) != board.BACKLOG or umbrella.is_plan(c):
             continue
         names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
+        if tracking.alone(b, names):  # tangentswarm #1017
+            continue
         due, ms = board.soonest_due([c.get('milestone') or {}])
         out.append(dict(number=c['number'], repo=repo, title=c.get('title') or '', item=it['id'],
                         labels=names, ft=board.starts_first(names, c.get('title')), due=due, milestone=ms,

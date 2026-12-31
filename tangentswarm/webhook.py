@@ -133,7 +133,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import board, boards, config, eventdb, localcfg
+from . import board, boards, config, eventdb, localcfg, tracking
 
 HOME = Path.home()
 STATE = HOME / '.local' / 'state' / 'swarm-flow'
@@ -831,6 +831,11 @@ def _classify(event, p):
         if held:
             return [held]
         name = ((p.get('label') or {}).get('name') or '').strip()
+        if action == 'labeled' and (i.get('state') or 'open') == 'open' and tracking.opted_in([name]) \
+                and getattr(board.for_repo(repo), 'tracking_only', False):
+            # tangentswarm #1017: an issue of a tracking-only board was opted in: the pull may start it
+            return [Action('fill', i.get('number'), f"issue #{i.get('number')} got the {name} label",
+                           dict(on_board=True))]
         if action == 'labeled' and board.is_fast_track([name]) and (i.get('state') or 'open') == 'open':
             # tangentswarm #495: a fast-track label changes what the fill starts next
             return [Action('fill', i.get('number'), f"issue #{i.get('number')} got the {name} label",
@@ -1682,6 +1687,24 @@ class Executor:
             why = why if why.startswith(self.repo) else f"{self.repo}: {why}"
         self.note(wake_exception(n, why, key=key, now=now, dry=self.dry, post=self.wake_post))
 
+    # tangentswarm #1017: the actions that run for every card of a tracking-only board: they keep the
+    # board in step with GitHub, or they only ask for a pass that has the rule of tracking.py itself.
+    SYNC_KINDS = ('skip', 'card', 'issue_closed', 'done_labels', 'merged', 'closed', 'closed_issue', 'cascade',
+                  'fill', 'cleanup', 'deploy', 'repo_deploy')
+
+    def alone(self, a):
+        """Why action a does not run, or '': its card is on a tracking-only board and is not opted
+        in (tracking.py). An action that names no card (a run on main) does not run there either.
+        A failed read raises: the action is held or reported as any failed one."""
+        b = self.board_
+        if not getattr(b, 'tracking_only', False) or a.kind in self.SYNC_KINDS:
+            return ''
+        gql, node = self.g['gql'], a.args.get('node')
+        if a.pr or node:
+            if not (tracking.read_alone(gql, b, self.repo, a.pr) if a.pr else tracking.node_alone(gql, b, node)):
+                return ''
+        return f"the card is on the tracking-only board {b.number} and is not opted in: left alone"
+
     # -- handlers -----------------------------------------------------------------------
     def run(self, a):
         self.repo = a.args.get('repo') or REPO
@@ -1695,6 +1718,9 @@ class Executor:
             return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit or tooling error)")
         from . import harmless, proc
         try:
+            alone = self.alone(a)
+            if alone:
+                return self.note(f"{a.kind} #{a.pr}: {alone}")
             fn(a)
             self.tooling_ok(a)
         except harmless.Skip as e:  # tangentswarm #177: a harmless GitHub reply: no error, no wake
@@ -3346,6 +3372,9 @@ class Executor:
             if repo != self.repo:
                 self.note(f"#{a.pr} closed: {name} is in another repo: left alone")
                 continue
+            if tracking.alone(self.board_, tracking.labels_of(i)):  # tangentswarm #1017
+                self.note(f"#{a.pr} closed: {tracking.why(self.board_, repo, n)}")
+                continue
             item, _ = self.card_direct(n)
             if not item:
                 self.note(f"#{a.pr} closed: {name} has no card on Project {self.board_.number}: left alone")
@@ -3457,6 +3486,8 @@ class Executor:
         else:
             col = board.IN_PROGRESS if a.args.get('draft') else board.AUTO_REVIEW
             url = f'https://github.com/{self.repo}/pull/{a.pr}'
+            if tracking.read_alone(self.g['gql'], self.board_, self.repo, a.pr):  # #1017: tickets only
+                return self.note(f"{tracking.why(self.board_, self.repo, a.pr)}: no card")
         if a.args.get('reopened') and self.stale(a.pr, True, 'reopened'):  # Codex on PR #173
             return
         item, cur = self.card(a.pr)
@@ -3570,6 +3601,8 @@ class Executor:
             return self.note(f"{self.repo}#{n}: the issue cannot be read: no triage wake")
         if (issue.get('state') or '').upper() != 'OPEN':
             return self.note(f"{self.repo}#{n}: not open: no triage wake")
+        if tracking.alone(self.board_, tracking.labels_of(issue)):  # tangentswarm #1017
+            return self.note(f"{tracking.why(self.board_, self.repo, n)}: no triage wake")
         from . import boards
         if boards.issue_tagged(issue):
             return self.note(f"{self.repo}#{n}: {board.HUMAN_REVIEW_LABEL} issue: {localcfg.HUMAN} triages it, no manager wake")

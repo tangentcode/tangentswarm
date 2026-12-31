@@ -293,6 +293,14 @@ def search_all(gql, query, q, pages=None):
     raise RuntimeError(f"the search has more than {pages} pages ({len(out)} items read): not all items are read")
 
 
+def _alone(item, repo, n):
+    """Why the swarm leaves the item (a read_item answer) alone, or '' (a card of a tracking-only
+    board that is not opted in, tangentswarm #1017)."""
+    from . import board, tracking
+    b = board.for_repo(repo)
+    return tracking.why(b, repo, n) if tracking.alone(b, tracking.labels_of(item)) else ''
+
+
 def read_item(gql, repo, n):
     owner, name = repo.split('/')
     d = gql(ITEM_Q, owner=owner, name=name, n=int(n))
@@ -491,6 +499,8 @@ def _check(repo, n, gql, sh, wake, dry):
         return _res('error', f"{what} could not be read")
     if item.get('state') != 'OPEN':
         return _res('no-hold', f"{what} is {(item.get('state') or '?').lower()}")
+    if _alone(item, repo, n):
+        return _res('no-hold', _alone(item, repo, n))
     labeled = is_blocked(_names(item))
     said, at, lifted = hold_state(_comments(item))
     if not labeled:
@@ -1079,6 +1089,8 @@ def _follow_pr(repo, n, gql, sh, move):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
+    if _alone(item, repo, n):
+        return _res('skip', _alone(item, repo, n))
     issues = _held_issues(item, repo)
     if not issues:
         return _res('skip', f"{what}: no issue it closes has the {LABEL} label now")
@@ -1152,6 +1164,8 @@ def _unfollow_pr(repo, n, gql, sh, wake):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
+    if _alone(item, repo, n):
+        return _res('skip', _alone(item, repo, n))
     at, lifted = follow_state(_comments(item))
     if not is_blocked(_names(item)) or at is None:
         return _res('skip', f"{what} has no follow hold")
@@ -1580,6 +1594,8 @@ def _hold_backlog(repo, n, gql, sh, wake, move):
     item, card = sits()
     if not card:
         return left
+    if _alone(item, repo, n):
+        return _res('skip', _alone(item, repo, n))
     why = _backlog_why(gql, sh, repo, n, item)
     if not why:
         return _res('skip', f"{what} has no {LABEL} label and no open blocker: it stays in {board.BACKLOG}")
@@ -1727,7 +1743,7 @@ def label_findings(gql=None, repos=None, open_of=None):
     open_of(repo, n) -> the open blockers of an issue (default: blockers.open_blockers, through
     its cache). An issue whose blockers cannot be read is left out of this pass: unknown is not
     a finding. A failed search raises."""
-    from . import blockers as N, board, gqlmeter
+    from . import blockers as N, board, gqlmeter, tracking
     gql = gql or _gql()
     repos = list(repos if repos is not None else board.all_repos())
     if not repos:
@@ -1737,6 +1753,8 @@ def label_findings(gql=None, repos=None, open_of=None):
     for node in search_all(gql, LABELED_Q, f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)):
         repo, n = ((node or {}).get('repository') or {}).get('nameWithOwner'), (node or {}).get('number')
         if not repo or not n or repo not in repos:
+            continue
+        if tracking.read_alone(gql, board.for_repo(repo), repo, n):  # tangentswarm #1017
             continue
         if node.get('__typename') == 'PullRequest':
             closes = ((node.get('closingIssuesReferences') or {}).get('nodes') or [])
