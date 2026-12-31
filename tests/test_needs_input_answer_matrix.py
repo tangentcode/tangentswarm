@@ -216,6 +216,48 @@ def test_a_failed_start_on_the_issue_gives_back_the_card_and_the_claim(fakes, mo
     assert ex.cards[(TS, ISSUE)] == ACTIVE and len(fakes) == 1
 
 
+# -- a newer move between a read and an action (Codex on PR #1042, AGENTS.md class 1) ---------------
+
+@pytest.mark.parametrize('to', [board.BLOCKED, board.BACKLOG, board.DONE])
+@pytest.mark.parametrize('on_pr', [True, False], ids=['pr', 'issue'])
+def test_a_failed_start_does_not_undo_a_newer_move(fakes, monkeypatch, on_pr, to):
+    key = (TS, PR if on_pr else ISSUE)
+    ex = World({key: NI}, worker=False, prs=((TS, PR),) if on_pr else ())
+
+    def bad(*a, **k):
+        ex.cards[key] = to  # a person moves the card, then the queue fails
+        raise OSError('disk full')
+    monkeypatch.setattr(tslaunch, 'queue_pr' if on_pr else 'queue', bad)
+    run(ex, said('Take B.', on_pr=on_pr))
+    assert ex.cards[key] == to and len(ex.moves) == 1 and len(ex.wakes) == 1
+    assert W.claim_answer(*key)  # the claim was given back
+
+
+def test_an_issue_that_leaves_needs_input_before_the_move_is_left_alone(fakes, monkeypatch):
+    ex = World({(TS, ISSUE): NI}, prs=())
+    claim = ex.claim_answer
+
+    def moved_meanwhile(n):
+        ex.cards[(TS, ISSUE)] = board.BLOCKED
+        return claim(n)
+    monkeypatch.setattr(ex, 'claim_answer', moved_meanwhile)
+    run(ex, said('Take B.', on_pr=False))
+    assert ex.cards[(TS, ISSUE)] == board.BLOCKED and ex.moves == [] and fakes == [] and ex.errors == []
+    assert W.claim_answer(TS, ISSUE)
+
+
+def test_an_issue_that_is_held_before_the_launch_gets_no_worker(fakes, monkeypatch):
+    ex = World({(TS, ISSUE): NI}, prs=())
+
+    def in_flight(*a, **k):
+        ex.cards[(TS, ISSUE)] = board.BLOCKED
+        return set()
+    monkeypatch.setattr(tslaunch, 'in_flight', in_flight)
+    run(ex, said('Take B.', on_pr=False))
+    assert ex.cards[(TS, ISSUE)] == board.BLOCKED and len(ex.moves) == 1 and fakes == [] and ex.errors == []
+    assert W.claim_answer(TS, ISSUE)
+
+
 def test_an_issue_that_an_open_pr_closes_gets_no_second_worker(fakes):
     ex = run(World({(TS, ISSUE): NI, (TS, PR): IP}), said('Take B.', on_pr=False))
     assert fakes == [] and ex.moves == [] and ex.relays == []

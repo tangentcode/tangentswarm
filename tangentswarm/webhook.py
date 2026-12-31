@@ -2376,20 +2376,38 @@ class Executor:
         if not self.claim_answer(n):
             self.note(f"issue #{n}: the answer was taken already: no second start")
             return True
-        card = dict(item=item, col=board.NEEDS_INPUT, n=n, repo=self.repo)
         moved = False
+
+        def back():  # Codex on PR #1042: a newer move by a person or another handler stays
+            item, col = self.card_direct(n)
+            if item and col == board.ACTIVE:
+                self.issue_to(dict(item=item, col=col, n=n, repo=self.repo), self.board_, board.NEEDS_INPUT)
+            else:
+                self.note(f"issue #{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved back")
         try:
-            self.issue_to(card, self.board_, board.ACTIVE)
+            item, col = self.card_direct(n)  # again: the question read and the claim came between
+            if not item or col != board.NEEDS_INPUT:
+                self.release_answer(n)
+                self.note(f"issue #{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: "
+                          "not moved, no worker start")
+                return True
+            self.issue_to(dict(item=item, col=col, n=n, repo=self.repo), self.board_, board.ACTIVE)
             moved = True
             if (self.repo, int(n)) in tslaunch.in_flight():
                 self.note(f"issue #{n}: answered; a worker start is on its way already: {board.ACTIVE}")
+                return True
+            # The launcher does not read the issue's column, so a newer hold must stop the start here.
+            # Needs Input is let through: a read right after the move can still show the old column.
+            _, col = self.card_direct(n)
+            if col not in (board.ACTIVE, board.NEEDS_INPUT):
+                self.release_answer(n)
+                self.note(f"issue #{n}: the card was moved to {col or 'no column'} meanwhile: no worker start")
                 return True
             tslaunch.queue(self.repo, n, issue.get('title') or '', brief=self.answer_text_for(a))
         except BaseException:
             self.release_answer(n)
             if moved:
-                self.back_to_needs_input(lambda: self.issue_to(dict(card, col=board.ACTIVE), self.board_,
-                                                               board.NEEDS_INPUT), n)
+                self.back_to_needs_input(back, n)
             raise
         self.note(f"issue #{n}: answered: {board.ACTIVE}, and a worker start is queued with the answer")
         return True
