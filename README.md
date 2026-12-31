@@ -2726,6 +2726,17 @@ MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `{"source":"swarm","kind":"needs-input","repo":...,"pr":N,"question":...,"at":ET time}`.
 The question is also a comment on the PR, once per question (tangentswarm #832).
 
+An answer to a Needs Input question works on every board without staging whose flow the swarm runs, as on
+the staging board (tangentswarm #1033). An answer is a comment by Michal, minbot's relay of his words, or an
+answer of the board's owner bot, also when the bot posts it as tangentstorm. swarm-webhook gives it to the
+worker once and moves the PR card to In Progress; the issue stays in Active. The comment can be on the PR or
+on an issue that the PR closes. When the PR has no live worker and no parked session, a worker is started on
+the PR with the answer. An issue in Needs Input that no open PR closes goes to Active, and a worker is started
+on it. A comment with a `<!-- swarm-` marker, a worker status line and a question are no answer. A status
+note that a bot posts as tangentstorm needs the line `<!-- swarm-note -->`: without it, the note reads as
+Michal's words. A comment on a card in another column is only logged. A board with `flow = "manager"` is not
+changed: its comments are only logged, and the swarm starts no worker there.
+
 That worker's `handoff` (done, clean and pushed, the head shown on its open PR) has no AI
 on the success path (`tangentswarm.p6merge`, tangentswarm #89). The worker's
 `MERGE-READY <full sha>` PR comment does the same, through swarm-webhook. The swarm checks
