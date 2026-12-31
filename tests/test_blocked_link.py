@@ -220,3 +220,64 @@ def test_two_events_at_once_make_one_link():
     [t.start() for t in ts]
     [t.join(30) for t in ts]
     assert h.deps == {ME: [(TS, BY)]} and len(links(h)) == 1
+
+
+# -- Codex on PR #1043: the whole decision is made again right before each link ------------------------
+
+def at_read(h, k, change):
+    """change(h) runs at the k-th read of a native-link list or an issue id (0 is the first)."""
+    real, seen = h.sh, []
+
+    def sh(argv):
+        if '/dependencies/' in argv[-1] and argv[2] == '--paginate' or argv[3] == 'GET':
+            if len(seen) == k:
+                change(h)
+            seen.append(argv)
+        return real(argv)
+    h.sh = sh
+    return seen
+
+
+CHANGES = {
+    'another native link': lambda h: h.block(ME, (TS, 7)),
+    'the blocker closed': lambda h: h.items[(TS, BY)].update(state='CLOSED'),
+    'the label came off': lambda h: h.items[ME]['labels'].clear(),
+    'the item closed': lambda h: h.items[ME].update(state='CLOSED'),
+    'a newer comment': lambda h: h.comment(TS, N, f'Blocked by: {TS}#7'),
+}
+
+
+@pytest.mark.parametrize('k', [0, 1, 2])  # the plan's links, link()'s own read, the id
+@pytest.mark.parametrize('what', CHANGES)
+def test_a_change_before_the_link_makes_no_link(what, k):
+    h = world(['blocked'], [LINE])
+    seen = at_read(h, k, CHANGES[what])
+    assert link(h) == 'skip' and links(h) == [] and len(seen) > k
+
+
+def test_another_native_link_during_the_last_item_read_makes_no_link():
+    h = world(['blocked'], [LINE])  # the case that Codex gave
+    h.before[(TS, BY)] = lambda: h.before.update({ME: lambda: CHANGES['another native link'](h)})
+    assert link(h) == 'skip' and h.deps == {ME: [(TS, 7)]}
+
+
+@pytest.mark.parametrize('what', ['another native link', 'the label came off', 'the item closed'])
+def test_a_change_between_two_links_stops_the_second(what):
+    h = world(['blocked'], [f'{LINE}\nBlocked by: {TS}#8']).add(TS, 8, kind='Issue')
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if len(links(h)) == 1 and argv[3] == 'POST':
+            CHANGES[what](h)
+        return out
+    h.sh = sh
+    r = B.link_comment(TS, N, gql=h.gql, sh=h.sh)
+    assert r['state'] == 'linked' and 'not needed any more' in r['why'] and len(links(h)) == 1
+
+
+def test_a_native_link_on_another_issue_of_the_pr_counts_right_before_the_link():
+    h = world(['blocked'], [LINE], kind='PullRequest', closes=[(TS, 7), (TS, 9)]).add(TS, 9, kind='Issue')
+    h.add(TS, 5, kind='Issue')
+    at_read(h, 3, lambda h: h.block((TS, 9), (TS, 5)))  # after the first plan: the id of the blocker
+    assert link(h) == 'skip' and links(h) == []

@@ -419,15 +419,21 @@ def issue_id(sh, r):
     return int(out)
 
 
-def link(sh, issue, by):
+def link(sh, issue, by, ok=None):
     """Give the issue a native "Blocked by" link to each issue of by that it does not have, and
-    confirm on a fresh read. An existing link is not made twice. A missing link is a HoldError."""
+    confirm on a fresh read. An existing link is not made twice. A missing link is a HoldError.
+    ok(issue, b) is asked last before each link is made; when it says no, nothing more is made."""
     from . import blockers as N
     have = N.fetch_states(issue[0], issue[1], sh=sh)
-    made = [b for b in by if b not in have]
-    for b in made:
+    made = []
+    for b in [b for b in by if b not in have]:
+        x = issue_id(sh, b)
+        if ok is not None and not ok(issue, b):
+            by = made  # only these must be there
+            break
         sh(['gh', 'api', '-X', 'POST', f'repos/{issue[0]}/issues/{int(issue[1])}/dependencies/blocked_by',
-            '-F', f'issue_id={issue_id(sh, b)}'])
+            '-F', f'issue_id={x}'])
+        made.append(b)
     if made:
         have = N.fetch_states(issue[0], issue[1], sh=sh)
         N.forget(issue[0], issue[1])  # the pickers read its blockers again
@@ -449,27 +455,49 @@ def link_comment(repo, n, gql=None, sh=None):
 
 
 def _link_comment(repo, n, item, gql, sh):
-    """link_comment() of the item as just read; the caller has its lock. The links go on the issue,
-    or on each issue that a PR closes (hold_issues), and name each comment blocker that is open (a
-    PR counts as the issues it closes). An item with an open native link that the comment does not
-    name has its hold already: nothing is added. An open link that the comment does name can be the
-    first half of a pass that failed, so the rest is made."""
-    from . import blockers as N
+    """link_comment() of the item as just read; the caller has its lock. Codex on PR #1043: the
+    lock does not hold back a person on GitHub, so the whole decision (_link_plan) is made again
+    right before each link. A link that is not in the new plan is not made, and the pass ends."""
     what = f"{repo}#{n}"
+    todo, why, bad = _link_plan(repo, n, item, gql, sh)
+    made, stop = [], ''
 
-    def skip(why):
-        return _res('skip', f"{what}: {why}: no link made")
+    def ok(i, b):
+        nonlocal stop
+        now, no, _ = _link_plan(repo, n, read_item(gql, repo, n), gql, sh)
+        stop = '' if (i, b) in now else f"{ref(i)} by {ref(b)} is not needed any more ({no or 'the hold changed'})"
+        return not stop
+    for i, b in todo:
+        made += [f"{ref(i)} by {ref(x)}" for x in link(sh, i, [b], ok)]
+        if stop:
+            break
+    if not made:
+        return _res('skip', f"{what}: {stop or why}: no link made")
+    notes = bad + ([stop] if stop else [])
+    why = f"native \"Blocked by\" link made from the comment: {', '.join(made)}"
+    _log('link', repo, n, [why] + notes)
+    return _res('linked', f"{what}: {why}" + (f" ({'; '.join(notes)})" if notes else ''))
+
+
+def _link_plan(repo, n, item, gql, sh):
+    """([(issue, blocker)] to link now, why there is none, notes on blockers no link can name).
+    The links go on the issue, or on each issue that a PR closes (hold_issues), and name each
+    comment blocker that is open (a PR counts as the issues it closes). An item with an open native
+    link that the comment does not name has its hold already: nothing is added. An open link that
+    the comment does name can be the first half of a pass that failed, so the rest is made. The
+    item is read again after the blockers, and the native links are read last."""
+    from . import blockers as N
     if not item:
-        raise HoldError(f"{what} could not be read")
+        raise HoldError(f"{repo}#{n} could not be read")
     if item.get('state') != 'OPEN' or not is_blocked(_names(item)):
-        return skip(f"it is not an open item with the {LABEL} label")
+        return [], f"it is not an open item with the {LABEL} label", []
     said = _current(item)[1]
     if not said:
-        return skip('it has no `Blocked by: owner/repo#N` comment')
+        return [], 'it has no `Blocked by: owner/repo#N` comment', []
     try:
         issues = hold_issues(item, repo, n)
     except HoldError as e:
-        return skip(str(e))
+        return [], str(e), []
     states, by, bad = blocker_states(gql, said), [], []
     for b in said:
         if states[b] in ('CLOSED', 'MERGED'):
@@ -483,23 +511,17 @@ def _link_comment(repo, n, item, gql, sh):
             bad.append(str(e))
     by = [b for b in by if b not in issues and (b in said or blocker_states(gql, [b])[b] == 'OPEN')]
     if not by:
-        return skip('; '.join(bad) or 'its comment names no other open item')
+        return [], '; '.join(bad) or 'its comment names no other open item', bad
+    now = read_item(gql, repo, n)
+    if (now.get('state') != 'OPEN' or not is_blocked(_names(now)) or _current(now) != _current(item)
+            or (now.get('__typename') == 'PullRequest' and _closes(now, repo) != issues)):
+        return [], 'it changed during the reads; its own event or the next sweep looks again', bad
     have = {i: N.fetch_states(i[0], i[1], sh=sh) for i in issues}
     other = sorted({ref(b) for h in have.values() for b, st in h.items()
                     if st != 'CLOSED' and b not in by and b not in said})
     if other:
-        return skip(f"it has an open native link to {', '.join(other)}")
-    if all(b in h for h in have.values() for b in by):
-        return skip('its native links are there')
-    # the label, the comment or the closing links can change during the reads above
-    now = read_item(gql, repo, n)
-    if (now.get('state') != 'OPEN' or not is_blocked(_names(now)) or _current(now) != _current(item)
-            or (now.get('__typename') == 'PullRequest' and _closes(now, repo) != issues)):
-        return skip('it changed during the reads; its own event or the next sweep looks again')
-    made = [f"{ref(i)} by {ref(b)}" for i in issues for b in link(sh, i, by)]
-    why = f"native \"Blocked by\" link made from the comment: {', '.join(made)}"
-    _log('link', repo, n, [why] + bad)
-    return _res('linked', f"{what}: {why}" + (f" ({'; '.join(bad)})" if bad else ''))
+        return [], f"it has an open native link to {', '.join(other)}", bad
+    return [(i, b) for i in issues for b in by if b not in have[i]], 'its native links are there', bad
 
 
 def _label(sh, repo, n):
