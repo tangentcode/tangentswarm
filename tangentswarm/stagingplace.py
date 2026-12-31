@@ -40,7 +40,9 @@ waits in the lock):
              and Ready head (pick order), then this head (build_tree). It goes to the
              staging branch (work) as a fast-forward commit with that tree, so a PR that was
              sent back is not in staging any more (Codex on PR #235). The push redeploys
-             staging. A conflict of this head sends the card to In Progress.
+             staging. A conflict of this head sends the card to In Progress. A PR with the
+             `blocked` label is left out of the tree and of row 9 in step 4, with a log line
+             (tangentswarm #1032), so a held PR cannot refuse the PR it waits on.
   3. served  Wait until the staging site serves the head. With pre-staging on (#209), the
              push in step 2 goes through Flow.push_work, which pushes only a tree that passed
              the smoke test; a refused push holds the place (TIMEOUT), and swarm-prestaging
@@ -1547,12 +1549,48 @@ class Place:
         return [w for w in TESTS if applies(doc(self.repo, w, head), paths)]
 
     def peers(self, n):
-        """[(n, head)] of the Human Review and Ready PRs (pick order): pre-staging holds them."""
+        """[(n, head)] of the Human Review and Ready PRs (pick order): pre-staging holds them.
+        tangentswarm #1032: a PR with the `blocked` label is left out, with one log line, so a held
+        PR cannot refuse the PR it waits on. It is built into staging again when the label is off.
+        Only the PR's own label counts, as in Flow.columns."""
+        from . import blocked
         cols = getattr(self, 'cols', {})
         out = []
         for c in (board.HUMAN_REVIEW, board.READY):
             cards = [q for q in cols.get(c) or [] if isinstance(q, dict) and q.get('head') and q['number'] != n]
-            out += [(q['number'], q['head']) for q in sorted(cards, key=lambda q: board.pick_key(q, self.active))]
+            for q in sorted(cards, key=lambda q: board.pick_key(q, self.active)):
+                own = q.get('own_labels') if q.get('own_labels') is not None else q.get('labels')
+                if blocked.is_blocked(own):
+                    self.out(f"place: #{n} staging leaves out #{q['number']} ({board.shown(c)}): "
+                             f"it has the {blocked.LABEL} label")
+                    continue
+                out.append((q['number'], q['head']))
+        return out
+
+    def gate_peers(self, scratch, n, head):
+        """The Human Review PRs that hr-gate row 9 (stack-clean) judges head against, read again
+        here (hr-gate keeps the labels of a PR for at most a minute).
+        tangentswarm #1032: a PR with the `blocked` label is left out, as in peers(); else the gate
+        refuses the head that the deploy step just took. A blocked PR whose commits are in head
+        stays: row 9 is what stops held commits from going to main inside another PR. When that
+        cannot be read, or the labels are not in the read, the PR stays too."""
+        from . import blocked
+        out = []
+        for q in self.g['list_hr_prs'](refresh=True):
+            names = [x.get('name') for x in ((q.get('pr') or {}).get('labels') or {}).get('nodes') or [] if x]
+            if q['number'] == n or not blocked.is_blocked(names):
+                out.append(q)
+                continue
+            try:
+                shares = self.g['shares_commits'](scratch, head, q['head'])
+            except Exception as e:
+                shares = True
+                self.out(f"place: #{n} commits shared with #{q['number']} not read: {type(e).__name__}: {str(e)[:120]}")
+            if shares:
+                out.append(q)
+                continue
+            self.out(f"place: #{n} gate leaves out #{q['number']} ({board.shown(board.HUMAN_REVIEW)}): "
+                     f"it has the {blocked.LABEL} label")
         return out
 
     def prestage(self, scratch, p, peers):
@@ -1632,7 +1670,7 @@ class Place:
         if why:  # tangentswarm #467: no PR that the swarm cannot merge passes the place
             return 'fail', f"{why}; add a closing line (for example \"Closes #N\") to the PR body"
         with self.g['ScratchRepo']() as scratch:
-            rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
+            rows, _ = self.g['evaluate'](full, hr_peers=self.gate_peers(scratch, n, head), scratch=scratch)
         rows = gatechecks.row8(rows, full)  # tangentswarm #441: a swarm note is no request
         from . import localtests
         if localtests.is_local(self.repo):

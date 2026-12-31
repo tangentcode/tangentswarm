@@ -1410,7 +1410,7 @@ skips the Merging step: the MinBot pass routes the card from Auto Review by the 
 There is no automatic Ready -> Human Review move on any board.
 
 Every PR in Human Review must merge cleanly with every other one (tangentswarm #178, now
-for all of them). On Project 4 the Merging place builds pre-staging from main, every Human
+for all of them), except a PR with the `blocked` label (tangentswarm #1032). On Project 4 the Merging place builds pre-staging from main, every Human
 Review and Ready head and the PR in the place; a conflict of that PR sends it to In Progress.
 
 A Ready -> In Progress move is the board owner bot sending the PR back. It comments first,
@@ -1889,6 +1889,10 @@ The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
 - The flow leaves a `blocked` PR out of its columns.
+- The Merging place leaves a `blocked` PR in Human Review or Ready out of pre-staging and out of
+  the conflict check of the gate (row 9), and logs its number and why (tangentswarm #1032). So a
+  held PR cannot refuse the PR it waits on. It is built into staging again after the label comes
+  off. Row 9 still counts a `blocked` PR whose commits are in the checked head.
 - The PR of a held issue waits with it (tangentswarm #607). Each sweep gives an open PR in a
   flow column (not Needs Input) whose issue has the label a follow comment and the label, and
   moves it to Blocked, on a board with a Blocked column. When no issue that PR closes has the
