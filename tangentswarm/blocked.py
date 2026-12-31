@@ -485,10 +485,14 @@ def _link_plan(repo, n, item, gql, sh):
     comment blocker that is open (a PR counts as the issues it closes). An item with an open native
     link that the comment does not name has its hold already: nothing is added. An open link that
     the comment does name can be the first half of a pass that failed, so the rest is made. The
-    item is read again after the blockers, and the native links are read last."""
-    from . import blockers as N
+    item is read again after the blockers, and the native links are read last. An item or an issue
+    that the swarm leaves alone (a tracking-only board, tangentswarm #1017) gets no link."""
+    from . import blockers as N, board, tracking
     if not item:
         raise HoldError(f"{repo}#{n} could not be read")
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return [], alone, []
     if item.get('state') != 'OPEN' or not is_blocked(_names(item)):
         return [], f"it is not an open item with the {LABEL} label", []
     said = _current(item)[1]
@@ -512,16 +516,20 @@ def _link_plan(repo, n, item, gql, sh):
     by = [b for b in by if b not in issues and (b in said or blocker_states(gql, [b])[b] == 'OPEN')]
     if not by:
         return [], '; '.join(bad) or 'its comment names no other open item', bad
-    now = read_item(gql, repo, n)
+    now = _act_item(gql, repo, n)
     if (now.get('state') != 'OPEN' or not is_blocked(_names(now)) or _current(now) != _current(item)
             or (now.get('__typename') == 'PullRequest' and _closes(now, repo) != issues)):
         return [], 'it changed during the reads; its own event or the next sweep looks again', bad
+    # tangentswarm #1017: an issue that a PR closes can be on another board, or not opted in itself
+    left = [i for i in issues if i != (repo, n) and tracking.read_alone(gql, board.for_repo(i[0]), i[0], i[1])]
+    if len(left) == len(issues):
+        return [], tracking.why(board.for_repo(left[0][0]), *left[0]), bad
     have = {i: N.fetch_states(i[0], i[1], sh=sh) for i in issues}
     other = sorted({ref(b) for h in have.values() for b, st in h.items()
                     if st != 'CLOSED' and b not in by and b not in said})
     if other:
         return [], f"it has an open native link to {', '.join(other)}", bad
-    return [(i, b) for i in issues for b in by if b not in have[i]], 'its native links are there', bad
+    return [(i, b) for i in issues if i not in left for b in by if b not in have[i]], 'its native links are there', bad
 
 
 def _label(sh, repo, n):

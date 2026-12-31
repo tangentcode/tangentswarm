@@ -6,6 +6,7 @@ import pytest
 
 from tangentswarm import blocked as B, webhook as W
 from test_blocked import PTW, TS, Hub
+from test_tracking_only_matrix import VID, make_board, use
 
 N, BY = 1026, 1003
 LINE = f'Blocked by: {TS}#{BY}'
@@ -84,9 +85,18 @@ def test_a_blocked_by_comment_by_anyone_is_an_event(who, pr, action, want):
     assert ('blocked_link' in kinds(comment_event(who=who, pr=pr, action=action))) is want
 
 
-def test_a_comment_keeps_its_other_actions():
-    said = kinds(comment_event('It waits.', who=W.MICHAL))
-    assert kinds(comment_event(who=W.MICHAL)) == said + ['blocked_link'] and said != ['skip']
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('pr', [True, False])
+@pytest.mark.parametrize('who', [W.MICHAL, 'someapp[bot]'])
+@pytest.mark.parametrize('body', [LINE, f'It waits.\n{LINE}'])  # the first reads as a worker status (BLOCKED)
+def test_a_comment_keeps_its_other_actions(repo, pr, who, body):
+    ev = comment_event(body, repo=repo, who=who, pr=pr)
+    others = [a.kind for a in W._classify(*ev) if a.kind != 'skip']  # the same text with no link action
+    assert kinds(ev) == others + ['blocked_link']
+
+
+def test_an_answer_with_a_blocked_by_line_is_relayed_and_linked():
+    assert kinds(comment_event(f'It waits.\n{LINE}', repo=PTW, who=W.MICHAL, pr=True)) == ['relay', 'blocked_link']
 
 
 def test_other_events_are_not_link_events():
@@ -281,3 +291,31 @@ def test_a_native_link_on_another_issue_of_the_pr_counts_right_before_the_link()
     h.add(TS, 5, kind='Issue')
     at_read(h, 3, lambda h: h.block((TS, 9), (TS, 5)))  # after the first plan: the id of the blocker
     assert link(h) == 'skip' and links(h) == []
+
+
+# -- tangentswarm #1017: a card of a tracking-only board that is not opted in is left alone -------------
+
+@pytest.mark.parametrize('track, labels, want', [
+    (True, [], 'skip'), (True, ['swarm'], 'linked'), (False, [], 'linked')])
+def test_only_an_opted_in_card_of_a_tracking_only_board_gets_the_link(monkeypatch, track, labels, want):
+    use(monkeypatch, make_board(track))
+    h = Hub().add(VID, 5, labels=['blocked', *labels], comments=[LINE], kind='Issue').add(TS, BY, kind='Issue')
+    assert link(h, VID, 5) == want and len(links(h)) == (want == 'linked')
+    assert deliver(h, label_event(VID, 5)).errors == []
+
+
+@pytest.mark.parametrize('k', [0, 1, 2])
+def test_an_opt_out_before_the_link_makes_no_link(monkeypatch, k):
+    use(monkeypatch, make_board())
+    h = Hub().add(VID, 5, labels=['blocked', 'swarm'], comments=[LINE], kind='Issue').add(TS, BY, kind='Issue')
+    at_read(h, k, lambda h: h.items[(VID, 5)]['labels'].remove('swarm'))
+    assert link(h, VID, 5) == 'skip' and links(h) == []
+
+
+@pytest.mark.parametrize('closes, want', [([(VID, 5)], []), ([(VID, 5), (TS, 7)], [(TS, 7)]), ([(VID, 6)], [(VID, 6)])])
+def test_an_issue_of_a_pr_that_is_not_opted_in_gets_no_link(monkeypatch, closes, want):
+    use(monkeypatch, make_board())
+    h = world(['blocked'], [LINE], kind='PullRequest', closes=closes)
+    h.add(VID, 5, kind='Issue').add(VID, 6, labels=['swarm'], kind='Issue')
+    link(h)
+    assert sorted(h.deps) == want
