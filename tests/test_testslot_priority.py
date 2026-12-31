@@ -48,6 +48,14 @@ def wait_for(pred, limit=20.0):
     return False
 
 
+@pytest.fixture
+def slots_only():
+    """The serial mode off (#1025): the slot counts decide how many jobs run."""
+    off = Path.home() / testslot.SERIAL_OFF
+    off.parent.mkdir(parents=True, exist_ok=True)
+    off.write_text('')
+
+
 def no_priority_files(cache):
     return list(cache.glob('priority-*')) + list(cache.glob('.priority-*')) == []
 
@@ -126,7 +134,7 @@ def test_a_hold_covered_by_a_held_lease_does_not_wait(monkeypatch):
     (2, [0], 0, 1),         # one free, nobody waits: take it
     (2, [0, 1], 0, None),   # all held
 ])
-def test_acquire_reserves_slots_for_priority(fallback, slots, held, reserve, want):
+def test_acquire_reserves_slots_for_priority(fallback, slots_only, slots, held, reserve, want):
     locks = [hold_slot(fallback, s) for s in held]
     try:
         got = testslot.acquire(fallback, slots, reserve)
@@ -250,7 +258,7 @@ def test_a_job_under_a_live_parent_hold_makes_no_own_hold_and_covers_it(fallback
         assert testslot.waiting_holds(fallback) == [parent]  # between runs: it waits again
 
 
-def test_two_slots_one_held_by_a_covered_hold_lets_a_worker_in(fallback, monkeypatch):
+def test_two_slots_one_held_by_a_covered_hold_lets_a_worker_in(fallback, slots_only, monkeypatch):
     """Edge case 4 (two callers): Staging runs a group in slot 0 under its hold; a worker takes
     the other slot instead of waiting for nothing."""
     monkeypatch.setenv('TEST_SLOTS', '2')

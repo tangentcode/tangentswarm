@@ -73,7 +73,7 @@ def test_slot_writes_nothing_without_the_env(fallback, tmp_path, monkeypatch):
     monkeypatch.chdir(cwd)
     assert testslot.main(['true'], run=lambda *a: (0, False, False)) == 0
     assert list(cwd.iterdir()) == []
-    assert sorted(p.name for p in fallback.iterdir()) == ['leases.lock', 'slot-0.lock']
+    assert sorted(p.name for p in fallback.iterdir()) == ['leases.lock', 'serial.lock', 'slot-0.lock']
 
 
 def test_an_unwritable_state_file_does_not_stop_the_job(fallback, tmp_path, monkeypatch):

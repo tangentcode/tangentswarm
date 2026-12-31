@@ -29,6 +29,9 @@ def cache(monkeypatch):
     monkeypatch.delenv('TMUX_PANE', raising=False)
     monkeypatch.delenv(testslot.PRIORITY_ENV, raising=False)
     monkeypatch.delenv(testslot.HOLD_ENV, raising=False)
+    off = testslot.Path.home() / testslot.SERIAL_OFF  # the serial mode (#1025) has one job: tests/test_serial_deploy.py
+    off.parent.mkdir(parents=True, exist_ok=True)
+    off.write_text('')
     c = testslot.slot_dir()
     c.mkdir(parents=True, exist_ok=True)
     return c

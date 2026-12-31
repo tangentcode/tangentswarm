@@ -68,6 +68,12 @@ tangentswarm #803 (Merging tests were "ridiculously slow" in the worker slice):
      that runs 2 groups at once keeps a hold that wants 2. A worker yields one slot for each
      slot that a live hold wants and no held lease of that hold covers. A hold file written
      before #803 has no 'want': it wants 1, as before.
+
+tangentswarm #1025 (test suites that overlapped were ended by SIGTERM):
+ 12. The serial mode. Unless ~/.config/test-slot-serial.off exists, one job runs at a time on the
+     host, whatever the slot counts are: a job takes SLOT_DIR/serial.lock and then a slot, and only
+     when every slot is free. The suites of the deploy, the merge check and the hourly run take
+     the same lock (serial()).
 """
 import contextlib
 import fcntl
@@ -698,29 +704,62 @@ def waiting_holds(cache, rows=None):
     return out
 
 
+class SlotLock:
+    """A taken slot: its lock file, and the serial lock while the serial mode is on (#1025).
+    fileno() is the slot's file; fds has every file, for the job (pass_fds); close() releases all."""
+
+    def __init__(self, slot, serial=None):
+        self.files = [f for f in (serial, slot) if f is not None]
+        self.fds = tuple(f.fileno() for f in self.files)
+
+    def fileno(self):
+        return self.files[-1].fileno()
+
+    def close(self):
+        _unlock(self.files)
+
+
 def acquire(cache, slots, reserve=0):
     """Take one free slot lock and leave at least `reserve` other slots free for the priority
-    waiters. Returns (slot, file) or None. The extra locks taken to count free slots are
-    released before it returns."""
+    waiters. Returns (slot, SlotLock) or None. The extra locks taken to count free slots are
+    released before it returns. In the serial mode (#1025) one job runs on the host: it takes
+    serial.lock first, and a slot only when each slot is free."""
+    if serial_on():
+        return None if reserve else _acquire_serial(Path(cache))
     if reserve >= slots:
         return None  # every slot is spoken for: do not even race the priority waiters for it
     got = []
     for slot in range(slots):
-        lock = open(Path(cache) / f"slot-{slot}.lock", "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
+        lock = _try_lock(Path(cache) / f"slot-{slot}.lock")
+        if lock is None:
             continue
         got.append((slot, lock))
         if len(got) > reserve:
             break
-    keep = got[0] if len(got) > reserve else None
-    for item in got:
-        if item is not keep:
-            fcntl.flock(item[1], fcntl.LOCK_UN)
-            item[1].close()
-    return keep
+    keep = got.pop(0) if len(got) > reserve else None
+    _unlock([lock for _, lock in got])
+    return keep and (keep[0], SlotLock(keep[1]))
+
+
+def _acquire_serial(cache):
+    """acquire() in the serial mode: (0, SlotLock) or None. It keeps no lock of another slot: their
+    old lease files would look held (leases)."""
+    first = _try_lock(cache / "serial.lock")
+    if first is None:
+        return None
+    got, taken = [], None
+    try:
+        for path in _slot_files(cache):
+            lock = _try_lock(path)
+            if lock is None:
+                return None  # a job from before the serial mode: wait for its end
+            got.append(lock)
+        taken = SlotLock(got.pop(0), first)
+        return 0, taken
+    finally:
+        _unlock(got)
+        if taken is None:
+            _unlock([first])
 
 
 # -- the serial lock (tangentswarm #1025) ----------------------------------------------------
@@ -736,6 +775,11 @@ class SlotTimeout(RuntimeError):
 
 def serial_on():
     return not (Path.home() / SERIAL_OFF).exists()
+
+
+def _slot_files(cache):
+    """The lock files of slot 0 and of each other slot that exists, slot 0 first."""
+    return sorted({cache / "slot-0.lock", *(p for p in cache.glob("slot-*.lock") if p.stem[5:].isdigit())})
 
 
 def _try_lock(path):
@@ -778,8 +822,7 @@ def serial(polite=False, limit=None, poll=0.1, clock=time.monotonic, sleep=time.
                 got = _try_lock(cache / "serial.lock")
                 first += [got] if got else []
             if first:
-                names = {cache / "slot-0.lock", *(p for p in cache.glob("slot-*.lock") if p.stem[5:].isdigit())}
-                for p in sorted(names):
+                for p in _slot_files(cache):
                     got = _try_lock(p)
                     if got is None:
                         _unlock(slots)  # a job from before the serial mode: wait for its end
@@ -827,8 +870,9 @@ def report_wait(cache, waited, yielded, out=None):
 
 # -- the wrapper ------------------------------------------------------------------------------
 
-def run_capped(command, env, lock_fd, memmax_text, memmax, unit, use_scope, max_s, kill=kill_job):
+def run_capped(command, env, lock_fds, memmax_text, memmax, unit, use_scope, max_s, kill=kill_job):
     """Run command under the memory cap and the max runtime, then kill what is left of its job.
+    lock_fds: the lock files that the job holds too (one number or a tuple).
     Returns (exit_status, killed_by_cap, expired)."""
     env = dict(env)
     workers = str(vitest_workers(env))
@@ -847,7 +891,7 @@ def run_capped(command, env, lock_fd, memmax_text, memmax, unit, use_scope, max_
         print(f"test-slot: warning: no usable systemd user scope; enforcing {memmax_text} cap with an RSS watchdog",
               file=sys.stderr, flush=True)
         argv = inner
-    proc = subprocess.Popen(argv, env=env, pass_fds=(lock_fd,))
+    proc = subprocess.Popen(argv, env=env, pass_fds=(lock_fds,) if isinstance(lock_fds, int) else lock_fds)
     state = {"oom": False, "stop": False}
 
     def forward(signum, _frame):
@@ -965,7 +1009,6 @@ def main(argv=None, run=run_capped):
                 # sees every hold that the lock we took was freed for.
                 now = waiting_holds(cache)
                 if len(now) > len(yielded):
-                    fcntl.flock(got[1], fcntl.LOCK_UN)
                     got[1].close()
                     got, yielded = None, now
             if got is not None:
@@ -1003,7 +1046,7 @@ def main(argv=None, run=run_capped):
                                     started=time.time(), max=max_s, cmd=" ".join(argv)[:300],
                                     priority=high, hold=parent_hold, waited=round(waited, 1)))
             own.close()  # the slot is ours: the own hold is done (a parent hold is now covered)
-            status, killed, expired = run(command, env, lock.fileno(), memmax_text, memmax, unit,
+            status, killed, expired = run(command, env, lock.fds, memmax_text, memmax, unit,
                                           use_scope, max_s)
             if expired:
                 print(f"test-slot: the job ran past the max of {max_s} s (TEST_SLOT_MAX_SECONDS); "
@@ -1023,8 +1066,8 @@ def main(argv=None, run=run_capped):
         finally:
             drop_lease(cache, slot, unit)
             # Release the shared open-file-description lock even if a detached
-            # server inherited this fd. Closing only our copy leaves it leased forever.
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            # server inherited this fd (SlotLock.close unlocks first). Closing only our copy
+            # leaves it leased forever.
             lock.close()
 
 

@@ -56,8 +56,16 @@ GitHub could not send while the port was closed is not sent again by GitHub; the
 board passes of swarm-promoted (BOARD_EVERY, and PASS_EVERY for the deploy) pick up its
 effect from the board state.
 
-    swarm-deploy run --sha SHA [--pr N]     the deploy, in this process
-    swarm-deploy start --sha SHA [--pr N]   the deploy, in its own transient unit
+Signals (tangentswarm #1025): a suite that a signal ended (something outside the suite killed it)
+has its own count, SIGNAL_TRIES, and does not use up the tries of a hang.
+
+By hand (tangentswarm #1025): --skip-tests deploys SHA with no test run, also when it has no
+automatic try left. SHA must be origin/main. The unit check and the rollback stay. It does not wait
+for a deploy that waits for the test lock: only the switch of the live checkout has a lock of its own
+(SWITCH_LOCK). The row has tests 'skipped'. The hourly run (hourlyci) still runs every test of main.
+
+    swarm-deploy run --sha SHA [--pr N] [--skip-tests]     the deploy, in this process
+    swarm-deploy start --sha SHA [--pr N] [--skip-tests]   the deploy, in its own transient unit
     swarm-deploy log [-n 20] [--slow]       the last deploys; --slow: with their slowest tests
 """
 import argparse
@@ -86,6 +94,8 @@ SETTLE = int(os.environ.get('SWARM_DEPLOY_SETTLE', '10'))       # s after a rest
 TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_TEST_TIMEOUT', '900'))  # s for the whole suite (#470)
 PER_TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_PER_TEST_TIMEOUT', '300'))  # s for one test (#470)
 TIMEOUT_TRIES = int(os.environ.get('SWARM_DEPLOY_TIMEOUT_TRIES', '2'))  # test runs of a sha that may time out
+SIGNAL_TRIES = int(os.environ.get('SWARM_DEPLOY_SIGNAL_TRIES', '5'))  # test runs of a sha that a signal may end (#1025)
+SWITCH_LOCK = 'deploy-switch.lock'  # held while the live checkout moves and the units restart
 CANCELED = 125  # run_watched's exit code of a part that was stopped because another part failed
 WATCH_POLL = 5.0  # s between the looks at the running suite
 CURRENT_ENV = 'TANGENTSWARM_TEST_CURRENT'  # tests/testwatch.py writes the running test's node id there
@@ -136,18 +146,38 @@ def timed_out(row):
     return row.get('result') == 'not-deployed' and row.get('tests') == 'timeout'
 
 
-def timeouts(sha, path=None):
-    """The number of runs of sha whose test run timed out."""
-    return sum(1 for r in read_log(path) if sha in (r.get('sha'), r.get('target')) and timed_out(r))
+SIGNALED = 'the test run was ended by a signal'  # the detail of such a row
+
+
+def signaled(row):
+    """True for a timed_out() run that a signal ended (#1025). A row from before has no 'signal'."""
+    return timed_out(row) and bool(row.get('signal') or (row.get('detail') or '').startswith(SIGNALED))
+
+
+def timeouts(sha, path=None, signal=False):
+    """The number of runs of sha whose test run timed out, or with signal: that a signal ended."""
+    return sum(1 for r in read_log(path)
+               if sha in (r.get('sha'), r.get('target')) and timed_out(r) and signaled(r) == signal)
 
 
 def tried(sha, path=None):
     """True when the log has a final result for sha, as the merged sha or as the fetched
     target (Codex on PR #123: a later merge can make the target differ from the merged sha,
     and the pass checks the target). tangentswarm #470: a test run that timed out is a flaky
-    hang, not a result: the sha is tried again until TIMEOUT_TRIES of its runs timed out."""
+    hang, not a result: the sha is tried again until TIMEOUT_TRIES of its runs timed out, or a
+    signal ended SIGNAL_TRIES of them (#1025). An 'already-tried' row is no result of its own: it
+    counts only while its target is tried."""
     rows = [r for r in read_log(path) if sha in (r.get('sha'), r.get('target')) and r.get('result') in FINAL]
-    return any(not timed_out(r) for r in rows) or len(rows) >= TIMEOUT_TRIES
+    skipped = [r for r in rows if r['result'] == 'already-tried']
+    return (any(not timed_out(r) for r in rows if r not in skipped)
+            or timeouts(sha, path) >= TIMEOUT_TRIES or timeouts(sha, path, signal=True) >= SIGNAL_TRIES
+            or any(tried(t, path) for t in {r.get('target') for r in skipped} - {sha, None}))
+
+
+def rollbacks(sha, path=None):
+    """The number of deploys of target sha that failed the unit check."""
+    return sum(1 for r in read_log(path)
+               if r.get('target') == sha and r.get('result') in ('rolled-back', 'rollback-failed'))
 
 
 def write_log(row, path=None):
@@ -190,6 +220,7 @@ TEST_KNOBS = os.environ.get('SWARM_DEPLOY_TEST_KNOBS', ','.join([
     'SWARM_MINBOT_LOST_AFTER=420', 'SWARM_GATE_CLAIM_MAX_AGE=2400',  # #754
     'SWARM_START_FAIL_N=4', 'SWARM_START_FAIL_REMIND=9000',  # #868
     'SWARM_MERGE_SUITE_TRIES=3', 'SWARM_MERGE_SUITE_RETRY=2100',  # #977
+    'SWARM_DEPLOY_SIGNAL_TRIES=4',  # #1025
 ]))
 
 
@@ -435,8 +466,9 @@ class Deploy:
       report(why, key, pr) -> a note line"""
 
     def __init__(self, sha, pr=None, live=None, run=run_cmd, report=None, sleep=time.sleep, now=time.time,
-                 log=None, python=None, scratch=None, web=None):
+                 log=None, python=None, scratch=None, web=None, skip_tests=False):
         self.sha, self.pr = sha, pr
+        self.skip_tests = skip_tests  # a deploy by hand with no test run (#1025)
         self.live = live or live_path()
         self._run, self.sleep, self.now = run, sleep, now
         self._report = report
@@ -446,6 +478,7 @@ class Deploy:
         self.notes = []
         self.suite = None  # how the last tests() ran: the 'suite' part of the log row (#1003)
         self.fds = None  # the files of the serial test lock while turn() holds it
+        self.saved = False  # the log has the row of this deploy
         self.waited = 0  # s that turn() waited for it
         self.check_failed = False  # the last restart() failed only at swarm-unit-check
         self.web = web  # a webdeploy.WebDeploy, or None: no web/ step (the tests' default)
@@ -648,12 +681,20 @@ class Deploy:
         try:
             self.steps(row)
         except Exception as e:
-            row['result'] = row['result'] or 'error'
-            row['detail'] = f"{row['detail']}; {type(e).__name__}: {str(e)[:300]}".strip('; ')
-            self.report(f"tangentswarm deploy of {self.sha[:8]} failed: {row['detail']}")
+            self.broke(row, e)
+        if not self.saved:
+            self.save(row)
+        return row
+
+    def broke(self, row, e):
+        row['result'] = row['result'] or 'error'
+        row['detail'] = f"{row['detail']}; {type(e).__name__}: {str(e)[:300]}".strip('; ')
+        self.report(f"tangentswarm deploy of {self.sha[:8]} failed: {row['detail']}")
+
+    def save(self, row):
         row['done_at'] = et_now(self.now())
         write_log(row, self.log)
-        return row
+        self.saved = True
 
     def steps(self, row):
         # tangentswarm #916: another worktree's fetch can hold or move origin/main at the same time
@@ -661,7 +702,9 @@ class Deploy:
                                    lambda r: r[1] if r[0] else '', self.sleep)
         if rc:
             raise RuntimeError(f"git fetch failed: {out[-300:]}")
-        target, prev = self.rev('FETCH_HEAD'), self.rev('HEAD')
+        target = self.rev('FETCH_HEAD')
+        with lock(SWITCH_LOCK):  # never the HEAD of a switch that can still roll back
+            prev, rolled = self.rev('HEAD'), rollbacks(target, self.log)
         row['target'], row['prev'] = target, prev
         if not target or not prev:
             raise RuntimeError(f"cannot read the shas (origin main {target}, live HEAD {prev})")
@@ -671,7 +714,9 @@ class Deploy:
             row['result'] = 'already-live'
             row['detail'] = f"the live HEAD {prev[:8]} already contains {target[:8]}"
             return
-        if tried(target, self.log):  # checked under the lock: a queued job never repeats a failed target
+        if self.skip_tests and target != self.sha:  # no commit goes live untested that nobody named
+            raise RuntimeError(f"--skip-tests deploys only origin main, which is {target}, not {self.sha}")
+        if not self.skip_tests and tried(target, self.log):  # checked under the lock: a queued job never repeats a failed target
             row['result'] = 'already-tried'
             row['detail'] = f"a deploy of {target[:8]} already ran (see {self.log or log_path()}): not again"
             return
@@ -681,27 +726,33 @@ class Deploy:
             row['detail'] = f"the live checkout {self.live} has local changes: not touched"
             self.report(f"tangentswarm deploy of {target[:8]} not done: {row['detail']}")
             return
+        if self.skip_tests:
+            row['tests'] = 'skipped'
+            self.switch(row, target, prev, rolled)
+            return
         ok, out, hung, child = self.tests(target)
         row['suite'] = self.suite
         row['tests'] = 'pass' if ok else 'timeout' if hung is not None else 'fail'
         if hung is not None:
             # tangentswarm #470: a hang is not a test failure: name the test, and let the next
-            # pass try the sha again until TIMEOUT_TRIES of its runs timed out
+            # pass try the sha again until TIMEOUT_TRIES of its runs timed out. #1025: a signal
+            # comes from outside the suite, so those runs have a count of their own
             row['result'] = 'not-deployed'
             row['hung'] = hung or None
             # tangentswarm #604: or the one failure was a child process of hung past its own timeout
             if child:
                 row['child_timeout'] = True
             where = f"a child process of {hung}" if child else (hung or 'an unknown test')
-            how = 'was ended by a signal' if out.startswith(DIED) else 'timed out'
-            row['detail'] = f"the test run {how} in {where}: " + out[-800:]
-            n = timeouts(target, self.log) + 1  # this run is not in the log yet
-            again = n < TIMEOUT_TRIES
+            row['signal'] = sig = out.startswith(DIED)
+            how = 'was ended by a signal' if sig else 'timed out'
+            row['detail'] = f"{SIGNALED if sig else 'the test run timed out'} in {where}: " + out[-800:]
+            n = timeouts(target, self.log, signal=sig) + 1  # this run is not in the log yet
+            again = n < (SIGNAL_TRIES if sig else TIMEOUT_TRIES)
             self.report(f"tangentswarm main {target[:8]}: the test run {how} in {where}: "
                         f"not deployed, the services stay on {prev[:8]}. "
                         + ('The next deploy pass tries it once more. ' if again else
                            f"{n} runs had no result: no more automatic tries. ") + out[-400:],
-                        key=f"deploy:{self.sha}:timeout:{n}")  # each timeout wakes MethBot: not deduped away
+                        key=f"deploy:{self.sha}:{'signal' if sig else 'timeout'}:{n}")  # each timeout wakes MethBot: not deduped away
             return
         if not ok:
             row['result'] = 'not-deployed'
@@ -709,7 +760,34 @@ class Deploy:
             self.report(f"tangentswarm main {target[:8]} failed its tests: not deployed, the services stay on "
                         f"{prev[:8]}. {out[-600:]}")
             return
+        self.switch(row, target, prev, rolled)
+
+    def switch(self, row, target, prev, rolled):
+        """Move the live checkout to target, restart and check the units, roll back on a failure.
+        One switch at a time: a deploy by hand does not hold the deploy lock (run). The row is in the
+        log before the lock is free, so the next holder sees how this one ended. rolled: rollbacks()
+        of target at the start."""
+        with lock(SWITCH_LOCK):
+            try:
+                self._switch(row, target, prev, rolled)
+            except Exception as e:
+                self.broke(row, e)
+            self.save(row)
+
+    def _switch(self, row, target, prev, rolled):
+        if rollbacks(target, self.log) > rolled:  # also for a deploy by hand: it was asked for before that
+            row['result'] = 'already-tried'
+            row['detail'] = f"another deploy of {target[:8]} failed its unit check meanwhile: not again"
+            return
         now = self.rev('HEAD')  # again: the wait for the test lock can take hours
+        if now and now != prev and self.contains(now, target):
+            row['result'] = 'already-live'
+            row['detail'] = f"another deploy made {now[:8]} live, which contains {target[:8]}"
+            return
+        if not self.skip_tests and tried(target, self.log):
+            row['result'] = 'already-tried'
+            row['detail'] = f"another deploy of {target[:8]} ended during the tests: not again"
+            return
         if now != prev:
             raise RuntimeError(f"the live checkout moved from {prev[:8]} to {now} during the tests: not touched")
         rc, out = self.git('checkout', '--quiet', '--detach', target)
@@ -745,8 +823,8 @@ class Deploy:
                     f"Rolled back to {prev[:8]}: {row['result']}.")
 
 
-def lock():
-    path = state_dir() / 'deploy.lock'
+def lock(name='deploy.lock'):
+    path = state_dir() / name
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, 'a')
     fcntl.flock(f, fcntl.LOCK_EX)
@@ -754,19 +832,20 @@ def lock():
 
 
 def run(sha, pr=None, **kw):
-    """One deploy under the deploy lock. Returns the log row."""
-    with lock():
+    """One deploy under the deploy lock. Returns the log row. A deploy with skip_tests does not take
+    that lock: its holder can wait hours for the test lock. Deploy.switch has a lock for both."""
+    with contextlib.nullcontext() if kw.get('skip_tests') else lock():
         if 'web' not in kw:
             from . import webdeploy
             kw['web'] = webdeploy.from_env(state_dir())
         return Deploy(sha, pr, **kw).run()
 
 
-def start(sha, pr=None, run=run_cmd, log=None):
+def start(sha, pr=None, run=run_cmd, log=None, skip_tests=False):
     """Start the deploy of sha in its own transient user unit. Returns a note line."""
     if not sha or len(sha) != 40:
         return f"no deploy: a full sha is needed (got {sha!r})"
-    if tried(sha, log):
+    if not skip_tests and tried(sha, log):
         return f"no deploy: {sha[:8]} was already tried (see {log or log_path()})"
     live = live_path()
     # Codex on PR #123: the unit gets the caller's environment from the user manager, not from
@@ -776,17 +855,20 @@ def start(sha, pr=None, run=run_cmd, log=None):
     env = detached_env(os.environ, FORWARD)  # never a lock-held marker (Codex on PR #229)
     env.update(PYTHONPATH=live, PATH=os.environ.get('PATH', '/usr/bin:/bin'), SWARM_FLOW_LIVE=live,
                SWARM_DEPLOY_STATE=str(Path(log).parent if log else state_dir()))
-    argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={UNIT_PREFIX}{sha[:12]}',
+    unit = f"{UNIT_PREFIX}{sha[:12]}" + ('-now' if skip_tests else '')  # the automatic one can wait for the test lock
+    argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}',
             f'--working-directory={live}', *(f'--setenv={k}={v}' for k, v in sorted(env.items())),
             sys.executable, '-m', 'tangentswarm.deploy', 'run', '--sha', sha]
     if pr:
         argv += ['--pr', str(pr)]
+    if skip_tests:
+        argv.append('--skip-tests')
     rc, out = run(argv, timeout=60)
     if rc:
         if 'already' in out:
             return f"a deploy of {sha[:8]} is already running"
         return f"the deploy of {sha[:8]} did not start: {out[-200:]}"
-    return f"deploy of {sha[:8]} started (unit {UNIT_PREFIX}{sha[:12]}; log {log or log_path()})"
+    return f"deploy of {sha[:8]} started (unit {unit}; log {log or log_path()})"
 
 
 def is_live(sha, run=run_cmd):
@@ -824,6 +906,8 @@ def main(argv=None):
     ap.add_argument('--pr', type=int)
     ap.add_argument('-n', type=int, default=20)
     ap.add_argument('--slow', action='store_true', help='log: also the slowest tests of each run')
+    ap.add_argument('--skip-tests', action='store_true',
+                    help='run, start: deploy origin main by hand with no test run; the unit check and the rollback stay')
     a = ap.parse_args(argv)
     if a.cmd == 'log':
         for r in read_log()[-a.n:]:
@@ -839,11 +923,11 @@ def main(argv=None):
     if not a.sha:
         ap.error('--sha is needed')
     if a.cmd == 'start':
-        print(start(a.sha, a.pr))
+        print(start(a.sha, a.pr, skip_tests=a.skip_tests))
         return 0
     from . import alerts, eventdb, webhook  # noqa: F401  loaded now: the run changes the code on disk
     eventdb.set_source('deploy')
-    row = run(a.sha, a.pr)
+    row = run(a.sha, a.pr, skip_tests=a.skip_tests)
     print(json.dumps(row))
     return 0 if row.get('result') in ('deployed', 'already-live') else 1
 
