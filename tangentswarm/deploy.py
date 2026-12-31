@@ -174,6 +174,12 @@ def tried(sha, path=None):
             or any(tried(t, path) for t in {r.get('target') for r in skipped} - {sha, None}))
 
 
+def rollbacks(sha, path=None):
+    """The number of deploys of target sha that failed the unit check."""
+    return sum(1 for r in read_log(path)
+               if r.get('target') == sha and r.get('result') in ('rolled-back', 'rollback-failed'))
+
+
 def write_log(row, path=None):
     path = Path(path or log_path())
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -472,6 +478,7 @@ class Deploy:
         self.notes = []
         self.suite = None  # how the last tests() ran: the 'suite' part of the log row (#1003)
         self.fds = None  # the files of the serial test lock while turn() holds it
+        self.saved = False  # the log has the row of this deploy
         self.waited = 0  # s that turn() waited for it
         self.check_failed = False  # the last restart() failed only at swarm-unit-check
         self.web = web  # a webdeploy.WebDeploy, or None: no web/ step (the tests' default)
@@ -674,12 +681,20 @@ class Deploy:
         try:
             self.steps(row)
         except Exception as e:
-            row['result'] = row['result'] or 'error'
-            row['detail'] = f"{row['detail']}; {type(e).__name__}: {str(e)[:300]}".strip('; ')
-            self.report(f"tangentswarm deploy of {self.sha[:8]} failed: {row['detail']}")
+            self.broke(row, e)
+        if not self.saved:
+            self.save(row)
+        return row
+
+    def broke(self, row, e):
+        row['result'] = row['result'] or 'error'
+        row['detail'] = f"{row['detail']}; {type(e).__name__}: {str(e)[:300]}".strip('; ')
+        self.report(f"tangentswarm deploy of {self.sha[:8]} failed: {row['detail']}")
+
+    def save(self, row):
         row['done_at'] = et_now(self.now())
         write_log(row, self.log)
-        return row
+        self.saved = True
 
     def steps(self, row):
         # tangentswarm #916: another worktree's fetch can hold or move origin/main at the same time
@@ -687,7 +702,9 @@ class Deploy:
                                    lambda r: r[1] if r[0] else '', self.sleep)
         if rc:
             raise RuntimeError(f"git fetch failed: {out[-300:]}")
-        target, prev = self.rev('FETCH_HEAD'), self.rev('HEAD')
+        target = self.rev('FETCH_HEAD')
+        with lock(SWITCH_LOCK):  # never the HEAD of a switch that can still roll back
+            prev, rolled = self.rev('HEAD'), rollbacks(target, self.log)
         row['target'], row['prev'] = target, prev
         if not target or not prev:
             raise RuntimeError(f"cannot read the shas (origin main {target}, live HEAD {prev})")
@@ -711,7 +728,7 @@ class Deploy:
             return
         if self.skip_tests:
             row['tests'] = 'skipped'
-            self.switch(row, target, prev)
+            self.switch(row, target, prev, rolled)
             return
         ok, out, hung, child = self.tests(target)
         row['suite'] = self.suite
@@ -743,15 +760,25 @@ class Deploy:
             self.report(f"tangentswarm main {target[:8]} failed its tests: not deployed, the services stay on "
                         f"{prev[:8]}. {out[-600:]}")
             return
-        self.switch(row, target, prev)
+        self.switch(row, target, prev, rolled)
 
-    def switch(self, row, target, prev):
+    def switch(self, row, target, prev, rolled):
         """Move the live checkout to target, restart and check the units, roll back on a failure.
-        One switch at a time: a deploy by hand does not hold the deploy lock (run)."""
+        One switch at a time: a deploy by hand does not hold the deploy lock (run). The row is in the
+        log before the lock is free, so the next holder sees how this one ended. rolled: rollbacks()
+        of target at the start."""
         with lock(SWITCH_LOCK):
-            self._switch(row, target, prev)
+            try:
+                self._switch(row, target, prev, rolled)
+            except Exception as e:
+                self.broke(row, e)
+            self.save(row)
 
-    def _switch(self, row, target, prev):
+    def _switch(self, row, target, prev, rolled):
+        if rollbacks(target, self.log) > rolled:  # also for a deploy by hand: it was asked for before that
+            row['result'] = 'already-tried'
+            row['detail'] = f"another deploy of {target[:8]} failed its unit check meanwhile: not again"
+            return
         now = self.rev('HEAD')  # again: the wait for the test lock can take hours
         if now and now != prev and self.contains(now, target):
             row['result'] = 'already-live'

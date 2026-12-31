@@ -228,6 +228,69 @@ def test_a_target_that_a_deploy_by_hand_rolled_back_is_not_deployed_after_the_wa
     assert row['result'] == 'already-tried' and not f.git('checkout')
 
 
+class AtUnlock:
+    """deploy.lock, with a step that runs right after the nth release of the switch lock: the first
+    moment at which a waiting deploy can go on."""
+
+    def __init__(self, monkeypatch, nth, step):
+        self.real, self.left, self.step = D.lock, nth, step
+        monkeypatch.setattr(D, 'lock', self)
+
+    @contextlib.contextmanager
+    def __call__(self, name='deploy.lock'):
+        with self.real(name):
+            yield
+        if name == D.SWITCH_LOCK:
+            self.left -= 1
+            if self.left == 0:
+                self.step()
+
+
+@pytest.mark.parametrize('ends', ['rolled-back', 'rollback-failed', 'error'])
+def test_the_row_of_a_switch_is_in_the_log_when_its_lock_is_free(tmp_path, monkeypatch, ends):
+    class F(Fake):
+        def __call__(self, argv, **kw):
+            if ends == 'error' and argv[0] == 'systemctl':
+                raise RuntimeError('boom')
+            return super().__call__(argv, **kw)
+    seen = []
+    AtUnlock(monkeypatch, 2, lambda: seen.extend(r['result'] for r in D.read_log()))
+    row, _ = deploy(F(check=(False, ends == 'rolled-back')), tmp_path, sha=NEW, skip_tests=True)
+    assert row['result'] == ends and seen == [ends]
+    assert len(D.read_log()) == 1  # and only once
+
+
+@pytest.mark.parametrize('waiter_by_hand', [False, True])
+def test_a_deploy_that_waits_for_a_switch_that_rolls_back_does_not_deploy_the_target(tmp_path, monkeypatch,
+                                                                                     waiter_by_hand):
+    """Codex on PR #1036: the waiter gets the lock in the first moment after the rollback."""
+    f, row = Fake(check=(False, True)), {'sha': NEW, 'target': NEW, 'result': None, 'detail': ''}
+    waiter = D.Deploy(NEW, live=LIVE, run=f, sleep=lambda s: None, report=lambda *a: None, skip_tests=waiter_by_hand)
+    AtUnlock(monkeypatch, 2, lambda: waiter.switch(row, NEW, OLD, 0))  # it read HEAD and the log before
+    first, _ = deploy(f, tmp_path, sha=NEW, skip_tests=not waiter_by_hand)
+    assert first['result'] == 'rolled-back' and row['result'] == 'already-tried' and f.head == OLD
+    assert f.git('checkout') == [['checkout', '--quiet', '--detach', x] for x in (NEW, OLD)]
+
+
+def test_a_new_deploy_by_hand_after_a_rollback_is_done(tmp_path):
+    D.write_log({'sha': NEW, 'target': NEW, 'result': 'rolled-back', 'tests': 'pass'})
+    row, _ = deploy(Fake(), tmp_path, sha=NEW, skip_tests=True)
+    assert row['result'] == 'deployed'
+
+
+def test_the_first_look_at_head_is_under_the_switch_lock(tmp_path):
+    """HEAD is the target while another switch can still roll back: that is not 'already-live'."""
+    looks = []
+
+    class F(Fake):
+        def __call__(self, argv, **kw):
+            if argv[-1] == 'HEAD^{commit}':
+                looks.append(free(D.state_dir() / D.SWITCH_LOCK))
+            return super().__call__(argv, **kw)
+    deploy(F(), tmp_path)
+    assert looks == [False, False]
+
+
 def test_the_switch_lock_is_free_after_a_failure(tmp_path):
     class Broken(Fake):
         def __call__(self, argv, **kw):
