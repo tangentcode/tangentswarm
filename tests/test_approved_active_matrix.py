@@ -9,7 +9,8 @@ duplicate delivery moves nothing a second time).
 
 State matrix: Project 4 and Project 6; from Triage, Inbox, Discuss (approval) and Backlog,
 Blocked, Needs Input (no approval); issue open or closed; no PR, an open PR, an open PR in
-another repo, more closing PRs than one read shows; card still in Active, or moved on since."""
+another repo, more closing PRs than one read shows; card still in Active, or moved on since; a
+board with flow = "manager", with and without staging (tangentswarm #1022)."""
 import pytest
 
 from tangentswarm import board, webhook as W
@@ -137,6 +138,22 @@ def test_an_active_issue_that_an_open_pr_closes_is_left_alone(prs, total):
     assert ex.errors == [] and edits(gh) == []
     assert gh.cards[(P4, 976)][1] == board.ACTIVE
     assert any('closes it: left in Active' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('frm', W.APPROVE_FROM)
+@pytest.mark.parametrize('staging', [False, True])
+@pytest.mark.parametrize('flow, col', [(board.FLOW_MANAGER, board.ACTIVE), (board.FLOW_SWARM, board.BACKLOG)])
+def test_a_manager_board_keeps_its_card_in_active(monkeypatch, flow, col, staging, frm):
+    """tangentswarm #1022: the vid board's cards went to Backlog although its bot runs its flow."""
+    vid = 'tangentcode/vid-test'
+    b = board.Board(913, 'PVT_913', 'F913', {c: f'o913-{c}' for c in board.COLUMNS}, [vid], staging, flow=flow)
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, b])
+    gh = Gh()
+    gh.issue(vid, 21)
+    ex = run(gh, move(b, frm))
+    assert ex.errors == [] and gh.cards[(vid, 21)][1] == col
+    assert len(edits(gh)) == (0 if flow == board.FLOW_MANAGER else 1)
+    assert any('starts its own workers: left in Active' in d for d in ex.done) == (flow == board.FLOW_MANAGER)
 
 
 def test_a_closed_issue_is_left_alone():

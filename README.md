@@ -3499,8 +3499,17 @@ a board needs no restart of swarm-webhook. It waits until the file is 2 seconds 
 until then. It refuses a file that it cannot read, a bad board entry, or a `[project]` with no
 `id`: the old boards stay, and the log says why. A missing file is the same. While the file is
 refused, a delivery of a repo or project that is on no board waits in the inbox for up to one
-day (`webhook.REFUSED_HOLD`), and it runs when you correct the file. A value that another module reads at import still needs a restart. The other daemons
-(swarm-promoted, the MCP servers) also need a restart to see a new repo.
+day (`webhook.REFUSED_HOLD`), and it runs when you correct the file. A value that another module reads at import still needs a restart. The MCP servers
+also need a restart to see a new repo.
+
+**swarm-promoted also reads a changed config.toml again (tangentswarm #1022).** It checks the file
+every second, with the same rules. So a board flag such as `flow = "manager"` reaches the Backlog
+pull, the self-parked check, the sanity check and the sitting check with no restart. The Backlog
+pull does not start while a new file is less than 2 seconds old.
+
+**Active on a board with `flow = "manager"` (tangentswarm #1022).** An issue that is moved from
+Inbox, Triage or Discuss to Active stays in Active. On the other boards, an open issue with no open
+PR goes on to Backlog for the launcher (tangentswarm #682).
 
 **A card of another owner's repo (tangentswarm #544, #851).** GitHub can leave the card out of
 the `projectItems` of a PR when the repo's owner is not the board's owner. `board.pr_card` and

@@ -116,6 +116,13 @@ def cfg(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def board_cfg(tmp_path, monkeypatch):
+    """board_cfg(text, age) writes the config file that board.reload reads (boardcfg.make_board_cfg)."""
+    from boardcfg import make_board_cfg
+    return make_board_cfg(tmp_path, monkeypatch)
+
+
+@pytest.fixture
 def world(tmp_path):
     """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
     from premergeworld import make_world

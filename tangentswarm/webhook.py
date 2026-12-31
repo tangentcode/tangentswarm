@@ -3325,10 +3325,15 @@ class Executor:
         before the move: a closed issue, an open closing PR, or a card that left Active since (a
         newer move, a replay of this event) is left alone. A plan issue that only groups child issues
         stays in Active too (tangentswarm #982). A failed read raises: nothing moves,
-        and the sweep or a replay decides again."""
+        and the sweep or a replay decides again.
+        On a board with flow = "manager" nothing moves (tangentswarm #1022): its manager bot runs its
+        own workers, so Active there is not an approval for the launcher."""
         n = self.pr_of(a.args['node'])
         if not n or getattr(self, 'node_kind', None) != 'Issue':
             return self.note('approved_active: not an issue of this board')
+        if self.board_.manager:
+            return self.note(f"{self.repo}#{n}: board {self.board_.number} has flow = \"manager\" and starts its "
+                             f"own workers: left in {board.ACTIVE}")
         owner, name = self.repo.split('/')
         d = self.g['gql'](APPROVED_ISSUE_Q, owner=owner, name=name, n=int(n))
         issue = ((d or {}).get('repository') or {}).get('issue')

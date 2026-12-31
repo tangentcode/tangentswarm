@@ -546,17 +546,31 @@ class Promoter:
                 out.append(note)
         return out
 
+    def reload_boards(self):
+        """tangentswarm #1022: take a changed board config, as swarm-webhook does (#851), so a new
+        flow = "manager" reaches the Backlog pull and the watchdog checks with no restart. Only
+        the each-second thread calls it: a long drain or a rate-limit pause of the main loop does
+        not delay it. The other threads read board.BOARDS at each pass. Never raises."""
+        try:
+            said = board.reload()
+        except Exception as e:
+            said = f"config reload failed: {type(e).__name__}: {str(e)[:200]}"
+        if said:
+            say(said)
+
     def each_second(self):
         """Cheap work every second (its own thread): serve the worker spool
         (tangentswarm.spool: the Stop hook and swarm-worker-mcp requests from inside
         swarm-workers.slice), act on new GitHub events (tangentswarm.events, #31), and watch
-        the staging .deploy-sha files (deploy_watch, tangentswarm #136)."""
+        the staging .deploy-sha files (deploy_watch, tangentswarm #136). It takes a changed
+        board config before the passes that use the boards (reload_boards, tangentswarm #1022)."""
         if self.dry:
             return
         try:
             self.deploy_watch()
         except Exception as e:
             say(f"deploy watch: {type(e).__name__}: {e}")
+        self.reload_boards()
         from . import events, spool
         try:
             for rid in spool.dispatch(log=str(STOP_LOG)):
@@ -579,7 +593,7 @@ class Promoter:
             self.retry_blocked()
         if go:
             self.retry_p6held()
-        if go:
+        if go and board.reload_waits != board.SETTLING:  # #1022: no pull with boards older than the file
             self.p6_pull()
         self.retry_prestaging()
         self.keep_tmux()  # before the held wakes: they need the agents session
