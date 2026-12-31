@@ -3523,6 +3523,13 @@ def _retry_after(e):
         return None
 
 
+def log_wake(payload, **rec):
+    """One log line of a wake: rec, and the payload. A payload key that the line has too is logged as
+    payload_<key>: an exception has a 'reason' (tangentswarm #504), the hourly test report a 'status'
+    and an 'error' (#1026). Without this, a POST that was delivered raised, and was sent again."""
+    log(**{f'payload_{k}' if k in rec or k == 'ts' else k: v for k, v in payload.items()}, **rec)
+
+
 def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sleep, background=True):
     """POST the exception to swarmbot's wake URL (from WAKE_URL_FILE). No URL: logged only.
     background=False: the POST and its retries run now, and the answer is True (2xx) or
@@ -3537,10 +3544,7 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
     url_file, key_file = url_file or WAKE_URL_FILE, key_file or WAKE_KEY_FILE
     url = _read(url_file)
     if not url:
-        rec = dict(payload)  # tangentswarm #504: an owner bot exception has its own 'reason' key
-        if 'reason' in rec:
-            rec['payload_reason'] = rec.pop('reason')
-        log(decision='wake-not-sent', reason='no wake URL configured', **rec)
+        log_wake(payload, decision='wake-not-sent', reason='no wake URL configured')
         return None if background else False
     headers = {'Content-Type': 'application/json', 'User-Agent': 'swarm-webhook'}
     key = _read(key_file)
@@ -3563,13 +3567,13 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
         for attempts in range(1, eventdb.WAKE_MAX_ATTEMPTS + 1):
             code, wait, err = attempt()
             if code is not None and 200 <= code < 300:
-                log(decision='wake-sent', status=code, attempts=attempts, auth=bool(key), **payload)
+                log_wake(payload, decision='wake-sent', status=code, attempts=attempts, auth=bool(key))
                 return True
             permanent = code is not None and 400 <= code < 500 and code not in (408, 429)
             if permanent or attempts >= eventdb.WAKE_MAX_ATTEMPTS:
                 files = {} if code != 401 else {  # the paths only: which pair does not match
                     'wake_url_file': str(url_file), 'wake_key_file': str(key_file), 'auth': bool(key)}
-                log(decision='wake-failed', status=code, attempts=attempts, error=err, **files, **payload)
+                log_wake(payload, decision='wake-failed', status=code, attempts=attempts, error=err, **files)
                 return False
             sleep(eventdb.backoff(attempts, wait))
     if background:
@@ -3636,7 +3640,7 @@ def wake_exception(n, why, key=None, now=time.time, dry=False, post=None, source
             st.setdefault('wake_pending', []).append(payload)
             del st['wake_pending'][:-WAKE_PENDING_MAX]
         _save_seen(st)
-    log(decision='wake', **payload)
+    log_wake(payload, decision='wake')
     if dry:
         return f"would wake swarmbot: {why}"
     if flush_wakes(post or post_wake, now=now):
