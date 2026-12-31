@@ -4,11 +4,12 @@ import contextlib
 import fcntl
 import json
 import shlex
+import urllib.error
 from pathlib import Path
 
 import pytest
 
-from tangentswarm import alerts, board, deploy as D, fullci, hourlyci as H
+from tangentswarm import alerts, board, deploy as D, fullci, hourlyci as H, webhook
 
 ROOT = Path(__file__).resolve().parents[1]
 A, B = 'a' * 40, 'b' * 40
@@ -189,6 +190,32 @@ def test_a_part_that_fails_is_sent_by_the_next_check_and_the_others_only_once(wo
     assert len(world.posts) == 1 and len(world.added) == 1
     world.run(fail())
     assert len(world.posts) == 1 and len(world.of('status')) == 1
+
+
+@pytest.mark.parametrize('code', [200, 400])
+def test_the_real_post_is_logged_and_a_delivered_report_is_sent_once(world, monkeypatch, tmp_path, code):
+    """The payload has 'status' and 'error', and so has the log line of the POST."""
+    sent = []
+
+    def urlopen(req, timeout=None):
+        sent.append(json.loads(req.data))
+        if code != 200:
+            raise urllib.error.HTTPError(req.full_url, code, 'no', {}, None)
+        return contextlib.nullcontext()
+
+    url = tmp_path / 'url'
+    url.write_text('http://bot.invalid/wake')
+    monkeypatch.setattr(webhook, 'LOG', tmp_path / 'webhook.log')
+    monkeypatch.setattr('urllib.request.urlopen', urlopen)
+    monkeypatch.setattr(alerts, 'owner_bot', lambda repo: {'name': 'Bot', 'url_file': url})
+    monkeypatch.setattr(world, 'post', None)  # Report then uses alerts.bot_post
+    world.run(fail())
+    world.run(fail())  # no new merge: only what is left of the report
+    assert len(sent) == (1 if code == 200 else 2) and sent[0]['status'] == 'fail'
+    assert bool(json.loads((H.state_dir() / 'reports.json').read_text())) == (code != 200)
+    rows = [json.loads(x) for x in webhook.LOG.read_text().splitlines()]
+    assert [(x['decision'], x['status'], x['payload_status']) for x in rows] == \
+        [('wake-sent' if code == 200 else 'wake-failed', code, 'fail')] * len(sent)
 
 
 def test_a_report_that_is_never_delivered_goes_after_its_time(world, monkeypatch):
