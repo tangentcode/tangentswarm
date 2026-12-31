@@ -562,15 +562,15 @@ class Promoter:
         """Cheap work every second (its own thread): serve the worker spool
         (tangentswarm.spool: the Stop hook and swarm-worker-mcp requests from inside
         swarm-workers.slice), act on new GitHub events (tangentswarm.events, #31), and watch
-        the staging .deploy-sha files (deploy_watch, tangentswarm #136). First it takes a changed
-        board config (reload_boards, tangentswarm #1022)."""
-        self.reload_boards()
+        the staging .deploy-sha files (deploy_watch, tangentswarm #136). It takes a changed
+        board config before the passes that use the boards (reload_boards, tangentswarm #1022)."""
         if self.dry:
             return
         try:
             self.deploy_watch()
         except Exception as e:
             say(f"deploy watch: {type(e).__name__}: {e}")
+        self.reload_boards()
         from . import events, spool
         try:
             for rid in spool.dispatch(log=str(STOP_LOG)):
