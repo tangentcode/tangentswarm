@@ -346,11 +346,12 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
     id; so never Triage, Inbox, Discuss, Active or Blocked) that no open PR closes, without the
     label "triage", and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
-    A plan issue (umbrella.is_plan) is never picked (tangentswarm #982).
+    A plan issue (umbrella.is_plan) is never picked (tangentswarm #982). Nor is a card for the
+    cloud or for another agent than Claude (workeragent.is_local_default, tangentswarm #1029).
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218).
     snap: the board snapshot (boardcache); prs: board PRs ({n: {closes}})."""
-    from . import boardcache, umbrella
+    from . import boardcache, umbrella, workeragent
     now = time.time() if now is None else now
     taken = taken_issues(snap, prs)
     recent = {int(k) for k, t in (named or {}).items() if now - float(t) < LAUNCH_GRACE}
@@ -362,6 +363,8 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
             continue
         labels = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
         if 'triage' in {l.lower() for l in labels} or umbrella.is_plan(c):
+            continue
+        if not workeragent.is_local_default(labels, (it.get('agent') or {}).get('name')):
             continue
         m = c.get('milestone') or {}
         out.append(dict(number=n, title=c.get('title') or '', labels=labels, milestone=m.get('title'),

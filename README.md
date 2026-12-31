@@ -1219,6 +1219,9 @@ and a person, and it refuses `-p`.
   worktree and no window, and it takes no worker slot and no memory or load gate. So the timed
   Backlog pull queues a cloud card also when every slot is in use (`p6merge.cloud_pull`).
 - A card whose route is not set up stays in Backlog with one comment. The local pull skips it.
+- The platform launcher starts a local Claude only (#1029). Its picker leaves a card in Backlog when the
+  card has the `cloud` label or asks for another agent. The launch and a held worker start read the
+  card again.
 - The thread or session id goes on the issue in one comment, with the resume command. The PR gets
   the `cloud` label and its card gets the Agent value. The `Runner` field is `codex-cloud` or
   `claude-cloud`; a board needs these two options in that field.

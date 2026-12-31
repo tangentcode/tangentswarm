@@ -147,6 +147,12 @@ def brief_lock(path):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+_CARDS = ('projectItems(first:20){nodes{project{id} agent:fieldValueByName(name:"Agent")'
+          '{...on ProjectV2ItemFieldSingleSelectValue{name}}}}')
+AGENT_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issueOrPullRequest(number:$n)'
+           f'{{...on Issue{{{_CARDS}}} ...on PullRequest{{{_CARDS}}}}}}}}}')
+
+
 class Launcher:
     def __init__(self, g=None, dry=False, out=print, run=gqlmeter.run, git_dir=None, launch=None, cloud=None,
                  live=None, find_pane=None):
@@ -429,16 +435,26 @@ class Launcher:
         return self.sh('tmux', 'display-message', '-p', '-t', pane, '#{pane_current_command}', check=False)
 
     def agent(self, n):
-        """The worker agent of issue n (tangentswarm #231). Raises workeragent.UnsupportedAgent
-        for a label that picks any agent but Claude: swarm-start-scoped starts Claude only."""
-        from . import workeragent
+        """The worker agent of issue (or PR) n, its labels and Agent field read now (tangentswarm
+        #231, #1029). Raises workeragent.UnsupportedAgent for a card that asks for the cloud or for
+        any agent but Claude: swarm-start-scoped starts a local Claude only."""
         out = self.sh('gh', 'issue', 'view', str(n), '-R', REPO, '--json', 'labels', '--jq', '[.labels[].name]')
-        agent = workeragent.from_labels(json.loads(out) if out.strip() else [])
-        if agent != workeragent.DEFAULT:
-            raise workeragent.UnsupportedAgent(
-                f"issue #{n} asks for {workeragent.label_of(agent)}, but platform launches start Claude only "
-                "(swarm-start-scoped); the pilot of other agents runs on Project 6 first")
+        agent, cloud = workeragent.route(json.loads(out) if out.strip() else [], self.agent_field(n))
+        if (agent, cloud) != (workeragent.DEFAULT, False):
+            raise workeragent.NotSetUp(
+                f"#{n} asks for a {agent} worker{' in the cloud' if cloud else ''}, but platform launches start "
+                "a local Claude only (swarm-start-scoped)")
         return agent
+
+    def agent_field(self, n):
+        """The Agent field of the platform board's card of issue or PR n, or None."""
+        owner, name = REPO.split('/')
+        out = self.sh('gh', 'api', 'graphql', '-f', f'query={AGENT_Q}', '-f', f'owner={owner}', '-f', f'name={name}',
+                      '-F', f'n={int(n)}', '--jq', '.data.repository.issueOrPullRequest.projectItems.nodes')
+        for it in (json.loads(out) if out.strip() else None) or []:
+            if (it.get('project') or {}).get('id') == board.DEFAULT.id:
+                return (it.get('agent') or {}).get('name')
+        return None
 
     def launch(self, n, title, cloud=False):
         """Launch issue n. Returns the steps done; raises with the failed step's text, or
@@ -546,6 +562,11 @@ class Launcher:
             live = (self._live or launches.claude_live)(rec['branch'])
             if live:
                 return self.brief_to_live(pr, dict(rec, brief=str(path) if path else ''), live)
+            try:  # tangentswarm #1029: the card can name another worker since the launch
+                self.agent(rec.get('issue') or pr)
+            except workeragent.UnsupportedAgent as e:
+                slots.unstarted_retry(pr)  # the record stays: it starts when the card asks for Claude again
+                return f"no local worker start: {e}"
         return self.start(rec['branch'], pr, path, issue=rec.get('issue'), cloud=cloud)
 
     def brief_to_live(self, pr, rec, live):
@@ -630,6 +651,12 @@ def execute(req):
         from .stophook import say
         say(f"launch #{n}: {e}; it stays in Backlog")
         return {'ok': True, 'issue': n, 'blocked': str(e)}
+    except workeragent.UnsupportedAgent as e:  # tangentswarm #1029: the card changed since the pick
+        slots.launch_done(n)
+        eventdb.log_event('launch', source='launcher', action='not-local', pr=None, actor=title[:80], notes=[str(e)])
+        from .stophook import say
+        say(f"launch #{n}: {e}; it stays in Backlog")
+        return {'ok': True, 'issue': n, 'not_local': str(e)}
     except Deferred as e:
         # the picker may name it again when capacity is free; #994: the daemon looks for that
         slots.launch_done(n, refused=str(e))

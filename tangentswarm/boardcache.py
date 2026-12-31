@@ -67,8 +67,10 @@ ISSUE_FIELDS = 'number title state updatedAt body subIssuesSummary{total} reposi
 
 
 def _items(alias, filt, fields, kind, first, cursor_var):
+    # the Agent field picks the worker of an issue: the launch picker reads it (tangentswarm #1029)
+    agent = ' agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}' if kind == 'Issue' else ''
     return (f'{alias}: items(first:{first}, after:${cursor_var}, query:"{filt}"){{pageInfo{{hasNextPage endCursor}}'
-            f' nodes{{id fieldValueByName(name:"Status"){STATUS} content{{__typename ...on {kind}{{{fields}}}}}}}}}')
+            f' nodes{{id fieldValueByName(name:"Status"){STATUS}{agent} content{{__typename ...on {kind}{{{fields}}}}}}}}}')
 
 
 PRS = ('prs', 'is:pr is:open', PR_FIELDS, 'PullRequest', 60, 'pc')
@@ -400,6 +402,8 @@ def ops_for(event, p):
             return []
         if action == 'edited':
             ch = (p.get('changes') or {}).get('field_value') or {}
+            if ch.get('field_name') == 'Agent' and item.get('content_type') != 'PullRequest':
+                return [{'op': 'stale'}]  # tangentswarm #1029: only the launch picker reads it
             if not ch or (ch.get('field_node_id') and ch.get('field_node_id') != board.DEFAULT.status_field):
                 return []
             to = ch.get('to') or {}

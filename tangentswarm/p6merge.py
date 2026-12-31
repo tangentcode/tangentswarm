@@ -1211,8 +1211,12 @@ def cloud_pull(issues, launch=None, inflight=None, backoff=None, told=None, lock
         skip = set((inflight or tslaunch.in_flight)()) | set((backoff or tslaunch.backing_off)())
         want = []
         for i in rows:
-            agent, cloud = workeragent.route(i.get('labels'), i.get('agent'))
             if (i['repo'], int(i['number'])) in skip:
+                continue
+            try:
+                agent, cloud = workeragent.route(i.get('labels'), i.get('agent'))
+            except workeragent.UnsupportedAgent:  # a bad name (#1029): its launch makes nothing and tells why
+                want.append(i)
                 continue
             if workeragent.not_set_up(agent, cloud, board.for_repo(i['repo']), i['repo']) \
                     and (told or cloudworkers.told_waiting)(i['repo'], i['number'], agent, cloud):

@@ -90,12 +90,13 @@ def route(labels, field=None):
 
 
 def is_local_default(labels, field=None):
-    """True for a card of the board's default worker, a local Claude. A bad name counts too: its
-    launch then fails with the reason, as before."""
+    """True for a card of the board's default worker, a local Claude: the only cards that the local
+    pickup takes (tangentswarm #1029). A name that the swarm does not know, or two agent labels, is
+    not a local Claude."""
     try:
         return route(labels, field) == (DEFAULT, False)
     except UnsupportedAgent:
-        return True
+        return False
 
 
 def not_set_up(agent, cloud, b, repo, local=None):
