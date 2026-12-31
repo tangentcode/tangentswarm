@@ -472,6 +472,33 @@ def test_the_launcher_actions_are_gated():
     assert {'approved_active', 'draft', 'park', 'ready', 'p6merge', 'triage'} <= set(GATED)
 
 
+@pytest.mark.parametrize('labels, moved', [(OFF, False), (ON, True)])
+def test_a_pr_closed_without_a_merge_sends_only_an_opted_in_issue_back(vid, monkeypatch, labels, moved):
+    """The list of closing issues can come without labels (the fallback read): the label is read by itself."""
+    from tangentswarm import kept
+    settled = []
+    monkeypatch.setattr(kept, 'settle', lambda gql, repo, n, *a, **kw: settled.append((repo, n)) or 'moved')
+    ex = W.Executor(g={'gql': Labels({(VID, 5): labels})}, sh=lambda a: '')
+    ex.repo, ex.board_ = VID, vid
+    monkeypatch.setattr(ex, 'stale', lambda *a: False)
+    monkeypatch.setattr(ex, 'closing_issues', lambda n: [{'number': 5, 'repository': {'nameWithOwner': VID}}])
+    monkeypatch.setattr(ex, 'card_direct', lambda n: ('I5', board.ACTIVE))
+    monkeypatch.setattr(ex, 'end_holds', lambda n: None)
+    ex.do_closed_issue(W.Action('closed_issue', 7, 'closed', dict(repo=VID)))
+    assert settled == ([(VID, 5)] if moved else [])
+
+
+@pytest.mark.parametrize('labels, wakes', [(OFF, False), (ON, True)])
+def test_a_new_issue_wakes_the_manager_bot_only_when_it_is_opted_in(vid, monkeypatch, labels, wakes):
+    ex = W.Executor(g={'gql': Labels()}, sh=lambda a: '')
+    ex.repo, ex.board_ = VID, vid
+    read = []
+    monkeypatch.setattr(ex, 'triage_issue', lambda n: {'state': 'OPEN', 'labels': names(labels)})
+    monkeypatch.setattr(ex, 'card_direct', lambda n: read.append(n) or ('I5', board.BACKLOG))
+    ex.triage_wake(5, 'opened')
+    assert bool(read) is wakes  # the step after the rule: the card read right before the wake
+
+
 # -- the status page --------------------------------------------------------------------------
 
 def test_the_page_config_has_the_flag_and_the_icon(tmp_path):

@@ -3372,7 +3372,8 @@ class Executor:
             if repo != self.repo:
                 self.note(f"#{a.pr} closed: {name} is in another repo: left alone")
                 continue
-            if tracking.alone(self.board_, tracking.labels_of(i)):  # tangentswarm #1017
+            # tangentswarm #1017: its own read: closing_issues can answer without labels
+            if tracking.read_alone(self.g['gql'], self.board_, repo, n):
                 self.note(f"#{a.pr} closed: {tracking.why(self.board_, repo, n)}")
                 continue
             item, _ = self.card_direct(n)
