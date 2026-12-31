@@ -1,0 +1,23 @@
+# The test files that only the hourly full run of main runs (tangentswarm #1026).
+#
+# The check before a merge and the deploy run each other test file in tests/. A new test file is in
+# that unit subset, unless it is added here. Add a file only when it is slow or heavy: a real tmux
+# server, real services or process trees that it waits on, real sleeps. Seconds: 2026-12-29.
+
+tests/test_realtmux.py              # 18 s  real tmux servers
+tests/test_submit.py                # 16 s  real tmux
+tests/test_scope.py                 # 10 s  real shells in a real tmux
+tests/test_tmux_actions.py          #       real tmux
+tests/test_worktrees.py             # 26 s  real git worktrees
+tests/test_prestaging.py            # 12 s  real builds and process trees
+tests/test_deploy_hang.py           # 11 s  real pytest runs that hang
+tests/test_service_env.py           # 14 s  real pytest runs
+tests/test_liveguard.py             # 15 s  real pytest runs
+tests/test_localtests_parallel.py   # 13 s  real process trees
+tests/test_events_index.py          #  8 s  large real databases
+tests/test_trust.py                 #  8 s  waits on real locks
+tests/test_clone_missing.py         #  7 s  real git clones
+tests/test_testpg.py                #  6 s  a real Postgres
+tests/test_ghhelper.py              #  6 s  a real helper service
+tests/test_agent_mcp_server.py      #  6 s  a real MCP server
+tests/test_mergecleanup.py          #  7 s  real git worktrees

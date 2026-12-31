@@ -7,9 +7,12 @@ README.md describes the package. This file gives the rules for changes and revie
 
 - Run only the exact test files you add or change, through `~/bin/test-slot`, never the whole
   suite: `~/bin/test-slot ~/.venvs/swarm-tmux/bin/python -m pytest tests/test_x.py`. The swarm
-  runs the full suite before the merge (`tangentswarm.mergesuite`, #977), and the deploy runs it
-  again (`tangentswarm.deploy`). test-slot runs your tests at low priority and gives the slot to
+  runs a fixed unit set before the merge (`tangentswarm.mergesuite`, #977) and in the deploy: each test
+  file that is not in `tests/full-only.txt`. It runs every test once an hour on main
+  (`tangentswarm.hourlyci`, #1026). test-slot runs your tests at low priority and gives the slot to
   the Merging tests first, so they do not wait for you (#803, `runners.TEST_RULE`).
+- A new test file is in the unit set. Add it to `tests/full-only.txt` only when it is slow or heavy (a real
+  tmux server, real services, real sleeps).
 - Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
 - NEVER delete or weaken a test unless you are told to.
 - No test may hardcode a config value (a cap, a memory floor, a slot count, a timeout). Read the

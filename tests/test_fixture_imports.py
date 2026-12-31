@@ -4,7 +4,9 @@ test_fill too, and main changed the same line for #167. A fixture shared by test
 lives in conftest.py, and a module turns it on with pytest.mark.usefixtures. These tests
 stop a new import of a fixture by name from another test module."""
 import ast
+import functools
 import pathlib
+import re
 
 TESTS = pathlib.Path(__file__).parent
 
@@ -31,14 +33,19 @@ def fixtures_of(tree):
             and any(_is_fixture(d) for d in f.decorator_list)}
 
 
+@functools.cache  # three tests ask for the same answer (tangentswarm #1003)
 def fixture_imports(tests=TESTS):
-    """(importer, module, name) for each fixture one test module imports from another."""
-    trees = {p.stem: ast.parse(p.read_text()) for p in tests.glob('test_*.py')}
-    found = set()
+    """(importer, module, name) for each fixture one test module imports from another. Only the files
+    with a 'from test_x import' and the modules that they name are parsed."""
+    texts = {p.stem: p.read_text() for p in tests.glob('test_*.py')}
+    named = {m: re.findall(r'\bfrom\s+(test_\w+)\s+import\b', text) for m, text in texts.items()}
+    use = {m for m, found in named.items() if found} | {x for found in named.values() for x in found}
+    trees = {m: ast.parse(texts[m]) for m in use if m in texts}
+    found, fixtures = set(), functools.cache(lambda m: fixtures_of(trees[m]))
     for importer, tree in trees.items():
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module in trees:
-                names = fixtures_of(trees[node.module])
+                names = fixtures(node.module)
                 found |= {(importer, node.module, a.name) for a in node.names if a.name in names}
     return found
 

@@ -507,6 +507,9 @@ move an issue card.
   result can be some hours old. The data is `full_ci` of `/status/api/windows`
   (`tangentswarm/fullci.py`), read from the record of the runner (`[web] full_ci_run`). With no record
   nothing is shown; a record that cannot be read shows as "unknown".
+- The swarm's own tests (tangentswarm #1026) are beside it in the same form, for example
+  `swarm tests: pass 67a3d21f Dec 31, 5:36 AM ET`. A red run names its red test files. The data is
+  `swarm_ci` of `/status/api/windows`, from the record of `tangentswarm.hourlyci`.
 - `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 

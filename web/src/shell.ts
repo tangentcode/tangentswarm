@@ -40,6 +40,7 @@ export const SHELL_HTML = `
   </header>
   <div id="status-line" class="status-line">
     <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>
+    <button type="button" id="swarm-ci" class="full-ci" aria-expanded="false" aria-controls="swarm-ci-detail" hidden></button>
     <div id="launch-held" class="launch-held" hidden></div>
     <div class="status-end">
       <span id="agents-active" class="launch-status" hidden></span>
@@ -47,6 +48,7 @@ export const SHELL_HTML = `
     </div>
   </div>
   <div id="full-ci-detail" class="full-ci-detail" hidden></div>
+  <div id="swarm-ci-detail" class="full-ci-detail" hidden></div>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">

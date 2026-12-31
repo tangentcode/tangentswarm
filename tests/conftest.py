@@ -343,6 +343,7 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import eventdb
     monkeypatch.setattr(eventdb, 'PATH', str(tmp_path / 'webhook-events.sqlite'))
     monkeypatch.setattr(eventdb, '_store', None)
+    monkeypatch.setattr(eventdb, 'SYNC', 'OFF')  # tangentswarm #1003: no disk sync per row of a scratch DB
     from tangentswarm import events as _events
     monkeypatch.setattr(_events, 'EVENTS', tmp_path / 'github-events.jsonl')
     monkeypatch.setattr(_events, 'OFFSET', tmp_path / 'events.offset')

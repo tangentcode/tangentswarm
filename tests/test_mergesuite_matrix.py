@@ -5,6 +5,7 @@ and the repos with no gate (methodology; the platform, Project 4); each suite st
 running, pass, fail, main red, conflict, hung); main that moves before the merge; an unlabeled PR
 and a human-review PR with its approval; the plain sweep and a bot's call. No feature flag.
 """
+import contextlib
 import subprocess
 import sys
 
@@ -58,6 +59,9 @@ class Suite:
 
     def rev(self, ref):
         return self.main if ref.endswith('/main') else self.head
+
+    def turn(self):  # the serial test lock (tests/test_suiteparts.py)
+        return contextlib.nullcontext()
 
     def tests(self, commit):
         self.tested.append(commit)

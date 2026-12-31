@@ -676,10 +676,14 @@ def test_a_build_that_times_out_is_stopped_with_all_its_children(tmp_path):
     stopped and reaped before run_cmd returns, so nothing writes in the checkout after it.
     The child ignores SIGTERM, so only the group SIGKILL stops it."""
     import time as _t
+
+    class Popen(subprocess.Popen):
+        def wait(self, timeout=None):  # it ignores SIGTERM: the 10 s grace always runs out (#1003)
+            return super().wait(0.5 if timeout == 10 else timeout)
     out = tmp_path / 'ticks'
     cmd = (f"sh -c 'trap \"\" TERM; while true; do echo x >> {out}; sleep 0.05; done' & "
            "trap '' TERM; wait")
-    rc, why = prestaging.run_cmd(cmd, cwd=str(tmp_path), timeout=1)
+    rc, why = prestaging.run_cmd(cmd, cwd=str(tmp_path), timeout=1, popen=Popen)
     assert rc == 124 and 'timed out' in why
     n = out.read_text().count('x')
     _t.sleep(0.4)

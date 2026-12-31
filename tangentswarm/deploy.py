@@ -18,7 +18,11 @@ The run, on the live checkout ($SWARM_FLOW_LIVE, default ~/ver/tangentswarm.flow
   2. The test suite runs on the target in a scratch worktree (git worktree add --detach),
      not in the live checkout, so the services keep the old code. It runs with no service
      setting and with the non-default TEST_KNOBS (#360, #321). A failure: no deploy,
-     the services stay on the old sha, one report.
+     the services stay on the old sha, one report. It is the fixed unit set (suiteparts, #1026) in
+     parallel parts (#1003). The hourly run of main (hourlyci) runs every test. A tree that passed
+     before the merge is not tested again. One suite runs at a time on the host: the run waits for
+     the serial test lock (testslot.serial, #1025), and that wait is not in its timeouts. The log
+     row's 'suite' has the set, the seconds and the 50 slowest tests.
   3. Pass: the live checkout goes to the target (git checkout --detach), the four UNITS are
      restarted, and after SETTLE s each must be active and swarm-unit-check must pass.
   4. Either fails: the live checkout goes back to the previous sha, the UNITS are restarted
@@ -54,9 +58,11 @@ effect from the board state.
 
     swarm-deploy run --sha SHA [--pr N]     the deploy, in this process
     swarm-deploy start --sha SHA [--pr N]   the deploy, in its own transient unit
-    swarm-deploy log [-n 20]                the last deploys
+    swarm-deploy log [-n 20] [--slow]       the last deploys; --slow: with their slowest tests
 """
 import argparse
+from concurrent import futures
+import contextlib
 import fcntl
 import json
 import os
@@ -65,12 +71,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import fetchretry, localcfg
+from . import fetchretry, localcfg, suiteparts, testslot
 from .proc import signal_group
 
 REPO = localcfg.SWARM_REPO
@@ -79,6 +86,7 @@ SETTLE = int(os.environ.get('SWARM_DEPLOY_SETTLE', '10'))       # s after a rest
 TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_TEST_TIMEOUT', '900'))  # s for the whole suite (#470)
 PER_TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_PER_TEST_TIMEOUT', '300'))  # s for one test (#470)
 TIMEOUT_TRIES = int(os.environ.get('SWARM_DEPLOY_TIMEOUT_TRIES', '2'))  # test runs of a sha that may time out
+CANCELED = 125  # run_watched's exit code of a part that was stopped because another part failed
 WATCH_POLL = 5.0  # s between the looks at the running suite
 CURRENT_ENV = 'TANGENTSWARM_TEST_CURRENT'  # tests/testwatch.py writes the running test's node id there
 DUMP_SIGNAL = signal.SIGUSR2  # tests/testwatch.py: faulthandler dumps every thread's stack on it
@@ -319,21 +327,23 @@ def current_test(path):
 
 
 def run_watched(argv, cwd=None, env=None, timeout=TEST_TIMEOUT, per_test=PER_TEST_TIMEOUT, current=None,
-                poll=None, proc=Path('/proc'), kill=os.kill, killpg=signal_group, clock=time.monotonic):
+                poll=None, proc=Path('/proc'), kill=os.kill, killpg=signal_group, clock=time.monotonic,
+                cancel=None, fds=()):
     """tangentswarm #470: run the test suite with a hard timeout and a per-test timeout.
     The suite runs in its own session, and each of its processes carries a TAG_ENV tag. When the
     whole run passes timeout s, or one test (the `current` file of tests/testwatch.py) runs past
     per_test s, the pytest process gets DUMP_SIGNAL (its stacks go to the output), then the
     process group and every tagged process are killed: rc 124, the last line names the test.
     After any run, a tagged process that is still alive (a forked child that hangs on) is killed.
-    (rc, output tail)."""
+    cancel: a threading.Event that stops the run (rc CANCELED): another part of the suite failed.
+    fds: the files of the serial test lock, which the suite holds too. (rc, output tail)."""
     tag = uuid.uuid4().hex
     env = dict(os.environ if env is None else env, **{TAG_ENV: tag})
     if current:
         env[CURRENT_ENV] = str(current)
     try:
         p = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True, pass_fds=tuple(fds))
     except OSError as e:
         return 127, f"{type(e).__name__}: {e}"
     start, chunks, why = clock(), [], None
@@ -344,6 +354,14 @@ def run_watched(argv, cwd=None, env=None, timeout=TEST_TIMEOUT, per_test=PER_TES
             break
         except subprocess.TimeoutExpired:
             pass
+        if cancel is not None and cancel.is_set():
+            _kill_run(p, tag, proc, kill, killpg, dump=False)
+            try:
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            _read_stack(current)
+            return CANCELED, 'stopped: another part of the suite failed'
         test, age = current_test(current) if current else (None, None)
         if clock() - start > timeout:
             why = f"the test run passed its timeout of {timeout}s (running: {test or 'unknown test'})"
@@ -426,6 +444,9 @@ class Deploy:
         self.python = python or sys.executable
         self.scratch = Path(scratch) if scratch else state_dir() / 'deploy-test'
         self.notes = []
+        self.suite = None  # how the last tests() ran: the 'suite' part of the log row (#1003)
+        self.fds = None  # the files of the serial test lock while turn() holds it
+        self.waited = 0  # s that turn() waited for it
         self.check_failed = False  # the last restart() failed only at swarm-unit-check
         self.web = web  # a webdeploy.WebDeploy, or None: no web/ step (the tests' default)
 
@@ -450,42 +471,134 @@ class Deploy:
         return note
 
     # -- the steps --------------------------------------------------------------------------
-    def tests(self, target):
-        """(passed, output, hung, child) of the full suite on target, in a scratch worktree. hung
+    @contextlib.contextmanager
+    def turn(self, polite=False):
+        """Hold the serial test lock (testslot.serial). A caller that reads main or a PR head for its
+        run takes it first: the wait can be long. Inside it, tests() does not take it again."""
+        if self.fds is not None:
+            yield
+            return
+        t0 = time.monotonic()
+        with testslot.serial(polite=polite) as fds:
+            self.fds, self.waited = fds, round(time.monotonic() - t0)
+            try:
+                yield
+            finally:
+                self.fds = None
+
+    def tests(self, target, full=False, timeout=None):
+        """(passed, output, hung, child) of the unit set on target, in a scratch worktree. hung
         is None, or the node id of the test that ran when the run timed out ('' when unknown).
         child: hung is the one failed test, failed by a child process past its own timeout
         (child_timeout, tangentswarm #604). Raises NotStarted when no test could run.
-        A suite that a signal ended (tangentswarm #1013) has no result: it counts as hung."""
+        A suite that a signal ended (tangentswarm #1013) has no result: it counts as hung.
+        full: every test, also after a failure, and never an old result (hourlyci). self.suite tells
+        what ran. The wait for the serial test lock is before the run, so no timeout has it."""
+        self.suite = None
+        dig = suiteparts.digest(self.python, TEST_KNOBS)
+        tree = suiteparts.tree_of(self.live, target)
+        try:
+            if full or not self.reuse(tree, dig):
+                with self.turn():
+                    if full or not self.reuse(tree, dig):  # again: a run of this tree can end in the wait
+                        return self.run_suite(target, tree, dig, full, timeout or TEST_TIMEOUT)
+        except testslot.SlotTimeout as e:
+            raise NotStarted(str(e)) from None
+        return True, f"the tree {tree[:12]} passed before", None, False
+
+    def reuse(self, tree, dig):
+        """True when this tree passed before."""
+        known = suiteparts.passed(state_dir(), tree, dig)
+        if known:
+            self.suite = {'mode': 'reused', 'seconds': 0, 'of': known}
+        return known is not None
+
+    def run_suite(self, target, sha, dig, full, timeout):
+        """tests(), under the lock. sha: the git tree of target."""
+        from .localtests import mem_available
         tree = self.scratch / target[:12]
-        current = self.scratch / f"{target[:12]}.current"
-        report = self.scratch / f"{target[:12]}.junit.xml"
         self.drop_tree(tree)
         tree.parent.mkdir(parents=True, exist_ok=True)
         rc, out = self.git('worktree', 'add', '--detach', str(tree), target)
         if rc:
             return False, f"git worktree add failed: {out[-300:]}", None, False
+        left = []
         try:
-            current.unlink(missing_ok=True)
-            report.unlink(missing_ok=True)
+            picked = suiteparts.files(tree, full)
+            if not picked and tree.is_dir():  # pytest with no file name would run every test
+                return False, 'the tree has no test file for this run', None, False
+            groups = suiteparts.parts(picked, suiteparts.seconds(state_dir(), tree, picked), mem=mem_available())
+            begun = time.monotonic()
+            results, ran = self.run_parts(target, tree, groups, left, full, timeout)
+            times = [(s, node) for s, node, _ in ran]
+            self.suite = {'mode': 'full' if full else 'unit', 'seconds': round(time.monotonic() - begun),
+                          'waited': self.waited, 'parts': len(groups), 'files': len(picked),
+                          'all': len(suiteparts.test_files(tree)), 'tests': len(ran),
+                          'failed': [node for _, node, ok in ran if not ok], 'slowest': suiteparts.slowest(times)}
+            passed, out, hung, child = self.verdict(results)
+            try:
+                suiteparts.learn(state_dir(), times, tree)
+                if passed and sha:
+                    suiteparts.save(state_dir(), sha, dig, self.suite)
+            except OSError as e:  # no record: the next run of this tree runs the tests again
+                self.suite['record'] = f'not saved: {e}'
+            return passed, out, hung, child
+        finally:
+            self.drop_tree(tree)
+            for path in left:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def run_parts(self, target, tree, groups, left, full, timeout):
+        """Run each group of test files in its own pytest, all at the same time. The first part that
+        fails stops the others, but not in a full run. Returns ([(rc, output, hung, child)],
+        [(seconds, test, passed)]). left gets each file that the parts write."""
+        stop = threading.Event()
+
+        def part(i, group):
+            stem = self.scratch / (target[:12] if len(groups) == 1 else f"{target[:12]}.{i}")
+            current, report = Path(f"{stem}.current"), Path(f"{stem}.junit.xml")
+            left.extend((current, report))
+            for path in (current, report):
+                path.unlink(missing_ok=True)  # never the file of an earlier run
             env = dict(test_env(), PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
-            rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider',
-                                 f"--junitxml={report}"],
-                                cwd=str(tree), env=env, timeout=TEST_TIMEOUT,
-                                watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
+            rc = None
+            try:
+                rc, out = self._run([self.python, '-m', 'pytest', '-q', *([] if full else ['-x']), '-p', 'no:cacheprovider',
+                                     f"--junitxml={report}", *group], cwd=str(tree), env=env, timeout=timeout,
+                                    watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current), cancel=stop,
+                                               fds=self.fds or ()))
+            finally:
+                if rc != 0 and not full:  # also when it raised
+                    stop.set()
             if not_started(rc, out):
                 raise NotStarted(f"the test suite did not start with {self.python}: {out[-300:]}")
             hung = (current_test(current)[0] or '') if rc == 124 or rc < 0 else None
             if rc < 0:
                 out = died(rc, hung, out)
-            child = None if rc in (0, 124) or rc < 0 else child_timeout(report, tree)
-            return rc == 0, out, hung if child is None else child, child is not None
-        finally:
-            self.drop_tree(tree)
-            for path in (current, report):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            child = None if rc in (0, 124, CANCELED) or rc < 0 else child_timeout(report, tree)
+            return ((rc, out, hung if child is None else child, child is not None),
+                    suiteparts.cases(report, lambda c, n: node_id(c, n, tree)))
+        with futures.ThreadPoolExecutor(len(groups)) as pool:
+            jobs = [pool.submit(part, i, g) for i, g in enumerate(groups)]
+            try:
+                done = [j.result() for j in jobs]
+            except BaseException:  # a stop of this process too: no part stays behind
+                stop.set()
+                raise
+        return [d[0] for d in done], [c for d in done for c in d[1]]
+
+    @staticmethod
+    def verdict(results):
+        """(passed, output, hung, child) of all parts. A real failure wins over a hang: the sha is
+        then final. A stopped part says nothing about the tree."""
+        bad = [r for r in results if r[0] not in (0, CANCELED)]
+        if not bad:
+            return all(r[0] == 0 for r in results), results[-1][1], None, False
+        rc, out, hung, child = min(bad, key=lambda r: r[2] is not None)
+        return False, out, hung, child
 
     def drop_tree(self, tree):
         self.git('worktree', 'remove', '--force', str(tree))
@@ -569,6 +682,7 @@ class Deploy:
             self.report(f"tangentswarm deploy of {target[:8]} not done: {row['detail']}")
             return
         ok, out, hung, child = self.tests(target)
+        row['suite'] = self.suite
         row['tests'] = 'pass' if ok else 'timeout' if hung is not None else 'fail'
         if hung is not None:
             # tangentswarm #470: a hang is not a test failure: name the test, and let the next
@@ -595,6 +709,9 @@ class Deploy:
             self.report(f"tangentswarm main {target[:8]} failed its tests: not deployed, the services stay on "
                         f"{prev[:8]}. {out[-600:]}")
             return
+        now = self.rev('HEAD')  # again: the wait for the test lock can take hours
+        if now != prev:
+            raise RuntimeError(f"the live checkout moved from {prev[:8]} to {now} during the tests: not touched")
         rc, out = self.git('checkout', '--quiet', '--detach', target)
         if rc:
             raise RuntimeError(f"git checkout {target[:8]} failed: {out[-300:]}")
@@ -706,13 +823,18 @@ def main(argv=None):
     ap.add_argument('--sha')
     ap.add_argument('--pr', type=int)
     ap.add_argument('-n', type=int, default=20)
+    ap.add_argument('--slow', action='store_true', help='log: also the slowest tests of each run')
     a = ap.parse_args(argv)
     if a.cmd == 'log':
         for r in read_log()[-a.n:]:
             web = r.get('web') or {}
             web = f" web={web.get('result')}@{(web.get('served') or '-')[:8]}" if web else ''
-            print(f"{r.get('at')} {(r.get('sha') or '')[:8]} tests={r.get('tests') or '-'} "
+            suite = r.get('suite') or {}
+            ran = f" ({suiteparts.line(suite)})" if suite else ''
+            print(f"{r.get('at')} {(r.get('sha') or '')[:8]} tests={r.get('tests') or '-'}{ran} "
                   f"unit_check={r.get('unit_check') or '-'}{web} {r.get('result')}: {(r.get('detail') or '')[:160]}")
+            for s, test in (suite.get('slowest') or (suite.get('of') or {}).get('slowest') or ()) if a.slow else ():
+                print(f"    {s:8.2f}s {test}")
         return 0
     if not a.sha:
         ap.error('--sha is needed')

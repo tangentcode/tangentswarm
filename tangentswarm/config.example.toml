@@ -253,6 +253,14 @@ parallel_mem_floor = "3G"
 nightly_minutes = 120
 dictation_minutes = 75
 
+[hourly_tests]
+# tangentswarm #1026: the hourly run of every test of the swarm's own main (tangentswarm.hourlyci).
+# report_issue: the number of the issue in the swarm's repo that gets one comment for each run.
+# 0: no comment. The commit status, the ticket of a red run and the POST to the owner bot do not need it.
+report_issue = 0
+# status_context: the name of the commit status of each run.
+status_context = "swarm/hourly-full-ci"
+
 [deploy_on_merge]
 # tangentswarm #689: optional. After a merge into its branch (default main), swarm-webhook starts
 # the repo's systemd unit with --no-block, and swarm-promoted's reconcile pass catches a missed
@@ -314,7 +322,7 @@ flow = "swarm"
 # The worker windows are <code>-<PR>-<slug> (default code: the repo name).
 window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" = "meth", "tangentcode/minbot" = "minbot" }
 # The test command in the worker brief: one string, or one per repo.
-checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass", "tangentcode/minbot" = "python -m unittest discover -s tests (see its README); it must pass" }
+checks = { "tangentcode/tangentswarm" = "only the test files that you add or change: ~/.venvs/swarm-tmux/bin/python -m pytest tests/test_x.py", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass", "tangentcode/minbot" = "python -m unittest discover -s tests (see its README); it must pass" }
 # base = "main"                     # the base branch: one string, or one per repo
 # protected (tangentswarm #563): the branch names that are never a PR head (the handoff refuses
 # them) and never a worker branch: one list for every repo, or one list per repo. Default:

@@ -723,6 +723,93 @@ def acquire(cache, slots, reserve=0):
     return keep
 
 
+# -- the serial lock (tangentswarm #1025) ----------------------------------------------------
+# One test suite at a time on the host. ~/bin/test-slot and the hourly run of the platform use the
+# same files: first serial.lock, then each slot-N.lock. The file SERIAL_OFF turns it off.
+SERIAL_OFF = ".config/test-slot-serial.off"
+SERIAL_WAIT = 14400  # TEST_SLOT_SERIAL_WAIT: the most seconds to wait for it
+
+
+class SlotTimeout(RuntimeError):
+    """The serial lock was not free in time. No test ran."""
+
+
+def serial_on():
+    return not (Path.home() / SERIAL_OFF).exists()
+
+
+def _try_lock(path):
+    f = open(path, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
+def _unlock(held):
+    while held:
+        f = held.pop()
+        try:
+            fcntl.flock(f, fcntl.LOCK_UN)  # also for a child that still has the file open
+        finally:
+            f.close()
+
+
+@contextlib.contextmanager
+def serial(polite=False, limit=None, poll=0.1, clock=time.monotonic, sleep=time.sleep):
+    """Hold the serial lock and every slot lock for a whole suite run. Yields the file numbers, for
+    pass_fds: the locks stay when this process dies and its suite still runs. Yields () when the
+    serial mode is off, also when it goes off during the wait. polite: a Merging run that waits for
+    a slot goes first. Raises SlotTimeout after limit seconds."""
+    cache = slot_dir()
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    limit = float(os.environ.get("TEST_SLOT_SERIAL_WAIT", SERIAL_WAIT)) if limit is None else limit
+    first, slots, marker = [], [], None
+    path = cache / f"waiter-{os.getpid()}-{uuid.uuid4().hex}.want"
+    t0 = clock()
+    try:
+        while serial_on():
+            if not first and not (polite and live_holds(cache)):
+                got = _try_lock(cache / "serial.lock")
+                first += [got] if got else []
+            if first:
+                names = {cache / "slot-0.lock", *(p for p in cache.glob("slot-*.lock") if p.stem[5:].isdigit())}
+                for p in sorted(names):
+                    got = _try_lock(p)
+                    if got is None:
+                        _unlock(slots)  # a job from before the serial mode: wait for its end
+                        break
+                    slots.append(got)
+                if slots:
+                    break
+            if clock() - t0 >= limit:
+                raise SlotTimeout(f"the serial test lock was not free after {limit:g} s: no test ran")
+            if marker is None:  # the hourly run of the platform gives its turn to a waiter with this file
+                marker = open(path, "w")
+                fcntl.flock(marker, fcntl.LOCK_EX)
+                marker.write(json.dumps({"pid": os.getpid(), "started": time.time()}))
+                marker.flush()
+            sleep(poll)
+        else:
+            _unlock(first)
+        if marker is not None:
+            path.unlink(missing_ok=True)
+            marker.close()
+            marker = None
+        yield tuple(f.fileno() for f in first + slots)
+    finally:
+        if marker is not None:
+            path.unlink(missing_ok=True)
+            marker.close()
+        _unlock(slots)
+        _unlock(first)
+
+
 def report_wait(cache, waited, yielded, out=None):
     """Log who holds the slots and which priority holds this caller yields to (#738)."""
     now = time.time()

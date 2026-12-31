@@ -313,6 +313,7 @@ def snapshot(session, screens=None):
         'merge_queue': merge_queue(rows),
         'launcher': launchstatus.status(),   # #904: the start headroom and the held launches
         'full_ci': fullci.status(),          # #918: the last hourly full CI run of main
+        'swarm_ci': fullci.own(),            # #1026: the same for tangentswarm itself
     }
 
 

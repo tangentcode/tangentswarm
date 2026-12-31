@@ -24,6 +24,12 @@ describe('fullCiIndicator', () => {
     expect(fullCiIndicator(run())!.text).toBe('full CI: pass fd4117c2 Dec 28, 9:19 PM PT')
   })
 
+  it('has its own label for the tests of the swarm', () => {
+    const s = fullCiIndicator(run({repo: 'acme/swarm'}), 'swarm tests')!
+    expect(s.text).toBe('swarm tests: pass fd4117c2 Dec 29, 12:19 AM ET')
+    expect(s.title).toContain('acme/swarm')
+  })
+
   it('names the red suites, a timeout too', () => {
     const s = fullCiIndicator(run({status: 'fail', suites: [{name: 'vitest', status: 'pass'},
       {name: 'svc/rs', status: 'fail'}, {name: 'mna', status: 'timeout'}]}))!
@@ -72,6 +78,15 @@ describe('the page', () => {
     app.innerHTML = SHELL_HTML
     expect(app.querySelector('header + #status-line #full-ci')!.getAttribute('aria-controls')).toBe('full-ci-detail')
     expect((app.querySelector('header ~ #full-ci-detail') as HTMLElement).hidden).toBe(true)
+  })
+
+  it('has the same two parts for the tests of the swarm', () => {
+    const app = document.createElement('div')
+    app.innerHTML = SHELL_HTML
+    const b = app.querySelector('#status-line #swarm-ci') as HTMLElement
+    expect(b.hidden && b.getAttribute('aria-controls')).toBe('swarm-ci-detail')
+    expect((app.querySelector('header ~ #swarm-ci-detail') as HTMLElement).hidden).toBe(true)
+    expect(src('./main.ts')).toContain("{ id: 'swarm-ci', key: 'swarm_ci', label: 'swarm tests' }")
   })
 
   it('is painted on each snapshot and on a change of the time zone', () => {
