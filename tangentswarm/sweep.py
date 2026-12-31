@@ -151,7 +151,8 @@ def read_cards(gql, b, org=None):
             repo = (c.get('repository') or {}).get('nameWithOwner')
             if c.get('__typename') != 'PullRequest' or c.get('state') != 'OPEN' or repo not in b.repos:
                 continue
-            if tracking.alone(b, boards.route_fields(c)['review_labels']):
+            # this query has no page marks: a card with no label here is read again (Codex on PR #1034)
+            if tracking.seen_alone(gql, b, repo, c['number'], boards.route_fields(c)['review_labels'], False):
                 continue
             closing = [i for i in (c.get('closingIssuesReferences') or {}).get('nodes') or []
                        if (i.get('repository') or {}).get('nameWithOwner') == repo]

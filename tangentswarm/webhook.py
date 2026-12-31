@@ -1178,7 +1178,7 @@ ISSUE_ASKED_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$
 
 
 TRIAGE_ISSUE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  issue(number:$n){state title body author{login} issueType{name} labels(first:50){nodes{name}}}}}"""
+  issue(number:$n){state title body author{login} issueType{name} labels(first:100){nodes{name}}}}}"""
 # tangentswarm #616; #649: title, body, author and issue type for the intake rules (intake.classify)
 
 
@@ -1383,6 +1383,9 @@ class Executor:
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
+        if self.gated and tracking.read_alone(self.g['gql'], self.board_, repo or self.repo, n):
+            self.note(f"{name} not moved to {col}: {tracking.why(self.board_, repo or self.repo, n)}")
+            return False
         try:
             board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
                             sleep=self.gh_sleep if retry else None, expect=expect, frm=frm)
@@ -1692,6 +1695,8 @@ class Executor:
     SYNC_KINDS = ('skip', 'card', 'issue_closed', 'done_labels', 'merged', 'closed', 'closed_issue', 'cascade',
                   'fill', 'cleanup', 'deploy', 'repo_deploy')
 
+    gated = False  # the action that runs now needs the opt-in: move() reads the label again
+
     def alone(self, a):
         """Why action a does not run, or '': its card is on a tracking-only board and is not opted
         in (tracking.py). An action that names no card (a run on main) does not run there either.
@@ -1718,6 +1723,7 @@ class Executor:
             return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit or tooling error)")
         from . import harmless, proc
         try:
+            self.gated = a.kind not in self.SYNC_KINDS
             alone = self.alone(a)
             if alone:
                 return self.note(f"{a.kind} #{a.pr}: {alone}")

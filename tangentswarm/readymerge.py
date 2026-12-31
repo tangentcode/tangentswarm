@@ -363,14 +363,22 @@ class ReadyMerge:
         return pr
 
     # -- the steps --------------------------------------------------------------------------
+    def opted_out(self):
+        """Why the swarm leaves this PR alone now (a tracking-only board, tangentswarm #1017), or None.
+        Its labels are read now: before the first step and right before each action."""
+        from . import tracking
+        if not tracking.read_alone(self.gql, self.b, self.repo, self.n):
+            return None
+        self.wait = self.gone = True
+        return tracking.why(self.b, self.repo, self.n)
+
     def run(self):
         self.b = board.for_repo(self.repo)
         if self.b is None:
             return self.result('refused', f"{self.repo} is not on a swarm board")
-        from . import tracking
-        if tracking.read_alone(self.gql, self.b, self.repo, self.n):  # tangentswarm #1017
-            self.wait = self.gone = True
-            return self.result('refused', tracking.why(self.b, self.repo, self.n))
+        out = self.opted_out()
+        if out:
+            return self.result('refused', out)
         item, col = self.ex.card_direct(self.n)
         if col != board.READY:
             self.wait = self.gone = True  # it left Ready: nothing to judge here
@@ -416,6 +424,9 @@ class ReadyMerge:
         why = self.recheck_passed(staged_at)  # Codex on PR #448: a fresh read right before the resolve
         if why:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
+        out = self.opted_out()  # Codex on PR #1034: the checks took time (UNKNOWN is read again)
+        if out:
+            return self.result('refused', out)
         self.resolve_passed()
         from . import mergesuite
         with mergesuite.merging(self.repo, self.n, staged_at) as moved:  # tangentswarm #977: until main has it
@@ -426,6 +437,9 @@ class ReadyMerge:
             if why:
                 return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: not merged; "
                                               "the next sweep reads it again")
+            out = self.opted_out()  # on every repo, right before the merge
+            if out:
+                return self.result('refused', out)
             try:
                 self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
             except Exception as e:
@@ -739,6 +753,9 @@ class ReadyMerge:
         takes a tangentstorm comment for Michal's words and relays it as a request."""
         if self.dry:
             return self.result('dry', f"would send {self.repo}#{self.n} back to In Progress: {why}")
+        out = self.opted_out()
+        if out:
+            return self.result('refused', out)
         body = f"Sent back from Ready: {why}" + (f"\n\n{detail}" if detail else '')
         if bot:
             from .advance import MINBOT
@@ -852,6 +869,9 @@ class ReadyMerge:
             self.wait = self.gone = True
             return item, None, (f"{self.repo}#{self.n} is in {col or 'no column'} now, not in Ready ({when}): "
                                 "no send-back")
+        out = self.opted_out()  # before the relay, and again before the move
+        if out:
+            return item, None, out
         pr = self.read(threads=False)
         if pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != staged_at:
             return item, None, (f"{self.repo}#{self.n} changed {when} ({(pr.get('state') or '?').lower()} at "

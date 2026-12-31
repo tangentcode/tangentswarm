@@ -10,6 +10,7 @@ Classes checked (AGENTS.md): 1 (the label is removed between the pull and the la
 read and the move of the column sweep), 3 and 6 (a failed label read launches nothing, and a refused
 launch drops its held record), 4 (the same number in a tracking-only repo and in a normal repo) and
 5 (a label event for an issue that is closed)."""
+import contextlib
 import json
 import os
 import subprocess
@@ -297,6 +298,214 @@ def test_the_ready_merge_refuses_a_pr_that_is_not_opted_in(vid):
                               ex=object(), sleep=lambda s: None)
     res = m.run()
     assert res['state'] == 'refused' and 'tracking-only' in json.dumps(res)
+
+
+# -- Codex on PR #1034, P1: the label is read again right before each action --------------------
+
+MERGE_HEAD = 's' * 40
+
+
+class OptOut(Labels):
+    """The label of (VID, 7) is there for the first `after` reads, then a person removes it."""
+
+    def __init__(self, after):
+        super().__init__({(VID, 7): ON})
+        self.after = after
+
+    def __call__(self, q, **v):
+        if len(self.reads) >= self.after:
+            self.own[(VID, 7)] = OFF
+        return super().__call__(q, **v)
+
+
+def ready_merge(labels, reads, monkeypatch):
+    """test_readymerge.make on the vid repo, with the label reads answered by labels."""
+    import test_readymerge as RM
+    from tangentswarm import mergesuite
+    m = RM.make(reads, repo=VID, head=MERGE_HEAD)
+    real = m.gql
+    m.gql = lambda q, **v: labels(q, **v) if q == tracking.CARD_Q else real(q, **v)
+    m.plain = False
+    readymerge.note_staged(VID, 7, MERGE_HEAD, board.READY)
+    monkeypatch.setattr(mergesuite, 'problem', lambda *a, **k: (None, None, None))
+    return m
+
+
+def merges(m):
+    return [c for c in m.calls if c[:3] == ['gh', 'pr', 'merge']]
+
+
+def vid_pr(**kw):
+    import test_readymerge as RM
+    return RM.pr(repo=VID, **kw)
+
+
+def test_the_ready_merge_merges_an_opted_in_pr(vid, monkeypatch):
+    m = ready_merge(Labels({(VID, 7): ON}), [vid_pr()], monkeypatch)
+    assert m.run()['state'] == 'merged' and len(merges(m)) == 1
+
+
+@pytest.mark.parametrize('after', [1, 2])
+def test_a_label_removed_while_the_ready_merge_waits_stops_the_merge(vid, monkeypatch, after):
+    """The scenario of the finding: mergeable is UNKNOWN, the merge waits, and the label goes away."""
+    labels = OptOut(after)
+    m = ready_merge(labels, [vid_pr(mergeable='UNKNOWN'), vid_pr()], monkeypatch)
+    res = m.run()
+    assert res['state'] == 'refused' and 'tracking-only' in json.dumps(res) and merges(m) == []
+    assert len(labels.reads) == after + 1
+
+
+def test_a_label_removed_before_a_send_back_stops_the_comment_and_the_move(vid, monkeypatch):
+    m = ready_merge(Labels({(VID, 7): OFF}), [vid_pr()], monkeypatch)
+    m.b = vid
+    assert m.send_back('I7', 'a reason')['state'] == 'refused'
+    assert m.calls == [] and m.ex.moves == []
+
+
+def test_a_label_removed_during_the_conflict_relay_stops_the_move(vid, monkeypatch):
+    """conflict_now runs before the relay and again before the move."""
+    m = ready_merge(OptOut(1), [vid_pr(mergeable='CONFLICTING')], monkeypatch)
+    m.b = vid
+    assert m.conflict_now('I7', MERGE_HEAD, 'before the send-back')[1] is not None
+    item, pr, why = m.conflict_now('I7', MERGE_HEAD, 'during the relay')
+    assert pr is None and 'tracking-only' in why
+
+
+@pytest.mark.parametrize('after, merged', [(1, False), (99, True)])
+@pytest.mark.parametrize('suite', [True, False])
+def test_the_done_merge_reads_the_label_again_on_every_repo(vid, monkeypatch, suite, after, merged):
+    """Codex: the second read ran only where mergesuite.applies(repo) is true."""
+    from tangentswarm import mergesuite
+    pr = {'state': 'OPEN', 'headRefOid': HEAD, 'baseRefName': 'main'}
+    monkeypatch.setattr(mergesuite, 'applies', lambda repo: suite)
+    monkeypatch.setattr(mergesuite, 'problem', lambda *a, **k: (None, None, None))
+    monkeypatch.setattr(p6merge.P6Merge, 'verify', lambda self: (pr, []))
+    monkeypatch.setattr(p6merge.P6Merge, 'confirm_merged', lambda self: None)
+    monkeypatch.setattr(p6merge.P6Merge, 'after_merge', lambda self, pr: None)
+    monkeypatch.setattr(mergesuite, 'merging', lambda *a: contextlib.nullcontext())  # the wait for main
+    ran = []
+    m = p6merge.P6Merge(VID, 7, HEAD, 'done', gql=OptOut(after), sh=lambda a: ran.append(a) or '')
+    m.tell = lambda *a, **k: pytest.fail('a wake of the bot')
+    r = m.run()
+    assert r['merged'] is merged and len(ran) == (1 if merged else 0)
+
+
+def test_the_fresh_card_read_before_an_action_has_no_card_for_an_opted_out_pr(vid):
+    """board.pr_card: the last read of the idle sweep, the parking, the hold and the Ready move."""
+    labels = Labels({(VID, 7): ON})
+
+    def gql(q, **v):
+        if q == tracking.CARD_Q:
+            return labels(q, **v)
+        return {'repository': {'pullRequest': {'state': 'OPEN', 'isDraft': False, 'headRefOid': HEAD, 'projectItems': {
+            'nodes': [{'id': 'I7', 'project': {'id': vid.id}, 'fieldValueByName': {
+                'name': board.READY, 'optionId': vid.option[board.READY]}}]}}}}
+    assert board.pr_card(gql, VID, 7)['item'] == 'I7'
+    labels.own[(VID, 7)] = OFF
+    assert board.pr_card(gql, VID, 7) is None
+
+
+def test_a_label_removed_during_the_wait_for_a_slot_makes_no_branch_and_no_pr(tmp_path, vid):
+    w = VidWorld(tmp_path, labels=ON)
+
+    def admit():
+        w.labels = []
+        return True, 'room'
+    launcher = w.launcher()
+    launcher._admit = admit
+    with pytest.raises(tracking.TrackingOnly):
+        launcher.run()
+    assert w.writes() == [] and w.starts == []
+
+
+def test_a_label_removed_during_a_webhook_action_stops_its_move(vid, monkeypatch):
+    moved = []
+    monkeypatch.setattr(board, 'move_card', lambda *a, **k: moved.append(k['n']))
+    labels = Labels({(VID, 7): ON})
+    ex = W.Executor(g={'gql': labels}, sh=lambda a: '')
+
+    def handler(self, a):
+        self.move(7, 'I7', board.READY)
+        labels.own[(VID, 7)] = OFF
+        self.move(7, 'I7', board.READY)
+    monkeypatch.setattr(W.Executor, 'do_ready', handler)
+    ex.run(W.Action('ready', 7, 'test', dict(repo=VID)))
+    assert ex.errors == [] and moved == [7]
+    monkeypatch.setattr(W.Executor, 'do_issue_closed', lambda self, a: self.move(7, 'I7', board.DONE))
+    ex.run(W.Action('issue_closed', 7, 'test', dict(repo=VID)))  # the board sync needs no label
+    assert moved == [7, 7]
+
+
+def test_a_kept_wake_of_an_opted_out_card_moves_and_resumes_nothing(vid, monkeypatch):
+    it = {'__typename': 'PullRequest', 'state': 'OPEN', 'labels': names(OFF), 'headRefOid': HEAD}
+    monkeypatch.setattr(blocked, 'read_item', lambda *a: it)
+    note = blocked.next_step(VID, 7, [], HEAD, 'k', gql=Labels({(VID, 7): OFF}), move=lambda *a: pytest.fail('a move'),
+                             resume=lambda *a: pytest.fail('a resume'), owner=lambda *a: pytest.fail('a wake'))
+    assert 'tracking-only' in note
+
+
+@pytest.mark.parametrize('labels, want', [(Labels({(VID, 7): OFF}), 'drop:'), (Labels({(VID, 7): ON}), None),
+                                          (Labels(fail=True), 'wait:')])
+def test_a_held_relay_goes_only_to_the_worker_of_an_opted_in_card(vid, labels, want):
+    from tangentswarm import parking
+    got = parking.pr_gate(VID, 7, state_fn=lambda r, n: 'OPEN', col_fn=lambda r, n: board.IN_PROGRESS, gql=labels)
+    assert (got or '').startswith(want) if want else got is None
+
+
+# -- Codex on PR #1034, P2: a label list that was cut does not decide ---------------------------
+
+def cut(conn):
+    return dict(conn, pageInfo={'hasNextPage': True, 'endCursor': 'c1'})
+
+
+def cut_card(vid, where):
+    x = pr_card(7, board.READY, vid, closes=[('bug',)])
+    refs = x['content']['closingIssuesReferences']
+    if where == 'labels of the issue':
+        refs['nodes'][0]['labels'] = cut(refs['nodes'][0]['labels'])
+    elif where == 'closing issues':
+        x['content']['closingIssuesReferences'] = cut(refs)
+    else:
+        x['content']['labels'] = cut(x['content']['labels'])
+    return x
+
+
+@pytest.mark.parametrize('labels, seen', [(ON, True), (OFF, False)])
+@pytest.mark.parametrize('where', ['labels of the issue', 'closing issues', 'labels of the PR'])
+def test_a_cut_label_list_is_read_again_before_the_pr_is_hidden(vid, where, labels, seen):
+    x, fresh = cut_card(vid, where), Labels({(VID, 7): OFF}, {(VID, 7): [labels]})
+
+    def gql(q, **v):
+        if q == tracking.CARD_Q:
+            return fresh(q, **v)
+        return {'node': x, 'organization': {'projectV2': {'items': {'nodes': [x], 'pageInfo': {'hasNextPage': False}}}}}
+    assert bool(boards.snapshot(gql, vid, max_age=0).get(board.READY)) is seen
+    assert (boards.item_card(gql, vid, 'I7') != (None, None)) is seen
+    assert bool([c for c in sweep.read_cards(gql, vid)]) is seen
+
+
+def test_a_failed_read_of_a_cut_list_is_no_answer(vid):
+    x = cut_card(vid, 'closing issues')
+
+    def gql(q, **v):
+        if q == tracking.CARD_Q:
+            raise RuntimeError('GitHub is down')
+        return {'node': x}
+    with pytest.raises(RuntimeError, match='GitHub is down'):
+        boards.item_card(gql, vid, 'I7')
+
+
+@pytest.mark.parametrize('last, alone', [(ON, False), (OFF, True)])
+def test_a_pr_with_more_closing_issues_than_a_page_is_read_to_the_end(vid, last, alone):
+    def gql(q, **v):
+        refs = {'nodes': [{'number': 1, 'repository': {'nameWithOwner': VID}, 'labels': names(OFF)}]}
+        if q == tracking.CARD_Q:
+            return {'repository': {'issueOrPullRequest': {'labels': names(OFF), 'closingIssuesReferences': cut(refs)}}}
+        assert q == boards.ROUTE_Q
+        if v.get('c'):
+            refs = {'nodes': [{'number': 2, 'repository': {'nameWithOwner': VID}, 'labels': names(last)}]}
+        return {'repository': {'pullRequest': {'labels': names(OFF), 'closingIssuesReferences': refs if v.get('c') else cut(refs)}}}
+    assert tracking.read_alone(gql, vid, VID, 7) is alone
 
 
 # -- the checks that report a card ------------------------------------------------------------

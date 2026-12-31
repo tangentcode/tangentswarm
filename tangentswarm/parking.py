@@ -483,7 +483,7 @@ def tell_coordinator(repo, n, key, reason, head_fn=None, tell=None):
     return True, (f"{bot['name']} was told" if tslaunch._delivered(sent) else f"kept for {bot['name']} ({sent})")
 
 
-def pr_gate(repo, n, state_fn=None, col_fn=None):
+def pr_gate(repo, n, state_fn=None, col_fn=None, gql=None):
     """Codex on PR #392: why a kept relay or wake of PR repo#n must not go in now, or None.
     The guard of webhook.Executor.back_to_work, read again just before the wake and the send
     (AGENTS.md class 1): a merged or closed PR, or a card in Done, Canceled or Blocked, is
@@ -509,6 +509,15 @@ def pr_gate(repo, n, state_fn=None, col_fn=None):
         return "wait: the PR state could not be read"
     if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.BLOCKED):
         return f"drop: the PR is {state.lower()} and its card is in {col}"
+    try:  # tangentswarm #1017: a card that was opted out since the wake was kept
+        from . import tracking
+        b = board.for_repo(repo)
+        if getattr(b, 'tracking_only', False):
+            from .advance import hr_gate
+            if tracking.read_alone(gql or hr_gate()['gql'], b, repo, n):
+                return f"drop: {tracking.why(b, repo, n)}"
+    except Exception as e:
+        return f"wait: the labels could not be read ({type(e).__name__}: {str(e)[:120]})"
     return None
 
 

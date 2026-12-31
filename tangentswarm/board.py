@@ -1231,12 +1231,17 @@ def pr_card(gql, repo, n, b=None):
     {state, draft, head, item, col} with the card on board b (default: the repo's board), or
     None when the PR is not found. It reads the PR's own projectItems, never the cache. When
     the repo's owner is not the board's, GitHub can leave the card out of them (tangentswarm
-    #544, #851): the card is then read from the project's own items (boards.content_item)."""
+    #544, #851): the card is then read from the project's own items (boards.content_item).
+    Also None for a PR of a tracking-only board that is not opted in now (tangentswarm #1017): each
+    caller then does nothing."""
     b = b or for_repo(repo) or DEFAULT
     owner, name = repo.split('/')
     d = gql(PR_CARD_Q, owner=owner, name=name, n=int(n))
     pr = ((d or {}).get('repository') or {}).get('pullRequest')
     if not pr:
+        return None
+    from . import tracking
+    if tracking.read_alone(gql, b, repo, n):
         return None
     item, col = None, None
     for it in (pr.get('projectItems') or {}).get('nodes') or []:

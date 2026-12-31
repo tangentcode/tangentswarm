@@ -89,7 +89,7 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
          'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}}}')
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
-  ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
+  ...on Issue{state labels(first:100){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
    closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner} %s}}}
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title state repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
@@ -293,12 +293,13 @@ def search_all(gql, query, q, pages=None):
     raise RuntimeError(f"the search has more than {pages} pages ({len(out)} items read): not all items are read")
 
 
-def _alone(item, repo, n):
+def _alone(gql, item, repo, n):
     """Why the swarm leaves the item (a read_item answer) alone, or '' (a card of a tracking-only
     board that is not opted in, tangentswarm #1017)."""
     from . import board, tracking
     b = board.for_repo(repo)
-    return tracking.why(b, repo, n) if tracking.alone(b, tracking.labels_of(item)) else ''
+    # ITEM_Q can cut the labels or the closing issues: no label there is read again (Codex on PR #1034)
+    return tracking.why(b, repo, n) if tracking.seen_alone(gql, b, repo, n, tracking.labels_of(item), False) else ''
 
 
 def read_item(gql, repo, n):
@@ -499,8 +500,9 @@ def _check(repo, n, gql, sh, wake, dry):
         return _res('error', f"{what} could not be read")
     if item.get('state') != 'OPEN':
         return _res('no-hold', f"{what} is {(item.get('state') or '?').lower()}")
-    if _alone(item, repo, n):
-        return _res('no-hold', _alone(item, repo, n))
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('no-hold', alone)
     labeled = is_blocked(_names(item))
     said, at, lifted = hold_state(_comments(item))
     if not labeled:
@@ -734,6 +736,9 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
     item = read_item(gql, repo, n)
     if not item or item.get('state') != 'OPEN':
         return f"{repo}#{n} is {((item or {}).get('state') or 'gone').lower()}: no next step"
+    alone = _alone(gql, item, repo, n)  # tangentswarm #1017: a wake that was kept, and the card was opted out since
+    if alone:
+        return alone
     kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
     card, col = card_now(gql, item, repo, n)
     if key.startswith(UNHELD_KEY) and (col not in (board.BLOCKED, board.IN_PROGRESS) or is_blocked(_names(item))):
@@ -1089,8 +1094,9 @@ def _follow_pr(repo, n, gql, sh, move):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
-    if _alone(item, repo, n):
-        return _res('skip', _alone(item, repo, n))
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('skip', alone)
     issues = _held_issues(item, repo)
     if not issues:
         return _res('skip', f"{what}: no issue it closes has the {LABEL} label now")
@@ -1164,8 +1170,9 @@ def _unfollow_pr(repo, n, gql, sh, wake):
     item = read_item(gql, repo, n)
     if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
         return _res('skip', f"{what} is not an open PR")
-    if _alone(item, repo, n):
-        return _res('skip', _alone(item, repo, n))
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('skip', alone)
     at, lifted = follow_state(_comments(item))
     if not is_blocked(_names(item)) or at is None:
         return _res('skip', f"{what} has no follow hold")
@@ -1594,8 +1601,9 @@ def _hold_backlog(repo, n, gql, sh, wake, move):
     item, card = sits()
     if not card:
         return left
-    if _alone(item, repo, n):
-        return _res('skip', _alone(item, repo, n))
+    alone = _alone(gql, item, repo, n)
+    if alone:
+        return _res('skip', alone)
     why = _backlog_why(gql, sh, repo, n, item)
     if not why:
         return _res('skip', f"{what} has no {LABEL} label and no open blocker: it stays in {board.BACKLOG}")

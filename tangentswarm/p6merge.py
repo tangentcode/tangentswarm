@@ -527,9 +527,10 @@ class P6Merge:
                         # Codex on PR #980: the lock and the read of main took time, so every
                         # blocker is read again: a new `blocked` label or thread moves no sha
                         pr, late = self.verify()
-                        late = late + [x for x in [self.alone()] if x]
                         if self.merged_here(pr):  # the Ready sweep merged it while this run waited
                             moved, late = None, []
+                    if not moved and not late and not self.merged_here(pr):
+                        late = [x for x in [self.alone()] if x]  # Codex on PR #1034: on every repo
                     if not moved and not late and not self.merged_here(pr):
                         try:
                             self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge',
@@ -580,7 +581,10 @@ class P6Merge:
         classifier denies it). Only a thread GitHub then shows resolved counts. Returns how many
         were resolved; a failure is a note, never fatal."""
         done = 0
-        for tid, fix in addressed_threads(pr, self.head):
+        threads = addressed_threads(pr, self.head)
+        if threads and self.alone():  # tangentswarm #1017: opted out while the PR was read
+            return 0
+        for tid, fix in threads:
             try:
                 r = self.gql(RESOLVE_Q, id=tid)
             except Exception as e:
@@ -826,6 +830,12 @@ class P6Merge:
         """No merge: one exception to MethBot (once per PR and head) and an events row."""
         from . import eventdb
         text = '; '.join(why)
+        try:
+            alone = self.trigger != 'merged' and self.alone()
+        except Exception:
+            alone = ''  # not known: the exception goes out, as on any board
+        if alone:  # tangentswarm #1017: opted out meanwhile: a card that nobody asked about wakes nobody
+            return {'merged': False, 'pr': self.n, 'repo': self.repo, 'head': self.head, 'why': alone}
         sent = self.tell('exception', self.repo, self.n, head=self.head,
                          reason=f"{self.repo}#{self.n} was not merged at {self.head[:8]} ({self.trigger}): {text}")
         eventdb.log_event('p6-merge', source='p6merge', action='refused', pr=self.n, repo=self.repo,
@@ -1352,7 +1362,7 @@ ISSUE_FIELDS = """ updatedAt isArchived
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}
   content{__typename ...on Issue{number state title updatedAt body subIssuesSummary{total} repository{nameWithOwner}
-   milestone{title dueOn} labels(first:15){nodes{name}}}}"""
+   milestone{title dueOn} labels(first:100){nodes{name}}}}"""
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:issue is:open"){pageInfo{hasNextPage endCursor} nodes{id
 %s}}}}}""" % ISSUE_FIELDS

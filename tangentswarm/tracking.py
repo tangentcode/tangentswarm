@@ -18,6 +18,10 @@ already is not stopped.
 What still runs for each card: the board sync (a new issue gets its card in Triage, a closed issue
 goes to Done or Canceled) and the status page.
 
+A label can go away while a run waits. So a run that takes time reads it again right before it acts
+(a merge, a card move, a start, a relay). A list of labels that was cut never decides that a card is
+not opted in (seen_alone). Codex on PR #1034.
+
 A failed read raises: the caller does nothing, and its next pass tries again. A board without the
 flag costs no read.
 """
@@ -49,7 +53,7 @@ def alone(b, labels):
 _FIELDS = """__typename
  ...on Issue{number repository{nameWithOwner} labels(first:100){nodes{name}}}
  ...on PullRequest{number repository{nameWithOwner} labels(first:100){nodes{name}}
-  closingIssuesReferences(first:20){nodes{labels(first:100){nodes{name}}}}}"""
+  closingIssuesReferences(first:20){pageInfo{hasNextPage} nodes{labels(first:100){nodes{name}}}}}"""
 CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){%s}}}""" % _FIELDS
 NODE_Q = 'query($id:ID!){node(id:$id){%s}}' % _FIELDS
@@ -61,6 +65,25 @@ def labels_of(node):
     return [x for c in [node, *refs] for x in _names(c)]
 
 
+def _node_alone(gql, b, node, repo=None, n=None):
+    """alone() of a node that _FIELDS read. A PR with more closing issues than one page holds is
+    read again, every page, before it counts as not opted in (Codex on PR #1034)."""
+    if not alone(b, labels_of(node)):
+        return False
+    refs = (node or {}).get('closingIssuesReferences') or {}
+    if not (refs.get('pageInfo') or {}).get('hasNextPage'):
+        return True
+    from . import boards
+    repo = repo or (node.get('repository') or {}).get('nameWithOwner')
+    return alone(b, boards.read_review_labels(gql, repo, n or node['number']))
+
+
+def seen_alone(gql, b, repo, n, labels, complete):
+    """alone() of a card whose labels came with another read. A read that did not hold every label
+    (complete False) can only show that the card is opted in: else its labels are read now."""
+    return alone(b, labels) and (bool(complete) or read_alone(gql, b, repo, n))
+
+
 def read_alone(gql, b, repo, n):
     """alone() of issue or PR repo#n on board b, with its labels read now. An item that is not
     found is left alone. No read on a board without the flag."""
@@ -68,14 +91,14 @@ def read_alone(gql, b, repo, n):
         return False
     owner, name = repo.split('/', 1)
     d = gql(CARD_Q, owner=owner, name=name, n=int(n))
-    return alone(b, labels_of(((d or {}).get('repository') or {}).get('issueOrPullRequest')))
+    return _node_alone(gql, b, ((d or {}).get('repository') or {}).get('issueOrPullRequest'), repo, n)
 
 
 def node_alone(gql, b, node):
     """read_alone() of the issue or PR with this node id."""
     if not getattr(b, 'tracking_only', False):
         return False
-    return alone(b, labels_of((gql(NODE_Q, id=node) or {}).get('node')))
+    return _node_alone(gql, b, (gql(NODE_Q, id=node) or {}).get('node'))
 
 
 def why(b, repo, n):

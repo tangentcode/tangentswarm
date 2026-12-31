@@ -270,6 +270,9 @@ def _settle(gql, repo, n, item, b, move, launching, closed, dry):
             return f'{name}: Project {b.number} has no {to} column: left alone', None
         if dry:
             return f'would move {name} Active -> {to}: {because}', None
+        if tracking.read_alone(gql, b, repo, n):  # tangentswarm #1017: opted out during the reads
+            end()
+            return tracking.why(b, repo, n), None
         move(c, b, to)
         end()
         return f'moved {name} Active -> {to}: {because}', said if to == board.DISCUSS else None

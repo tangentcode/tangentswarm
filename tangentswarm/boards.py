@@ -100,13 +100,19 @@ def item_card(gql, b, item):
     """(column key, card dict) of the one board item item, read now; (None, None) when it is
     gone or not an open PR of b's repos (tangentswarm #332: the board pass reads the board once,
     and each move re-reads only its own card)."""
-    return _seen(_card((gql(ITEM_Q, id=item) or {}).get('node'), b), b)
+    return _seen(_card((gql(ITEM_Q, id=item) or {}).get('node'), b), b, gql)
 
 
-def _seen(got, b):
+def _seen(got, b, gql):
     """got (a _card answer) for a caller that acts on it: (None, None) for no card, and for a PR of a
     tracking-only board that is not opted in (tangentswarm #1017): the swarm has no such card."""
-    return (None, None) if not got or tracking.alone(b, got[1]['review_labels']) else got
+    return (None, None) if not got or _alone(gql, b, got[1]) else got
+
+
+def _alone(gql, b, p):
+    """True when the swarm leaves PR card p of board b alone (tangentswarm #1017). A card whose labels
+    were cut (route_complete False) is read again first (Codex on PR #1034). A failed read raises."""
+    return tracking.seen_alone(gql, b, p['repo'], p['number'], p.get('review_labels'), p.get('route_complete'))
 
 
 def item_cards(gql, b, items):
@@ -120,7 +126,7 @@ def item_cards(gql, b, items):
     got = _aliased(gql, items, ITEM_FIELDS)
     if got is None:
         return {item: item_card(gql, b, item) for item in items}
-    return {item: _seen(_card(got[item], b), b) for item in items}
+    return {item: _seen(_card(got[item], b), b, gql) for item in items}
 
 
 def _aliased(gql, items, fields):
@@ -173,7 +179,7 @@ def pr_item(gql, b, repo, n):
     if cut:
         return next(((col, p) for col, rows in snapshot(gql, b, max_age=0).items() for p in rows
                      if p['number'] == int(n) and p['repo'] == repo), (None, None))
-    return _seen(_card(node, b), b)
+    return _seen(_card(node, b), b, gql)
 
 
 def _pr_node(gql, b, repo, n):
@@ -331,7 +337,7 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
     whole = _whole(b)
     read = (lambda: open_prs(gql, whole, org)) if org else (lambda: open_prs(gql, whole))
     if SNAP_TTL <= 0:
-        return _own(read(), b)
+        return _own(read(), b, gql)
     path = snap_path(b, org)
     d = _read_snap(path)
     at, kept = d.get('at'), _unpack(d.get('cols'))
@@ -339,7 +345,7 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
             and (d.get('repos') == sorted(whole.repos) or (whole is b and d.get('repos') is None)):
         got = _follow(gql, b, whole, path, d, kept)
         if got is not None:
-            return _own(got, b)
+            return _own(got, b, gql)
         d = _read_snap(path)
     gen, t0 = _gen(d), now()
     got = read()
@@ -355,7 +361,7 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
                                    'repos': sorted(whole.repos), 'journal': cur.get('journal') or []})
     except OSError:
         pass
-    return _own(cols, b)
+    return _own(cols, b, gql)
 
 
 def since(d, gen):
@@ -437,18 +443,18 @@ def _whole(b):
     return b if set(repos) == set(b.repos) else _Whole(b, repos)
 
 
-def _own(cols, b):
+def _own(cols, b, gql):
     """The cards of board b's own repos in cols. The file's repo list is checked by the reader
     (a config that got a repo since the file was written reads the board again). A PR of a
     tracking-only board that is not opted in is left out (tangentswarm #1017). It stays in the
     file, so a label event can bring it back."""
     def own(p):
-        return p.get('repo') in b.repos and not tracking.alone(b, p.get('review_labels'))
-    if all(own(p) for rows in cols.values() for p in rows):
+        return p.get('repo') in b.repos and not _alone(gql, b, p)
+    kept = {col: [p for p in rows if own(p)] for col, rows in cols.items()}  # one look at each card
+    if all(len(kept[col]) == len(rows) for col, rows in cols.items()):
         return cols
     out = {}
-    for col, rows in cols.items():
-        mine = [p for p in rows if own(p)]
+    for col, mine in kept.items():
         if mine:
             out[col] = mine
     return out

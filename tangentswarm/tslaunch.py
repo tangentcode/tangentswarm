@@ -1436,6 +1436,11 @@ class TSLauncher:
     def make(self, node):
         self.pr = None
         self.made_pr = False
+        try:  # Codex on PR #1034: the admission and the wait for the slot took time: read it again
+            tracking.check(self.gql, self.board, self.repo, self.n)
+        except tracking.TrackingOnly:
+            drop_held(self.repo, self.n)
+            raise
         branch = self.existing_branch(node) or self.pick_branch()
         # Codex on PR #379: a run again of an open PR (a launch incomplete, a cap hold, the idle
         # sweep) must not undo a hold that a person set meanwhile: check before each step that
