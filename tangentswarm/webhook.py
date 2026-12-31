@@ -93,6 +93,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   backlog_hold  the `blocked` label is added to an issue or PR, or a card comes into Backlog by
            anyone's move (tangentswarm #898): a blocked item in Backlog goes to Blocked, after a
            fresh read (blocked.hold_backlog). It runs before the fill and pr_col of the same move
+  blocked_link  the `blocked` label is added to an issue or PR, or a comment with a
+           `Blocked by: owner/repo#N` line is posted or edited, by anyone (tangentswarm #1039): an
+           item with both, in either order, gets the native "Blocked by" link (blocked.link_comment)
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
@@ -597,6 +600,9 @@ def classify(event, p, poke=True):
         from . import sanity
         sanity.poke()  # a board change: the watchdog runs the sanity check (tangentswarm #43)
     acts = _classify(event, p)
+    ln = blocked_link_action(event, p)
+    if ln is not None:
+        acts = [a for a in acts if a.kind != 'skip'] + [ln]
     repo = ((p.get('repository') or {}).get('full_name') or '')
     if poke and closes_item(event, p) and board.for_repo(repo) is not None:
         from . import blocked
@@ -625,6 +631,26 @@ def blocked_label_action(action, p, n, what):
     if action != 'labeled' or ((p.get('label') or {}).get('name') or '').strip().lower() != BLOCKED_LABEL:
         return None
     return Action('backlog_hold', n, f"{what} #{n} got the {BLOCKED_LABEL} label")
+
+
+def blocked_link_action(event, p):
+    """tangentswarm #1039: the 'blocked_link' Action of an event that can complete a hold made by
+    hand, or None: the `blocked` label is added, or a comment with a `Blocked by:` line is posted
+    or edited. By anyone, the swarm and its bots too. The payload's labels are not read: the
+    other half can be newer than the payload, and the action reads the item fresh."""
+    from . import blocked
+    if board.for_repo((p.get('repository') or {}).get('full_name') or '') is None:
+        return None
+    action = p.get('action')
+    if event in ('issues', 'pull_request'):
+        n = (p.get('pull_request' if event == 'pull_request' else 'issue') or {}).get('number')
+        if n and blocked_label_action(action, p, n, ''):
+            return Action('blocked_link', n, f"#{n} got the {BLOCKED_LABEL} label: its native link")
+    if event == 'issue_comment' and action in ('created', 'edited'):
+        n, body = (p.get('issue') or {}).get('number'), (p.get('comment') or {}).get('body') or ''
+        if n and blocked.blockers_in(body) and blocked.LIFT_MARK not in body:
+            return Action('blocked_link', n, f"a \"Blocked by:\" comment on #{n}: its native link")
+    return None
 
 
 def closes_item(event, p):
@@ -2865,6 +2891,19 @@ class Executor:
         r = (self.hold_backlog or blocked.hold_backlog)(self.repo, n, gql=self.g.get('gql'), sh=self._sh, move=move)
         if r['state'] == 'error':
             raise RuntimeError(r['why'])
+        self.note(r['why'])
+
+    link_comment = None  # tangentswarm #1039: blocked.link_comment; tests set a fake
+
+    def do_blocked_link(self, a):
+        """tangentswarm #1039: an item with the `blocked` label and a `Blocked by:` comment gets the
+        native link. blocked.link_comment reads the item again first, under its lock, so a late or
+        repeated event makes nothing twice. A failure is an error of this action; the sweep of
+        swarm-promoted tries again within blocked.SWEEP_EVERY s."""
+        from . import blocked
+        if self.dry:
+            return self.note(f"would make the native \"Blocked by\" link of {self.repo}#{a.pr} from its comment")
+        r = (self.link_comment or blocked.link_comment)(self.repo, a.pr, gql=self.g.get('gql'), sh=self._sh)
         self.note(r['why'])
 
     def do_answered(self, a):
