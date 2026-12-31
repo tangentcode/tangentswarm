@@ -308,7 +308,18 @@ The deploy's test run has a hard timeout (`SWARM_DEPLOY_TEST_TIMEOUT`, 900 s) an
 timeout (`SWARM_DEPLOY_PER_TEST_TIMEOUT`, 300 s): `tests/testwatch.py` writes the running test to
 a file, and the deploy dumps the stacks, kills every process of the run, and names the test.
 A timeout is retried by the next deploy pass until `SWARM_DEPLOY_TIMEOUT_TRIES` (2) runs of the
-sha timed out.
+sha timed out. A run that a signal ended has its own count, `SWARM_DEPLOY_SIGNAL_TRIES` (5): the signal
+comes from outside the suite, so it does not use up the tries of a hang (#1025).
+
+**A deploy by hand with no test run (#1025).** When a sha must go live now, or has no automatic try left:
+
+```sh
+swarm-deploy start --sha FULL_SHA --skip-tests   # in its own unit; `run` instead of `start`: in this shell
+```
+
+The sha must be the current `origin/main`. The unit check and the rollback stay. It does not wait for a
+deploy that waits for the test lock; that deploy then finds the sha live and changes nothing. The log row
+has `tests=skipped`. The hourly full run still tests `main`.
 
 ## Package layout
 
@@ -2015,7 +2026,8 @@ those of the platform:
 - One test suite runs at a time on the host (#1025). Each of the three runs takes
   `~/.cache/test-slot/serial.lock` and then each `slot-N.lock`, as `~/bin/test-slot` does. It waits up to
   `TEST_SLOT_SERIAL_WAIT` s (14400), and no test timeout has that wait. With the file
-  `~/.config/test-slot-serial.off` it takes no lock.
+  `~/.config/test-slot-serial.off` it takes no lock. `tangentswarm.testslot` (`bin/test-slot`) takes
+  `serial.lock` for each job too.
 - The passes are in `~/.local/state/swarm-flow/suite-pass/`. Delete them to run the tests of a tree again.
 - `swarm-deploy log` shows the set and the seconds of each test run, and `swarm-deploy log --slow` also
   the 50 slowest tests. The row in `deploy.log` has them in `suite`.
@@ -2483,6 +2495,9 @@ each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G)
   that daemonized). Then the slot is released.
 - A lease has a hard max runtime, `TEST_SLOT_MAX_SECONDS` (default 1800). At the max the job is
   killed, the slot is released, and test-slot tells the worker on stderr and exits 124.
+- In the serial mode (#1025, on unless `~/.config/test-slot-serial.off` exists) one job runs on the
+  host, whatever `TEST_SLOTS` and `TEST_SLOT_STAGING_SLOTS` are: a job takes `serial.lock` first, and then
+  its slot when every slot is free. A worker job still lets a waiting Merging job go first.
 - Each lease is recorded in `~/.cache/test-slot/slot-N.lease` (pid, scope, tmux pane, start,
   max). Once a minute the watchdog releases a lease that is past its max and whose owner pane
   is gone, wakes swarmbot and files one incident. A lease file whose slot no process holds is

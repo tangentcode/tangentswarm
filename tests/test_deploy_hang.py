@@ -366,7 +366,8 @@ def test_a_suite_that_a_signal_ended_is_no_red_main_and_has_a_limit_of_tries(tmp
                 Path(watch['current']).write_text(HUNG + '\n')
                 return -9, '....'
             return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
-    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 2)
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 1)
+    monkeypatch.setattr(D, 'SIGNAL_TRIES', 2)  # #1025: a signal has its own count
     fake = Killed()
     row, reports = deploy(fake, tmp_path=tmp_path)
     assert row['tests'] == 'timeout' and fake.head == OLD
