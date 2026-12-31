@@ -202,7 +202,8 @@ LAUNCHER = L.Launcher  # the real class: use_launch replaces the module's name
 class Run:
     def __call__(self, argv, **k):
         class R:
-            returncode, stdout, stderr = 0, 'OPEN' if argv[:3] == ['gh', 'pr', 'view'] else 'claude', ''
+            returncode, stderr = 0, ''
+            stdout = 'OPEN' if argv[:3] == ['gh', 'pr', 'view'] else '' if argv[0] == 'gh' else 'claude'  # #1029: a plain card
         return R()
 
 

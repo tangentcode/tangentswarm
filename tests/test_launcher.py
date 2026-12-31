@@ -380,7 +380,7 @@ def test_platform_refuses_any_agent_label_but_claude_and_makes_nothing(tmp_path,
                     launch=lambda *a, **k: (_ for _ in ()).throw(AssertionError('started')))
     with pytest.raises(workeragent.UnsupportedAgent):
         lz.launch(412, 't')
-    assert [c[:3] for c in run.calls] == [['gh', 'issue', 'view']]
+    assert [c[:3] for c in run.calls] == [['gh', 'issue', 'view'], ['gh', 'api', 'graphql']]  # two reads (#1029)
     assert '412' not in slots.load()['unstarted'] and not slots.load()['unstarted']
 
 
