@@ -2496,6 +2496,12 @@ default), else `[staging] priority_default` (default `ptw`). hr-gate condition 6
 cascade's served check wait only for that site. The other sites roll out in the
 background; their lag is named as "rolling out (not blocking)" and never holds a card.
 
+**Frozen staging sites (tangentswarm #1055).** `[staging] frozen_sites = ["ceo"]` names the
+sites that stay up at an old build on purpose. The deploy-lag alert, the served check and
+hr-gate condition 6 skip them. When the priority site of a PR is frozen, the PR waits for every
+active site, and condition 6 names the config conflict. When every site is frozen, no alert is
+sent, but a PR with served files does not pass as deployed unless they serve its head.
+
 ```sh
 swarm-promoted --once --dry-run      # one check; print what it would do
 systemctl --user kill -s USR1 swarm-promoted   # wake it now

@@ -449,7 +449,8 @@ class Promoter:
         """tangentswarm #37 (it replaces part of the deleted swarm tick): when a staging
         .deploy-sha has not reached origin work for DEPLOY_LAG s, one swarm-webhook exception
         wake per work SHA. Checked every LAG_EVERY s: one git ls-remote and file reads, no
-        GraphQL. Returns the lagging sites, or []."""
+        GraphQL. A site in [staging] frozen_sites never counts (#1055). Returns the lagging
+        sites, or []."""
         now = time.time() if now is None else now
         if now - self.lag_checked < LAG_EVERY:
             return []
@@ -464,7 +465,9 @@ class Promoter:
             sites = self.g['served_all']()
         except Exception:
             return []
-        behind = [(k, host, sha) for k, host, sha, _ in sites if sha != work]
+        from . import gatechecks
+        frozen = gatechecks.frozen_sites()
+        behind = [(k, host, sha) for k, host, sha, _ in sites if sha != work and not frozen & {k, host}]
         age = now - self.work_seen[1]
         if not behind or age < DEPLOY_LAG or work in self.lag_woken:
             return []

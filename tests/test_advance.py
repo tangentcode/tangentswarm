@@ -1527,3 +1527,40 @@ def test_the_minbot_check_reads_the_workflow_runs_of_a_head_once(monkeypatch, co
     got = A.minbot_check(codex_pr(), H, prs=[])
     assert (got and got[0]) == kind
     assert len([c for c in calls if 'actions/runs' in c]) == 1
+
+
+# -- tangentswarm #1055: frozen staging sites ------------------------------------------------------
+
+STAGING_CFG = '[staging]\nsites = { ceo = "ceo.example", ptw = "ptw.example", work = "work.example" }\n'
+
+
+def lag_keys(served, priority):
+    g = {'served_all': lambda: [(k, f'{k}.example', v, None) for k, v in served.items()],
+         'contains': lambda head, sha: False}
+    return [x[0] for x in A.lagging(g, dict(pr=9, head=H, work='w' * 40, started=0), now=lambda: 0, priority=priority)]
+
+
+def test_lagging_skips_a_frozen_site_and_waits_for_the_active_ones(cfg):
+    served = {'ceo': 'o' * 40, 'ptw': 'p' * 40, 'work': 'w' * 40}
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo"]\n')
+    assert lag_keys(served, None) == ['ptw']
+    assert lag_keys(dict(served, ptw='w' * 40), None) == []
+    cfg(STAGING_CFG)  # no setting, or unfrozen again: every site counts
+    assert lag_keys(served, None) == ['ceo', 'ptw']
+
+
+def test_a_pull_with_a_frozen_priority_site_waits_for_every_active_site(cfg):
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo"]\n')
+    assert lag_keys({'ceo': 'o' * 40, 'ptw': 'p' * 40, 'work': 'w' * 40}, 'ceo.example') == ['ptw']
+    assert lag_keys({'ceo': 'o' * 40, 'ptw': 'w' * 40, 'work': 'w' * 40}, 'ceo.example') == []
+
+
+def test_a_pull_is_never_served_because_every_site_is_frozen(cfg):
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo", "ptw"]\n')
+    g = {'served_all': lambda: [(k, f'{k}.example', 'o' * 40, None) for k in ('ceo', 'ptw')],
+         'contains': lambda head, sha: False, 'gql': None}
+    f = flow.Flow.__new__(flow.Flow)
+    f.g, f.now = g, lambda: 0
+    full = {'files': {'nodes': [{'path': 'web/a.ts'}]}}
+    assert f.unserved(dict(pr=9, head=H, work='w' * 40, started=0), full) == (
+        'ceo.example (oooooooo, frozen in the config); ptw.example (oooooooo, frozen in the config)')

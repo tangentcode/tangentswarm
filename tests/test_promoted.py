@@ -316,6 +316,43 @@ def test_a_staging_deploy_lag_over_ten_minutes_wakes_swarmbot_once_per_work_sha(
     assert p.deploy_lag(now=5000, wake=wake) == []
 
 
+STAGING_CFG = '[staging]\nsites = { ceo = "ceo.example.test", ptw = "ptw.example.test" }\n'
+
+
+def lag_promoter(tmp_path, sites):
+    """(promoter, wakes, wake): origin work is w*40, first seen at 1000; sites: {key: served sha}."""
+    import subprocess
+    g, wakes = G(tmp_path), []
+    g.update(origin_url=lambda: 'url',
+             served_all=lambda: [(k, f'{k}.example.test', v, None) for k, v in sites.items()],
+             sh=lambda *a, check=True: subprocess.CompletedProcess(a, 0, 'w' * 40 + '\trefs/heads/work\n', ''))
+    p = P.Promoter(g=g)
+
+    def wake(n, why, key=None, source=''):
+        wakes.append(why)
+        return 'woke swarmbot'
+    assert p.deploy_lag(now=1000, wake=wake) == []
+    return p, wakes, wake
+
+
+def test_a_frozen_site_with_an_old_sha_does_not_wake_until_it_is_unfrozen(tmp_path, cfg):
+    """tangentswarm #1055: test.ceomatic.com was frozen on purpose and woke swarmbot every 30 min."""
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo"]\n')
+    p, wakes, wake = lag_promoter(tmp_path, {'ceo': 'o' * 40, 'ptw': 'w' * 40})
+    late = 1000 + P.DEPLOY_LAG + P.LAG_EVERY
+    assert p.deploy_lag(now=late, wake=wake) == [] and wakes == []
+    cfg(STAGING_CFG)  # unfrozen: the same work SHA is checked again
+    assert [k for k, _, _ in p.deploy_lag(now=late + P.LAG_EVERY, wake=wake)] == ['ceo']
+    assert len(wakes) == 1 and 'ceo.example.test (oooooooo)' in wakes[0]
+
+
+def test_an_unfrozen_site_still_wakes_and_only_it_is_named(tmp_path, cfg):
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo"]\n')
+    p, wakes, wake = lag_promoter(tmp_path, {'ceo': 'o' * 40, 'ptw': 'p' * 40})
+    assert [k for k, _, _ in p.deploy_lag(now=1000 + P.DEPLOY_LAG + P.LAG_EVERY, wake=wake)] == ['ptw']
+    assert len(wakes) == 1 and 'ptw.example.test (pppppppp)' in wakes[0] and 'ceo' not in wakes[0]
+
+
 def test_wake_exception_is_shared_and_deduped(monkeypatch):
     from tangentswarm import webhook as W
     posts = []
