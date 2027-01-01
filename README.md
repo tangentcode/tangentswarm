@@ -1935,6 +1935,8 @@ The board card shows the label, as it shows every label of the PR.
   Blocked to Backlog as after any lift. GitHub does not let an author approve their own pull
   request: in that case remove the label by hand, and the issue goes to Backlog too. When the pull
   request is closed without a merge, the text hold stays and the sanity check reports the issue.
+  The latest hold comment of an issue, in either form, replaces an older one. Each item that it
+  names must end, an issue too. A name that cannot be read or does not exist keeps the hold.
 - A blocked item never sits in Backlog (tangentswarm #898). An issue or PR in Backlog with the
   `blocked` label, or with an open native blocker, goes to Blocked. An issue with an open
   blocker and no label gets the label first. For a PR, a hold or an open blocker of the issue it

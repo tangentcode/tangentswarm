@@ -72,6 +72,20 @@ def lifted(h):
     return it['labels'] == [] and it['col'] == board.BACKLOG
 
 
+def at_item_read(h, k, change):
+    """change(h) runs at the k-th read of the issue (0 is the first). Returns the reads."""
+    real, seen = h.gql, []
+
+    def gql(query, **v):
+        if 'issueOrPullRequest(' in query and v['n'] == ISSUE:
+            if len(seen) == k:
+                change(h)
+            seen.append(v)
+        return real(query, **v)
+    h.gql = gql
+    return seen
+
+
 FLAGGED = [(B.RULE_ISSUE, TS, ISSUE)]
 
 
@@ -87,18 +101,19 @@ FLAGGED = [(B.RULE_ISSUE, TS, ISSUE)]
     ('It is not blocked by #9.', []),
     ('Blocked by the review. See #9.', []),
     ('Blocked by #9th', []),
-    (LINE, [])])  # the machine-readable form has its own reader
+    (LINE, [(TS, PR)]),
+    (f'{LINE}\nBlocked by #7', [(TS, PR), (TS, 7)])])  # one comment, both forms
 def test_the_text_form(body, want):
-    assert B.text_blockers([{'body': body}], TS) == want
+    assert B.hold_state([{'body': body}], TS)[0] == want
 
 
 def test_the_latest_hold_comment_counts():
     def said(*bodies):
-        return B.text_blockers([{'body': b} for b in bodies], TS)
+        return B.hold_state([{'body': b} for b in bodies], TS)[0]
     assert said('Blocked by #9', 'Blocked by #8', 'Thanks.') == [(TS, 8)]
-    assert said('Blocked by #9', f'Blocked by: {TS}#7') == []
+    assert said('Blocked by #9', f'Blocked by: {TS}#7') == [(TS, 7)]
     assert said(f'Blocked by: {TS}#7', 'Blocked by #9') == [(TS, 9)]
-    assert said(f'Blocked by: {TS}#7\nBlocked by #9') == [(TS, 9)]  # one comment, both forms
+    assert B.hold_state([{'body': TEXT}]) == ([], None, False)  # with no repo (a PR item): no text form
 
 
 # -- the finding -------------------------------------------------------------------------------------
@@ -209,9 +224,93 @@ def test_an_open_native_link_holds_after_the_pr_merged():
     assert check(h)['state'] == 'held' and held(h)
 
 
-def test_text_that_names_only_issues_is_left_as_it_was():
-    h = world('Blocked by #7').add(TS, 7, 'CLOSED', kind='Issue')
-    assert check(h)['state'] == 'held' and held(h) and rows(h) == FLAGGED
+def test_text_that_names_an_issue_holds_until_it_closes_and_is_a_finding():
+    h = world('Blocked by #7').add(TS, 7, kind='Issue')
+    assert check(h)['state'] == 'held' and held(h) and rows(h) == FLAGGED and h.deps == {}
+    h.items[(TS, 7)]['state'] = 'CLOSED'
+    assert check(h)['state'] == 'lifted' and lifted(h)
+
+
+# -- Codex on PR #1050: every name of the latest hold comment counts, and only that comment -----------
+
+GONE = [RuntimeError('Could not resolve to an issue or pull request'), RuntimeError('gh: Not Found (HTTP 404)'),
+        RuntimeError('boom'), None]  # None: GitHub gives no item and no error
+
+
+@pytest.mark.parametrize('error', GONE)
+@pytest.mark.parametrize('text', [f'Blocked by #{PR} and owner/private-repo#7', 'Blocked by owner/private-repo#7',
+                                  f'{LINE}\nBlocked by: owner/private-repo#7'])
+@pytest.mark.parametrize('end', [dict(state='MERGED'), dict(reviews=[('APPROVED', HEAD)])])
+def test_a_name_that_cannot_be_read_keeps_the_hold(error, text, end):
+    h = world(text, ()).add(TS, 7, 'CLOSED', kind='Issue').block(ME, (TS, 7))  # a closed link lifts nothing
+    h.items[(TS, PR)].update(end)
+    if error:
+        h.broken[('owner/private-repo', 7)] = error
+    r = check(h)
+    assert r['state'] == 'held' and 'owner/private-repo#7 (not readable)' in r['why'] and held(h) and h.calls == []
+    assert rows(h) == ([] if str(error) == 'boom' else FLAGGED)  # a failed read is unknown, never a finding
+
+
+@pytest.mark.parametrize('k', [1, 2, 3])
+def test_a_name_that_becomes_unreadable_during_the_lift_keeps_the_hold(k):
+    h = world()
+    h.items[(TS, PR)]['state'] = 'MERGED'
+    at_item_read(h, k, lambda h: h.broken.update({(TS, PR): GONE[0]}))
+    assert check(h)['state'] == 'held' and held(h)
+
+
+def both(*bodies, closes=()):
+    h = world(None, closes).add(TS, 8)
+    for b in bodies:
+        h.comment(TS, ISSUE, b)
+    return h
+
+
+@pytest.mark.parametrize('bodies', [(f'Blocked by: {TS}#8', f'Blocked by #{PR}'), ('Blocked by #8', LINE),
+                                    ('Blocked by #8', f'Blocked by #{PR}'), (f'Blocked by: {TS}#8', LINE)])
+def test_a_later_hold_comment_replaces_the_older_one(bodies):
+    h = both(*bodies)
+    h.items[(TS, 8)]['state'] = 'MERGED'  # the older one ended: this lifts nothing
+    assert check(h)['state'] == 'held' and held(h) and rows(h) == []
+    h = both(*bodies)
+    h.items[(TS, PR)]['state'] = 'MERGED'  # #8 is open, and does not hold the issue any more
+    assert check(h)['state'] == 'lifted' and lifted(h)
+
+
+def test_no_link_is_made_from_a_machine_line_that_a_text_hold_replaced():
+    h = both(f'Blocked by: {TS}#{PARENT}', f'Blocked by #{PR}')
+    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'skip'
+    assert check(h)['state'] == 'held' and h.deps == {}
+
+
+def test_one_comment_with_both_forms_links_only_the_machine_line():
+    h = both(f'Blocked by: {TS}#7\nBlocked by #{PR}', closes=((TS, PARENT),)).add(TS, 7, kind='Issue')
+    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'linked' and h.deps == {ME: [(TS, 7)]}
+
+
+def test_a_kept_wake_of_a_text_hold_is_sent_and_a_new_hold_drops_it():
+    for new in (False, True):
+        h = world()
+        h.items[(TS, PR)]['state'] = 'MERGED'
+
+        def boom(*a):
+            raise RuntimeError('move boom')
+        with pytest.raises(RuntimeError):
+            B.check(TS, ISSUE, gql=h.gql, sh=h.sh, wake=boom)
+        assert h.items[ME]['labels'] == [] and B.wake_kept(TS, ISSUE)
+        if new:
+            h.comment(TS, ISSUE, 'Blocked by #8')
+        sent = []
+        B.retry_wakes(gql=h.gql, wake=lambda *a: sent.append(a) or 'sent')
+        assert len(sent) == (not new) and not B.wake_kept(TS, ISSUE)
+
+
+def test_a_sweep_for_one_blocker_finds_the_text_form():
+    h = world()
+    h.items[(TS, PR)]['state'] = 'MERGED'
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[TS], blocker=f'{TS}#{PR}', dry=True)
+    assert [(r['n'], r['state']) for r in rs] == [(ISSUE, 'lifted')]
+    assert B.sweep(gql=h.gql, sh=h.sh, repos=[TS], blocker=f'{TS}#8', dry=True) == []
 
 
 # -- edge cases: failure, stale events, concurrent callers ---------------------------------------------
@@ -241,15 +340,7 @@ def test_a_failed_label_removal_is_finished_by_the_next_pass():
 def test_a_change_during_the_lift_keeps_the_hold(change, k):
     h = world().add(TS, 8)
     review(h, ('APPROVED', HEAD))
-    real, seen = h.gql, []
-
-    def gql(query, **v):
-        if 'issueOrPullRequest(' in query and v['n'] == ISSUE:
-            if len(seen) == k:
-                change(h)
-            seen.append(v)
-        return real(query, **v)
-    h.gql = gql
+    seen = at_item_read(h, k, change)
     assert check(h)['state'] == 'held' and held(h) and len(seen) > k
 
 
