@@ -10,7 +10,8 @@ import { VIEW_MENU_HTML } from './view-menu.ts';
 // boards bar (tangentswarm #633): table-view.ts draws them.
 // tangentswarm #962: three rows. The app bar has the title, the usage strip, the server time and Log
 // out. The header has the display dropdown (view-menu.ts), the Events toggle, the Merge Queue button
-// with #mq-status (what the local Merging runner does, #779), the search box and the server load.
+// with #mq-status (what the local Merging runner does, #779), the search box, the server load and the
+// RAM and disk bars (host-bars.ts, #1044).
 // The status line has the last hourly full CI run of main (#918, full-ci.ts) and the held launches
 // (#904, launch-status.ts) at the left, and at the right the active workers, in the color of the
 // launcher headroom, and #boards-status (the number of shown tickets).
@@ -37,6 +38,7 @@ export const SHELL_HTML = `
     <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
     <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
     <server-load id="load" class="load small"></server-load>
+    <host-bars id="host-bars" class="host-bars small"></host-bars>
   </header>
   <div id="status-line" class="status-line">
     <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>

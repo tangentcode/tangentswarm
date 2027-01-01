@@ -39,7 +39,8 @@
 //
 // /status/api/uptime: server time, display time zone and load averages (the numbers `uptime` shows),
 // read from the kernel through os.loadavg(); no command runs. Also the past hour of the
-// 1-minute load and the load that holds worker starts (load-history.mts, #854).
+// 1-minute load and the load that holds worker starts (load-history.mts, #854), and the RAM, swap
+// and disk use with their past six hours (host-history.mts, #1044).
 //
 // /status/api/ws: a WebSocket (RFC 6455, no library) that pushes the same JSON as the HTTP
 // endpoints while the page is open: windows, limits, uptime, the screen of the one pane the
@@ -86,6 +87,7 @@ import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-inp
 import { createWhy } from './why.mts';
 import { logGql, usedUp } from './gql-log.mts';
 import { createLoadHistory, uptimeBody } from './load-history.mts';
+import { createHostHistory, readHost } from './host-history.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -1186,6 +1188,8 @@ async function getBoards(params, wait = true) {
 // ---- uptime -----------------------------------------------------------------------------------
 const loadHistory = createLoadHistory({ file: CONFIG.loadHistory });
 loadHistory.start();
+const hostHistory = createHostHistory({ file: CONFIG.hostHistory });   // RAM and disk (#1044)
+hostHistory.start();
 function getUptime() {
   return {
     status: 200,
@@ -1197,6 +1201,8 @@ function getUptime() {
       cpus: os.cpus().length,
       loadPerCpu: CONFIG.loadPerCpu,
       history: loadHistory.history(),
+      host: readHost(),
+      hostHistory: hostHistory.history(),
     }),
   };
 }

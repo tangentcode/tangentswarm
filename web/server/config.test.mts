@@ -46,6 +46,16 @@ describe('loadConfig: the header load', () => {
   })
 })
 
+// tangentswarm #1044
+describe('loadConfig: the RAM and disk samples', () => {
+  it('takes the file from the config; the environment names another file', () => {
+    const cfg = {...BASE, host_history: '/hh'}
+    expect(loadConfig({}, run(cfg)).hostHistory).toBe('/hh')
+    expect(loadConfig({STATUS_HOST_HISTORY: '/other'}, run(cfg)).hostHistory).toBe('/other')
+    expect(loadConfig({}, run(BASE)).hostHistory).toBe('')
+  })
+})
+
 // tangentswarm #855: the time zone that the uptime answer gives to the page.
 describe('loadConfig: the display time zone', () => {
   it('takes the zone of the config', () => {

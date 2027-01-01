@@ -408,6 +408,7 @@ display_timezone = "America/New_York"
 # claude_projects = "~/.claude/projects"            # Claude Code transcripts
 # boards_cache = "~/.local/state/tangentswarm/web/boards-cache.json"
 # load_history = "~/.local/state/tangentswarm/web/load-history.json"   # the header load of the past hour
+# host_history = "~/.local/state/tangentswarm/web/host-history.json"   # the RAM and disk use of the past 6 hours
 # The directory nginx serves the page from. The server reads version.json there and tells
 # open pages when a new build is served. Unset: $SWARM_WEB_ROOT, else the deploy's default.
 # web_root = "~/ver/swarm-status-page/dist-root"

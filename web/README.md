@@ -33,8 +33,8 @@ move an issue card.
 - The top of the page has three rows (tangentswarm #962, `src/shell.ts`), the same in every view:
   - The app bar: the title, the account limits, the server time and Log out at the far right.
   - The header, on one row: the display dropdown (`src/view-menu.ts`: Table, Boards or Windows), the
-    Events toggle, the Merge Queue button and its status, the search box (Table view only), and the
-    load. With no hash in the URL the page opens on Windows; each view has its own hash
+    Events toggle, the Merge Queue button and its status, the search box (Table view only), the
+    load, and the RAM and disk bars. With no hash in the URL the page opens on Windows; each view has its own hash
     (`#table`, `#boards`, `#windows`). On a phone the header wraps.
   - The status line: the full CI and the held launches at the left; the active workers and, in the
     Table view, the number of shown tickets at the right.
@@ -45,6 +45,16 @@ move an issue card.
   `server/load-history.mts` takes one sample a minute, also with no page open, and keeps one
   hour. The samples are in `load-history.json` in the state directory (`[web] load_history`,
   `STATUS_LOAD_HISTORY`), so a restart keeps them.
+- The RAM and disk bars are after the load (tangentswarm #1044, `src/host-bars.ts`). Each bar fills
+  from the bottom. It is green under 60%, gold from 60%, orange from 75% and red above 90%
+  (`LEVELS` in `src/host-bars.ts`). Hover or tap a bar for the exact numbers and a sparkline of the
+  past 6 hours, on a scale of 0 to 100% with a dashed line at the red limit.
+  - RAM used is `MemTotal - MemAvailable` of `/proc/meminfo`. Disk is the filesystem of the home
+    directory; its share is used / (used + free), as `df` shows it.
+  - `server/host-history.mts` reads them and takes one sample a minute, also with no page open. The
+    samples of 6 hours are in `host-history.json` in the state directory (`[web] host_history`,
+    `STATUS_HOST_HISTORY`), so a restart keeps them. They are `host` and `host_history` of
+    `/status/api/uptime`.
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -513,7 +523,7 @@ move an issue card.
 - The swarm's own tests (tangentswarm #1026) are beside it in the same form, for example
   `swarm tests: pass 67a3d21f Dec 31, 5:36 AM ET`. A red run names its red test files. The data is
   `swarm_ci` of `/status/api/windows`, from the record of `tangentswarm.hourlyci`.
-- `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
+- `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `host-bars.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
 ### Login
@@ -694,6 +704,7 @@ and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits:
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Merging" column, #690; a board whose option is still named "Staging" shows that name, #795).
 `web/src/column-tint.test.mts` tests the tint of the column backgrounds (#999).
 `web/src/view-menu.test.mts` tests the display dropdown and the page around it, and `web/src/server-load.test.mts` the load (#962).
+`web/src/host-bars.test.mts` and `web/server/host-history.test.mts` test the RAM and disk bars and their samples (#1044).
 `web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `web/src/markdown.test.mts` tests the Markdown of the transcript messages and its safety (#949).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_status_snapshotter.py` tests the screen cache and `dump_status.py --serve` (#966). `pytest tests/test_launchstatus.py` tests the launcher status (#904). `pytest tests/test_usage_push.py` tests the Grok push and the

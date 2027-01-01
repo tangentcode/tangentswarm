@@ -72,7 +72,8 @@ describe('the page', () => {
       urls.push(url)
       const body = url.includes('/windows') ? windows : url.includes('/boards') ? boards
         : url.includes('/touched') ? {ok: true, touched: {'acme/tool#7': NOW - 600}}
-        : url.includes('/uptime') ? {ok: true, now: NOW, load: [6.4], load_hold: 6} : {ok: false, error: 'fake'}
+        : url.includes('/uptime') ? {ok: true, now: NOW, load: [6.4], load_hold: 6,
+          host: {ram: {total: 100, available: 20, swap_total: 0, swap_free: 0}, disk: null}} : {ok: false, error: 'fake'}
       return new Response(JSON.stringify(body), {status: 200})
     })
     vi.stubGlobal('WebSocket', class { send() {} close() {} })
@@ -89,6 +90,7 @@ describe('the page', () => {
     expect(q('#boards-status').hidden).toBe(true)
     expect(q('#load').textContent).toBe('load 6.40')
     expect(q('#load').classList.contains('over')).toBe(true)
+    expect(q('#host-bars [data-key="ram"]').dataset.level).toBe('orange')   // #1044
   })
 
   it('goes to the Table, which adds the shown count, and back', async () => {

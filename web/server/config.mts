@@ -4,6 +4,7 @@
 //   SWARM_WEB_PYTHON   the python that has tangentswarm's dependencies (default: python3)
 //   STATUS_HOST, STATUS_PORT, STATUS_PARKED_DIR, STATUS_BOARDS_CACHE, SWARM_BOARD_SNAPSHOT
 //   STATUS_LOAD_HISTORY   the file of the load samples of the past hour (#854)
+//   STATUS_HOST_HISTORY   the file of the RAM and disk samples (#1044)
 //   STATUS_WEB_ROOT    the directory that holds the served version.json (#528)
 //   STATUS_SITE_PIN_FILE, STATUS_SITE_SECRET_FILE   the files of the cookie login (#554)
 import { spawnSync } from 'node:child_process';
@@ -24,6 +25,7 @@ export interface WebConfig {
   boardsCache: string;
   gqlLog: string;        // the swarm gql.log (#903); '' = no log
   loadHistory: string;   // the file of the load samples (#854); '' = memory only
+  hostHistory: string;   // the file of the RAM and disk samples (#1044); '' = memory only
   loadPerCpu: number;    // the load per core that holds worker starts; 0 = not known
   webRoot: string;
   sitePinFile: string;
@@ -56,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
     gqlLog: env.SWARM_GQL_LOG || cfg.gql_log || '',
     loadHistory: env.STATUS_LOAD_HISTORY || cfg.load_history || '',
+    hostHistory: env.STATUS_HOST_HISTORY || cfg.host_history || '',
     loadPerCpu: Number(cfg.load_per_cpu) || 0,
     webRoot: env.STATUS_WEB_ROOT || cfg.web_root || '',
     sitePinFile: env.STATUS_SITE_PIN_FILE || cfg.site_pin_file || '',
