@@ -1887,6 +1887,12 @@ counts as the issues it closes, because a link names an issue. The hold is refus
 PR closes no issue, or when a blocker PR closes none. The sanity check reports a label that
 breaks these rules (`blocked-pr-issue`, `blocked-no-link`; docs/sanity-check.md).
 
+An issue can also wait for a condition that is not a GitHub issue or pull request, for example a
+network policy (tangentswarm #1048). No link is possible then. Add the label, and name the
+condition in a comment line with no `#N` and no issue or pull request URL:
+`Blocked by: internet access for the cloud environment`. The sanity check accepts this hold.
+Remove the label by hand when the condition is met.
+
 ```sh
 swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
     --reason "Merging first leaves PRs with manual-dispatch CI only."
