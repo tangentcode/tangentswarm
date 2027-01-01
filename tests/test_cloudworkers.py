@@ -976,3 +976,18 @@ def test_the_local_paths_see_the_thread_of_a_person(monkeypatch):
     C.drop(TS, PR)
     assert slots.revive_p6(TS, PR, 'Fix P2', branch_of=lambda *a: f'b{PR}', out=lambda s: None) == 0
     assert h.spawns[1][1] == 'Fix P2'
+
+
+def test_two_relays_and_a_poll_at_once_lose_no_text_and_start_one_turn():
+    h, w = Host(log=ev(type='thread.started', thread_id=G.CODEX)), hand()
+    jobs = [threading.Thread(target=f) for f in (lambda: C.send(w, 'Fix CI', h), lambda: C.poll(h),
+                                                 lambda: C.send(w, 'Fix P1', h))]
+    for j in jobs:
+        j.start()
+    for j in jobs:
+        j.join()
+    first = h.spawns[0][1]
+    assert len(h.spawns) == 1 and sorted([first, *C.record(TS, PR)['pending']]) == ['Fix CI', 'Fix P1']
+    h.end(DONE)
+    C.poll(h)  # the end of the turn sends the other text, and the record stays for it
+    assert len(h.spawns) == 2 and C.running(TS, n=PR)
