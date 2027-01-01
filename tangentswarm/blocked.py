@@ -132,7 +132,7 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
 # tangentswarm #1052: the newest page of the comments and of the label changes; read_item reads the older pages
 _TALK = ('closedAt comments(last:100){pageInfo{hasPreviousPage startCursor} nodes{id body createdAt}} '
          'timelineItems(last:100,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){pageInfo{hasPreviousPage startCursor} '
-         'nodes{__typename ...on LabeledEvent{createdAt label{name}} ...on UnlabeledEvent{createdAt label{name}}}}')
+         'nodes{__typename ...on LabeledEvent{id createdAt label{name}} ...on UnlabeledEvent{id createdAt label{name}}}}')
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:100){nodes{name}} %s %s
@@ -171,11 +171,11 @@ def _history_q(field, nodes):
 
 CONDITION_Q = _history_q('comments(last:100,before:$before)', 'id body createdAt')
 UNLABELED_Q = _history_q('timelineItems(last:100,before:$before,itemTypes:[UNLABELED_EVENT])',
-                         '...on UnlabeledEvent{createdAt label{name}}')
+                         '...on UnlabeledEvent{id createdAt label{name}}')
 # tangentswarm #1052: the older pages of the label changes in ITEM_Q
 LABELS_Q = _history_q('timelineItems(last:100,before:$before,itemTypes:[LABELED_EVENT,UNLABELED_EVENT])',
-                      '__typename ...on LabeledEvent{createdAt label{name}} '
-                      '...on UnlabeledEvent{createdAt label{name}}')
+                      '__typename ...on LabeledEvent{id createdAt label{name}} '
+                      '...on UnlabeledEvent{id createdAt label{name}}')
 HISTORY_PAGES = 20  # a longer history is not read to its end: it raises
 
 RULE_PR = 'blocked-pr-issue'  # sanity rule ids (tangentswarm #590)
@@ -319,7 +319,10 @@ def read_hold(comments, repo=None, text=False, offs=None):
       - a person took the label off (no lift comment before it): that ends the whole hold.
     offs: the times the label came off (label_changes). None: not known; then a new hold comment
     after a complete lift comment starts a new hold. repo: the item's repo, for a bare #N.
-    text: the plain-text form "Blocked by #9" counts too (an issue, tangentswarm #1047)."""
+    text: the plain-text form "Blocked by #9" counts too (an issue, tangentswarm #1047).
+    GitHub's times are whole seconds, so a removal and a comment can have the same one (Codex on PR
+    #1057). Then the removal comes before a hold comment (it never erases a hold that can be newer) and
+    after a lift comment (the swarm posts that one first)."""
     names, lines, unread = [], [], []
     at, lifted, pending, left = None, False, None, sorted(offs or ())
 
@@ -330,10 +333,13 @@ def read_hold(comments, repo=None, text=False, offs=None):
         lines[:] = [b for b in lines if b not in gone]
         unread[:] = [t for t in unread if t not in told]
         pending = None
-    for c in comments or ():
-        while left and left[0] < (c.get('createdAt') or ''):
+
+    def off_until(at, same):
+        while left and (left[0] < at or same and left[0] == at):
             left.pop(0)
             off()
+    for c in comments or ():
+        off_until(c.get('createdAt') or '', same=False)
         body = c.get('body') or ''
         if LIFT_MARK in body:
             said = [(m.group(1), int(m.group(2))) for m in LIFTED_RE.finditer(body)] or list(names)
@@ -349,6 +355,7 @@ def read_hold(comments, repo=None, text=False, offs=None):
         other = [t for line, t in said if t.lower() not in NO_CONDITION and not _line_names(line, repo)]
         if not found and not other:
             continue
+        off_until(c.get('createdAt') or '', same=True)
         if lifted and offs is None:
             names, lines, unread, pending = [], [], [], None
         if pending is not None:  # named again after the lift comment: this lift does not end it
@@ -376,6 +383,12 @@ def label_changes(item):
         if e and is_blocked([(e.get('label') or {}).get('name')]):
             (on if e.get('__typename') == 'LabeledEvent' else off).append(e.get('createdAt') or '')
     return on, off
+
+
+def _removals(item):
+    """The id of each removal of the `blocked` label. Two of them can have the same time."""
+    return [e.get('id') or e.get('createdAt') for e in ((item or {}).get('timelineItems') or {}).get('nodes') or []
+            if e and e.get('__typename') != 'LabeledEvent' and is_blocked([(e.get('label') or {}).get('name')])]
 
 
 def _names(node):
@@ -1021,7 +1034,7 @@ def _check(repo, n, gql, sh, wake, dry):
         drop_wake(key)
         if not is_blocked(_names(now)):
             _label(sh, repo, n)
-            _put_back(repo, n, now, offs)
+            _put_back(repo, n, now, item)
         # Codex on PR #468: the label is on again, so a late own event finds it on (unlabeled
         # reads it fresh) and a later removal by a person is his, not hidden by this record
         drop_own_unlabel(repo, n)
@@ -1732,7 +1745,7 @@ def _unfollow_pr(repo, n, gql, sh, wake):
         drop_wake(key)
         if now and now.get('state') == 'OPEN' and not is_blocked(_names(now)):
             _label(sh, repo, n)
-            _put_back(repo, n, now, offs)
+            _put_back(repo, n, now, item)
         drop_own_unlabel(repo, n)
         return _res('held', changed)
     if is_blocked(_names(now)):
@@ -2365,10 +2378,10 @@ def put_back_path():
     return poke_path().with_name('blocked-put-back.json')
 
 
-def _put_back(repo, n, now, offs):
-    """tangentswarm #1052: a lift took the label off and put it back at once. Record the times of that
-    removal (in now, and not in offs, the removals before it), so that it never reads as the end of the hold."""
-    mine = [t for t in label_changes(now)[1] if t not in offs]
+def _put_back(repo, n, now, before):
+    """tangentswarm #1052: a lift took the label off and put it back at once. Record that
+    removal (it is in the read now, and not in before, the read that the lift started with), so that it never reads as the end of the hold."""
+    mine = [x for x in _removals(now) if x not in _removals(before)]
     k = f"{repo}#{int(n)}"
     if mine:
         _own(lambda d: (dict(d, **{k: (d.get(k) or []) + mine}), None), put_back_path())
@@ -2384,16 +2397,16 @@ def _without_put_back(item, repo, n):
     """The item without the recorded removals of _put_back, and without the label event after each."""
     import json
     try:
-        times = json.loads(put_back_path().read_text()).get(f"{repo}#{int(n)}") or []
+        ids = json.loads(put_back_path().read_text()).get(f"{repo}#{int(n)}") or []
     except (OSError, ValueError, AttributeError):
         return item
-    if not times:
+    if not ids:
         return item
     out, skip = [], False
     for e in (item.get('timelineItems') or {}).get('nodes') or []:
         if e and is_blocked([(e.get('label') or {}).get('name')]):
             on = e.get('__typename') == 'LabeledEvent'
-            if (on and skip) or (not on and e.get('createdAt') in times):
+            if (on and skip) or (not on and (e.get('id') or e.get('createdAt')) in ids):
                 skip = not on
                 continue
             skip = False

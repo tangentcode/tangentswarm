@@ -19,7 +19,7 @@ class Hub:
         self.cid, self.deps, self.reads, self.dep_fail = 0, {}, [], set()
         self.prs_fail, self.link_drop = set(), False
         self.page, self.pages = 0, []
-        self.talk_page, self.tick = 0, 0  # talk_page: the page size of the comments and label changes (0: one page)
+        self.talk_page, self.tick, self.frozen = 0, 0, ''  # talk_page: the page size of the comments and label changes (0: one page)
 
     def add(self, repo, n, state='OPEN', labels=(), comments=(), kind='PullRequest', col=None, closes=()):
         self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': [], 'kind': kind,
@@ -56,11 +56,11 @@ class Hub:
     def stamp(self):
         """A time that sorts after every one before it."""
         self.tick += 1
-        return f'{self.tick:06}'
+        return self.frozen or f'{self.tick:06}'
 
     def event(self, repo, n, kind, label=B.LABEL):
         self.items[(repo, n)].setdefault('events', []).append(
-            {'__typename': f'{kind}Event', 'createdAt': self.stamp(), 'label': {'name': label}})
+            {'__typename': f'{kind}Event', 'createdAt': self.stamp(), 'id': f'E{self.tick}', 'label': {'name': label}})
 
     def close(self, repo, n, state='CLOSED'):
         self.items[(repo, n)].update(state=state, closed=self.stamp())
@@ -1511,3 +1511,56 @@ def test_each_new_set_of_open_blockers_is_logged_once(monkeypatch):
         _lift(h), _lift(h)
     assert len(logged) == 2 and B.ref(THREE[0]) in logged[0][0] and B.ref(THREE[0]) not in logged[1][0]
     assert all(B.ref(b) in logged[1][0] for b in THREE[1:])
+
+
+# -- Codex on PR #1057: GitHub's times are whole seconds, so two events can have the same one -----------
+
+def _at(t, body):
+    return {'id': body, 'body': body, 'createdAt': t}
+
+
+ONE, TWO = held(f'{TS}#1'), held(f'{TS}#2')
+LIFT_ONE = B.lift_body([(TS, 1)], {(TS, 1): 'CLOSED'})
+VENDOR = 'Blocked by: the vendor'
+
+
+@pytest.mark.parametrize('comments, offs, want, unread', [
+    ([_at('1', ONE), _at('2', TWO)], ['2'], [(TS, 2)], []),                      # a hand removal, then a new hold
+    ([_at('1', ONE), _at('2', LIFT_ONE)], ['2'], [], []),                        # the lift comment, then its removal
+    ([_at('1', ONE), _at('2', LIFT_ONE), _at('2', TWO)], ['2'], [(TS, 2)], []),  # and a new hold in that second
+    ([_at('1', ONE), _at('2', LIFT_ONE), _at('2', ONE)], ['2'], [(TS, 1)], []),  # the same blocker named again
+    ([_at('1', ONE), _at('2', TWO)], ['2', '2'], [(TS, 2)], []),                 # two removals in that second
+    ([_at('1', ONE), _at('2', VENDOR)], ['2'], [], ['the vendor']),              # a line that names no item
+    ([_at('1', ONE), _at('2', TWO)], ['3'], [], []),                             # a later removal still ends both
+])
+def test_a_removal_in_the_same_second_never_erases_a_new_hold(comments, offs, want, unread):
+    h = B.read_hold(comments, PTW, offs=offs)
+    assert (h.names, h.unread) == (want, unread)
+
+
+def test_a_hold_made_in_the_second_of_a_removal_lifts_when_its_blocker_closes():
+    h = Hub().add(TS, 1).add(TS, 2).add(PTW, 748, labels=['blocked'], comments=[ONE])
+    h.frozen = h.stamp()
+    h.items[(PTW, 748)]['labels'] = []
+    h.event(PTW, 748, 'Unlabeled')
+    h.comment(PTW, 748, TWO)
+    B._label(h.sh, PTW, 748)
+    h.frozen = ''
+    r = _lift(h)[0]
+    assert r['state'] == 'held' and f'{TS}#2' in r['why'] and f'{TS}#1' not in r['why']
+    h.close(TS, 2)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_a_put_back_in_the_second_of_an_older_removal_is_recorded_alone():
+    """The swarm's own removal has the time of a removal by a person: only its own is left out."""
+    h = Hub().add(PTW, 748, labels=['blocked'])
+    h.frozen = '5'
+    h.event(PTW, 748, 'Unlabeled')
+    h.event(PTW, 748, 'Labeled')
+    before = B.read_item(h.gql, PTW, 748)
+    h.event(PTW, 748, 'Unlabeled')
+    B._put_back(PTW, 748, B.read_item(h.gql, PTW, 748), before)
+    h.event(PTW, 748, 'Labeled')
+    now = B.read_item(h.gql, PTW, 748)
+    assert B.label_changes(now) == (['5'], ['5']) and B._removals(now) == B._removals(before)
