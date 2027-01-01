@@ -5,7 +5,8 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, tslaunch, parking, slots, stuck
+import cloudfake
+from tangentswarm import alerts, cloudworkers, tslaunch, parking, slots, stuck
 from tangentswarm import webhook as W
 
 TS = 'tangentcode/tangentswarm'
@@ -269,11 +270,32 @@ def test_pr_gate_reads_the_pr_state_and_the_card():
 def test_the_project_6_codex_relay_asks_tell_p6_to_keep(monkeypatch):
     seen = []
     monkeypatch.setattr(slots, 'tell_p6', lambda *a, **k: seen.append(k) or (True, 'kept'))
-    ex = W.Executor(dry=False)
+    gh = cloudfake.GitHub().item(TS, 73)  # the relay asks first if a cloud worker has the PR (#1054)
+    ex = W.Executor(g={'gql': gh.gql}, dry=False)
     ex.repo = TS
     monkeypatch.setattr(ex, 'head_branch', lambda n: 'fix-x', raising=False)
     assert ex._to_worker(73, 'Codex: x') == (True, 'kept')
-    assert seen == [{'keep': True}]
+    assert seen == [{'keep': True}] and gh.asked == [cloudworkers.MARK_Q]
+
+
+@pytest.mark.parametrize('fail, local', [
+    (None, False),                 # a cloud thread has the PR: the relay goes there
+    ('comments(last', False),      # it has the cloud mark, but its thread is not read: never a local worker
+    (cloudworkers.MARK_Q, True),   # nothing is known: the local way, as before
+])
+def test_the_relay_of_a_cloud_pr_never_asks_a_local_worker(monkeypatch, fail, local):
+    """tangentswarm #1054: the neighbors of the relay above."""
+    seen, sent = [], []
+    monkeypatch.setattr(slots, 'tell_p6', lambda *a, **k: seen.append(k) or (True, 'kept'))
+    monkeypatch.setattr(cloudworkers, 'tell', lambda repo, n, text, **k: sent.append((repo, n, text)) or (True, 'sent'))
+    gh = cloudfake.by_hand(TS, 73)
+    gh.fail = fail
+    ex = W.Executor(g={'gql': gh.gql}, dry=False)
+    ex.repo = TS
+    monkeypatch.setattr(ex, 'head_branch', lambda n: 'fix-x', raising=False)
+    ok, _ = ex._to_worker(73, 'Codex: x')
+    assert bool(seen) == local and sent == ([(TS, 73, 'Codex: x')] if fail is None else [])
+    assert ok == (fail != 'comments(last')
 
 
 def test_a_park_whose_exit_is_refused_says_the_prompt_is_not_empty(tmp_path):
