@@ -449,3 +449,90 @@ def test_a_relay_to_gemini_goes_to_the_owner_bot_and_waits_when_it_cannot_be_tol
     h.fail.clear()
     C.poll(h)
     assert len(h.told) == 1 and 'Fix P1' in h.told[0][2] and h.calls == [] and C.record(TS, PR)['pending'] == []
+
+
+# -- a change while the end of a turn is handed on, outside the lock (classes 1 and 2) -----------------
+
+def relay_turn(h, *lines, head=H1):
+    """A relay to a codex thread of a person, whose turn ended with lines."""
+    C.send(C.cloud_worker(TS, PR, G.by_hand(TS, PR).gql), 'Fix CI', h)
+    h.pr['head'] = head
+    h.end(*lines, DONE)
+
+
+def during_the_handoff(h, monkeypatch, act, fail=None):
+    """Run act once inside _finish, where no lock is held; then _finish goes on, or raises fail."""
+    real, todo = C._finish, [act]
+
+    def finish(host, r, message):
+        if todo:
+            todo.pop()()
+            if fail:
+                raise fail
+        return real(host, r, message)
+    monkeypatch.setattr(C, '_finish', finish)
+
+
+@pytest.mark.parametrize('fail', [None, RuntimeError('HTTP 502')])
+def test_an_adoption_during_the_handoff_of_a_relay_turn_stays_and_its_pr_is_handed_on(h, monkeypatch, fail):
+    relay_turn(h, say('Fixed.'))
+    during_the_handoff(h, monkeypatch, lambda: C.adopt(TS, PR, 'codex', G.CODEX), fail)
+    C.poll(h)
+    r = C.record(TS, PR)
+    assert r and r['adopted'] and not r.get('hand') and C.blocks_wake(TS, 'b1')
+    h.t += C.RETRY
+    C.poll(h)
+    assert h.dones == [(TS, PR, H1)] and h.told == [] and C.record(TS, PR)['status'] == C.FINISHED
+
+
+def test_an_adoption_during_the_handoff_of_a_question_asks_it_once(h, monkeypatch):
+    relay_turn(h, say('NEEDS-INPUT\nWhich?'))
+    during_the_handoff(h, monkeypatch, lambda: C.adopt(TS, PR, 'codex', G.CODEX))
+    C.poll(h)
+    C.poll(h)
+    assert len(h.asked) == 1 and C.record(TS, PR)['status'] == C.FINISHED and h.dones == []
+
+
+def test_an_adoption_and_a_relay_during_the_handoff_send_the_relay(h, monkeypatch):
+    relay_turn(h, say('Fixed.'))
+
+    def act():
+        C.adopt(TS, PR, 'codex', G.CODEX)
+        C.tell(TS, PR, 'Fix P1')
+        h.up = True
+    during_the_handoff(h, monkeypatch, act)
+    C.poll(h)
+    assert h.spawns[-1][1] == 'Fix P1' and len(h.spawns) == 2 and C.record(TS, PR)['status'] == C.RUNNING
+
+
+@pytest.mark.parametrize('fail', [None, RuntimeError('HTTP 502')])
+@pytest.mark.parametrize('hand', [True, False])
+def test_a_worker_that_took_the_place_during_the_handoff_is_not_touched(h, monkeypatch, fail, hand):
+    if hand:
+        relay_turn(h, say('Fixed.'))
+    else:
+        codex(h)
+        h.pr['head'] = H1
+        h.end(say('ok'), DONE)
+    new = []
+
+    def act():
+        C.drop(TS, PR)
+        new.append(C.adopt(TS, PR, 'claude', S1))
+    during_the_handoff(h, monkeypatch, act, fail)
+    C.poll(h)
+    assert C.record(TS, PR) == new[0]
+
+
+def test_a_relay_turn_with_no_adoption_still_leaves_no_record(h, monkeypatch):
+    relay_turn(h, say('Fixed.'))
+    during_the_handoff(h, monkeypatch, lambda: None)
+    C.poll(h)
+    assert C.records() == {} and h.dones == []
+
+
+def test_an_adoption_after_the_push_of_a_running_turn_reports_no_missing_commit(h):
+    relay_turn(h, say('Fixed.'))  # it pushed H1 and ended, and no poll saw it yet
+    C.adopt(TS, PR, 'codex', G.CODEX)
+    C.poll(h)
+    assert h.dones == [(TS, PR, H1)] and h.told == []

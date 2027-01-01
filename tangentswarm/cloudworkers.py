@@ -838,7 +838,9 @@ def adopt(repo, pr, agent, thread, host=None):
         same = (old.get('agent'), old.get('thread')) == (agent, thread)
         if old.get('hand') and same and old['status'] in TAKES:
             # send() made this record for one text (#1054): it stays from now on, with its text and its run
-            r = _update(k, hand=None, adopted=True, branch=now['branch'], start_head=now['head'], seen_at=host.now(),
+            # A turn that runs or is being handed on can have pushed already: no head to compare with.
+            r = _update(k, hand=None, adopted=True, branch=now['branch'], seen_at=host.now(),
+                        start_head=now['head'] if old['status'] == FINISHED else None,
                         status=RUNNING if old['status'] == FINISHED else old['status'], tries=None, retry_at=None)
             _event('adopted', r)
             return r
@@ -1013,6 +1015,7 @@ def _poll_hand(host, k, r):
 
 
 def _poll_codex(host, k):
+    from .cursor_workers import question_of
     with _lock(k):
         r = records().get(k)
         if not r or r['status'] not in TAKES:
@@ -1052,10 +1055,17 @@ def _poll_codex(host, k):
     try:
         note, state = _finish(host, r, run['message'])
     except Exception as e:
-        return _not_handed(host, k, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
+        return _not_handed(host, k, r, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
     with _lock(k):
-        if state == 'gone' or (r.get('hand') and not (records().get(k) or {}).get('pending')):
+        cur = _still_handing(k, r)
+        if not cur:
+            return f"{note}; its record changed meanwhile and is left as it is"
+        if state == 'gone' or (cur.get('hand') and not cur.get('pending')):
             drop(r['repo'], r['pr'])
+        elif r.get('hand') and not cur.get('hand') and not cur.get('pending') and not question_of(run['message']):
+            # adopted meanwhile (#1062): _finish left the PR to a person, so the next poll hands on this same end
+            _update(k, status=RUNNING, handing_at=None)
+            return f"{note}; it was adopted meanwhile: the next poll hands on the PR"
         else:
             _update(k, status=FINISHED, handing_at=None, hands=None, hand_at=None, tries=None, checked=now,
                     last=note[:300])
@@ -1064,14 +1074,23 @@ def _poll_codex(host, k):
     return note
 
 
-def _not_handed(host, k, message, why):
+def _still_handing(k, r):
+    """The record of k as it is now, when it is still at the handoff that r started, else None. The handoff
+    runs outside the lock: the worker can be dropped, adopted or started again meanwhile, and only
+    what is in the file now says what to do with it."""
+    cur = records().get(k) or {}
+    same = all(cur.get(f) == r.get(f) for f in ('status', 'handing_at', 'unit', 'thread'))
+    return cur if cur and same else None
+
+
+def _not_handed(host, k, was, message, why):
     """The end of a turn was not handed on. It is tried again, each time after a longer wait: the run
     stays RUNNING and the same log is read again. After MAX_TRIES the owner bot is told, and only
     then is the worker idle. A follow-up that waits goes first when the turn asked nothing: the end
     of the next turn is reported in place of this one."""
     from .cursor_workers import question_of
     with _lock(k):
-        r = records().get(k)
+        r = _still_handing(k, was)
         if not r:
             return None
         hands = int(r.get('hands') or 0) + 1
