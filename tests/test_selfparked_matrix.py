@@ -72,21 +72,23 @@ class Ops:
         self.did, self.pings, self.fail, self.flying, self.is_answered = [], [], {}, False, False
         self.closed_refs, self.on_post, self.ping_ok = set(), lambda: None, True
         self.cloud_reads = []
+        self.sessions, self.stops, self.no_session = {}, {}, set()  # of one card, by its number
         self.clouds = set()  # the issues and PRs with a cloud worker (tangentswarm #1054)
         self.events, self.t = [], T0   # GitHub's status changes: (time, from, to)
         self.reads, self.batch_ok = [], True   # ('card' or 'history', n) alone, ('facts', n, ...) batched
 
     def workers(self, now):
-        return self.live, lambda c: (c['repo'], c['n']) in self.coming, lambda c: self.parked
+        return self.live, lambda c: (c['repo'], c['n']) in self.coming, \
+            lambda c: self.parked and c['n'] not in self.no_session
 
     def row(self, c):
-        return dict(session=f"s{c['n']}", cwd=f"/w/{c['n']}", screen='/screens/x.ansi', at=iso(T0))
+        return dict(session=self.sessions.get(c['n'], f"s{c['n']}"), cwd=f"/w/{c['n']}", screen='/screens/x.ansi', at=iso(T0))
 
     def stop(self, row):
-        return self.the_stop
+        return self.stops.get(row['session'], self.the_stop)
 
     def mark(self, row):
-        return repr(self.the_stop)
+        return repr(self.stop(row))
 
     def in_flight(self, c, row):
         return self.flying
@@ -1026,3 +1028,77 @@ def test_the_cloud_lookups_of_a_pass_share_one_read_of_a_repo_and_keep_no_failur
     assert len(asked) == 2
     boards.content_item(S.Ops({'gql': gql}).lookup, far, FAR, 1)    # the next pass reads again
     assert len(asked) == 3
+
+
+# -- the worker of a later card changes while the pass works on an earlier one (Codex on PR #1061) --
+
+def change_worker(ops, what):
+    """The worker of card 2 changes."""
+    if what == 'a new session':
+        ops.sessions[2], ops.stops['new'] = 'new', stop(at=T0 + 500)
+    elif what == 'the same session went on':
+        ops.stops['s2'] = stop(at=T0 + 500)
+    elif what == 'its session is gone':
+        ops.no_session = {2}
+    elif what == 'it runs':
+        ops.live = {(sweep._name(TS), 'b2')}
+    elif what == 'it is on its way':
+        ops.coming = {(TS, 2)}
+    else:
+        ops.in_flight = lambda c, row: c['n'] == 2
+
+
+CHANGES = ['a new session', 'the same session went on', 'its session is gone', 'it runs', 'it is on its way',
+           'a spool request']
+
+
+@pytest.mark.parametrize('what', CHANGES)
+@pytest.mark.parametrize('kind', ['denied', 'asked', 'question', 'waits', 'plain'])
+@pytest.mark.parametrize('when', ['first card', 'own read'])
+def test_an_old_stop_of_a_changed_worker_starts_no_action(path, kind, what, when):
+    ops = Ops(card(1), card(2), stop=STOPS[kind])
+    ops.stops['s1'] = stop()                     # card 1 is resumed, and that takes a while
+    if when == 'first card':
+        real = ops.resume
+
+        def resume(c, *a):
+            if c['n'] == 1:
+                change_worker(ops, what)
+            return real(c, *a)
+        ops.resume = resume
+    else:                                        # during the last GitHub read of card 2 itself
+        real = ops.history
+
+        def history(c):
+            if ops.reads[-1] == ('card', 2):
+                change_worker(ops, what)
+            return real(c)
+        ops.history = history
+    t = settle(ops, path)
+    assert [x[2] for x in ops.did] == [1] and len(ops.pings) == 1
+    if what in ('a new session', 'the same session went on'):
+        go(ops, path, t + 60)                    # the next pass reads the new stop: a plain one
+        assert [x[:3] for x in ops.did[1:]] == [('resume', TS, 2)]
+
+
+@pytest.mark.parametrize('what', CHANGES)
+def test_a_worker_that_changed_during_the_post_keeps_its_card(path, what):
+    ops = Ops(card(2), stop=STOPS['denied'])
+    ops.on_post = lambda: change_worker(ops, what)
+    settle(ops, path)
+    assert ops.kinds() == ['post'] and ops.cards[TS, 2]['col'] == IP
+
+
+def test_a_session_that_parked_during_the_pass_stops_the_alert(path):
+    ops = Ops(card(1), card(2), stop=STOPS['plain'])
+    ops.no_session = {2}
+    real = ops.resume
+
+    def resume(c, *a):
+        ops.no_session = set()
+        return real(c, *a)
+    go(ops, path, T0)
+    ops.resume = resume
+    t = T0 + max(S.GRACE, S.START_GRACE)
+    go(ops, path, t)
+    assert not any('no parked session' in p for p in ops.pings)

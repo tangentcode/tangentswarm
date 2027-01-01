@@ -586,6 +586,20 @@ def _plan(c, rec, live, waiting, is_parked, ops, now, dry):
     return dict(look=look, parked=parked, row=row, key=key)
 
 
+def _still(c, plan, ops, now):
+    """True when the worker of card c (as the snapshot gave it) is as _plan saw it, all read again now:
+    no live worker, none on its way, no spool request, and the same parked session with the same
+    transcript. The plans are made before the first action, and each action can take minutes: a
+    relay can resume a worker, and it can park a new session (Codex on PR #1061). A card that
+    changed gets no action and no alert: the next pass decides from the new facts."""
+    live, waiting, is_parked = ops.workers(now)
+    if not _stuck(c, live, waiting):
+        return False
+    parked = is_parked(c)
+    row = ops.row(c) if parked else None
+    return not ops.in_flight(c, row) and _key(c, parked, row, ops) == plan['key']
+
+
 def _in_cloud(c, rec, ops, now):
     """True when a cloud worker has card c (tangentswarm #1054): it is left alone for CLOUD_EVERY s."""
     if not ops.cloud(c):
@@ -645,6 +659,8 @@ def _one(c, k, rec, plan, ops, now, dry, facts=None):
     if facts and not (kind == GONE or kind == RETRY and (now - rec.get('tried_at', 0) < RETRY_EVERY
                                                          or int(rec.get('tries') or 0) >= MAX_TRIES)):
         return _one(given, k, rec, plan, ops, now, dry)
+    if not _still(given, plan, ops, now):  # the last look before an action or an alert
+        return None
     stop_key = f"{k}:{(row or {}).get('session') or '-'}@{int(at)}"
     if kind == RETRY:
         line = _retry(c, k, rec, detail, ops, now)
@@ -664,7 +680,7 @@ def _one(c, k, rec, plan, ops, now, dry, facts=None):
     else:
         note = ops.post(c, detail, stop_key) if kind != ASKED else None
         again = ops.card(c)  # the post can take a while
-        if not again or again.get('col') != board.IN_PROGRESS or ops.busy(c):
+        if not again or again.get('col') != board.IN_PROGRESS or ops.busy(c) or not _still(given, plan, ops, now):
             return 'the card or its worker changed during the post: not moved'
         if ops.move(c, again['item'], board.NEEDS_INPUT) is False:
             raise RuntimeError('the card was not moved to Needs Input (archived)')
