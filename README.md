@@ -1843,6 +1843,9 @@ can land and the others wait for it in order.
   check of shared commits leaves the dropped PR out, and the `blocked` check reads the blocker as ended, so
   the label comes off in the same sweep. A parent in Blocked that Codex already reviewed goes to Auto
   Review and is marked ready, with no new round for its worker.
+- One link or comment can stand for more than one wait, for example when two open PRs close the blocking
+  issue. It is dropped only when each of those waits is one of a PR on a PR that is built on it.
+- A new cycle counts only when a second read shows the same one.
 - The record ends when a PR of the cycle closes, or when the other holds of the cycle are gone.
 - One Methodology incident per cycle names the PRs, each hold and where it comes from, and the dropped
   holds. New heads of the same cycle open no second one. When the commits do not show a parent, nothing is

@@ -1253,24 +1253,39 @@ NO_WAKE_COLS = ('In Progress', 'Needs Input')  # a PR here is still a worker's: 
 
 
 def _reviewed(gql, repo, n):
-    """True when Codex is clean on the head of the PR repo#n and GitHub sees no conflict."""
+    """The head of the PR repo#n when Codex is clean on it and GitHub sees no conflict, else ''."""
     from . import advance
     d = advance.codex_details(gql, n, repo)
-    return d.get('mergeable') != 'CONFLICTING' and advance.codex_clean(d)
+    return (d.get('headRefOid') or '') if d.get('mergeable') != 'CONFLICTING' and advance.codex_clean(d) else ''
 
 
-def _freed_step(repo, n, card, col, gql, move, ready, reviewed):
-    """tangentswarm #1068: the next step of a PR whose hold on its own stacked child was dropped, or None
-    for the usual one. A PR that is reviewed already goes from Blocked to Auto Review and is marked ready:
-    the dropped hold sends it through no new round with its worker. The move comes first, since a PR
-    that is marked ready in Blocked is made a draft again. A failed mark is tried again from Auto Review."""
-    from . import board, draftq, waitcycle
-    if col not in (board.BLOCKED, board.AUTO_REVIEW) or not waitcycle.freed(repo, n):
-        return None
-    if col == board.BLOCKED:
-        if not (reviewed or _reviewed)(gql, repo, n):
-            return None
-        move(repo, n, 'pr', card, board.AUTO_REVIEW, col)
+def _freed_step(gql, sh, repo, n, card, move, ready):
+    """tangentswarm #1068: the next step of a reviewed PR in Blocked whose hold on its own stacked child was
+    dropped: Auto Review, then ready for review. The dropped hold sends it through no new round with its
+    worker. The move comes first, since a PR that is marked ready in Blocked is made a draft again. The
+    blockers and the card are read again after the move: a PR that is held again goes back to Blocked
+    (HeldAgain), and one that someone moved is left alone. A failed mark is tried again from Auto Review."""
+    from . import board
+    move(repo, n, 'pr', card, board.AUTO_REVIEW, board.BLOCKED)
+    try:
+        return _freed_ready(gql, sh, repo, n, ready)
+    except HeldAgain:
+        now = _act_item(gql, repo, n)
+        card, col = card_now(gql, now, repo, n) if now and now.get('state') == 'OPEN' else (None, None)
+        if col == board.AUTO_REVIEW:
+            move(repo, n, 'pr', card, board.BLOCKED, col)
+        raise
+
+
+def _freed_ready(gql, sh, repo, n, ready):
+    """Mark the freed PR repo#n ready, when a read right before it shows an open PR in Auto Review that
+    nothing holds (_still_free raises HeldAgain)."""
+    from . import board, draftq
+    item = _act_item(gql, repo, n)
+    if item and item.get('state') == 'OPEN':
+        item, _, col = _still_free(gql, sh, repo, n, item)
+    if not item or item.get('state') != 'OPEN' or col != board.AUTO_REVIEW:
+        return f"{repo}#{n} closed or left {board.AUTO_REVIEW}: not marked ready"
     (ready or draftq.mark_ready)(repo, n)
     return f"{repo}#{n} is in {board.AUTO_REVIEW}, marked ready: its hold on the PR stacked on it was dropped"
 
@@ -1329,10 +1344,18 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
                 return f"moved {repo}#{n} Blocked -> Active: an open PR keeps its work"
             return f"moved {repo}#{n} Blocked -> Backlog for the pull"
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
-    note = None if key.startswith(UNLABEL_KEY) else \
-        _freed_step(repo, n, card, col, gql, move or _move, ready, reviewed)
-    if note:
-        return note
+    from . import waitcycle
+    if not key.startswith(UNLABEL_KEY) and waitcycle.freed(repo, n):  # tangentswarm #1068
+        if col == board.AUTO_REVIEW:
+            return _freed_ready(gql, sh or _sh, repo, n, ready)
+        if col == board.BLOCKED:
+            head = (reviewed or _reviewed)(gql, repo, n)
+            # the review read takes time: each step below, the usual one too, needs the card and the blockers now
+            item, card, col = _still_free(gql, sh or _sh, repo, n, _act_item(gql, repo, n) or {})
+            if not item:
+                return f"{repo}#{n} closed or left the swarm: no next step"
+            if col == board.BLOCKED and head and item.get('headRefOid') == head and waitcycle.freed(repo, n):
+                return _freed_step(gql, sh or _sh, repo, n, card, move or _move, ready)
     if col == board.BLOCKED:
         (move or _move)(repo, n, kind, card, board.IN_PROGRESS, col)
         if not _act_item(gql, repo, n):  # opted out during the move

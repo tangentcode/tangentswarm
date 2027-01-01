@@ -247,9 +247,9 @@ def test_the_next_step_of_a_freed_parent_matrix(net, repo, row):
     one_pass(h, Told())
     h.items[(repo, 1334)].update(labels=[], col=col)
     B.next_step(repo, 1334, [(repo, 1472)], None, 'k', gql=h.gql, sh=h.sh,
-                move=lambda r, n, kind, card, to, frm: did.append(f'move {to}'),
+                move=lambda r, n, kind, card, to, frm: did.append(f'move {to}') or h.items[(r, n)].update(col=to),
                 resume=lambda *a: did.append('resume') or '', owner=lambda *a: did.append('wake') or '',
-                ready=lambda r, n: did.append('ready'), reviewed=lambda *a: clean)
+                ready=lambda r, n: did.append('ready'), reviewed=lambda *a: 'h' * 40 if clean else '')
     assert did == want
 
 
@@ -267,7 +267,7 @@ def test_a_failed_ready_mark_is_tried_again_after_the_move(net):
 
     def step():
         return B.next_step(PTW, 1334, [(PTW, 1472)], None, 'k', gql=h.gql, sh=h.sh, ready=ready,
-                           reviewed=lambda *a: True,
+                           reviewed=lambda *a: 'h' * 40,
                            move=lambda r, n, kind, card, to, frm: h.items[(r, n)].update(col=to))
     with pytest.raises(RuntimeError):
         step()
@@ -298,3 +298,154 @@ def test_the_real_incident_is_opened_once(net, monkeypatch):
     W._save([dict(r, url=None) for r in W.load()])  # the record of the URL was lost
     (rec,) = one_pass(h, incident)
     assert len(made) == 1 and rec['url'] == 'dup' and json.loads(W.path().read_text())
+
+
+# -- Codex on PR #1069: one link or comment can stand for more waits than one -----------------------
+
+def with_other(git, n=77):
+    """A third open PR that shares nothing with the others."""
+    git.pr(n, git.chain(git.start(n, 'm0'), f'x{n}'))
+    return git
+
+
+@pytest.mark.parametrize('how', ['issue link', 'issue comment'])
+@pytest.mark.parametrize('side', ['the blocker', 'the carrier', 'no one'])
+def test_a_hold_that_also_stands_for_another_pr_is_not_dropped_matrix(net, monkeypatch, how, side):
+    """The issue of the child (or of the parent) is closed by an unrelated open PR too."""
+    h, told = net(with_other(stacked_1472())), Told()
+    if side != 'no one':
+        h.items[(PTW, 77)]['closes'].append((PTW, 6472 if side == 'the blocker' else 6334))
+    if how == 'issue link':
+        hold(h, 1334, 1472, how)
+    else:
+        h.items[(PTW, 6334)]['labels'].append(B.LABEL)
+        h.comment(PTW, 6334, B.hold_body([(PTW, 6472)], 'order'))
+    monkeypatch.setattr(B, '_move', lambda r, n, kind, card, to, frm: h.items[(r, n)].update(col=to))
+    (rec,) = one_pass(h, told)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW], wake=lambda *a: 'woke')
+    freed = side == 'no one'
+    assert bool(rec['dropped']) == freed == (not rec['open']) == W.freed(PTW, 1334)
+    assert (B.LABEL in h.items[(PTW, 6334)]['labels']) != freed
+    assert ('Not dropped, because' in told.calls[0][2]) != freed and len(told.calls) == 1
+    one_pass(h, told)
+    assert len(told.calls) == 1
+
+
+def test_two_children_that_close_the_blocker_are_both_below_the_parent(net):
+    git = stacked_1472()
+    git.pr(78, git.chain(git.start(78, 'df16'), 'y'))
+    h = net(git)
+    h.items[(PTW, 78)]['closes'].append((PTW, 6472))
+    hold(h, 1334, 1472, 'issue link')
+    (rec,) = one_pass(h, Told())
+    assert {d['on'] for d in rec['dropped']} == {f'{PTW}#1472', f'{PTW}#78'} and not rec['open']
+
+
+def test_a_drop_ends_when_another_pr_starts_to_close_the_blocker(net):
+    h, told = net(with_other(stacked_1472())), Told()
+    hold(h, 1334, 1472, 'issue link')
+    assert one_pass(h, told)[0]['dropped']
+    h.items[(PTW, 77)]['closes'].append((PTW, 6472))
+    (rec,) = one_pass(h, told)
+    assert rec['dropped'] == [] and rec['open'] and W.drops() == set() and len(told.calls) == 2
+
+
+# -- Codex on PR #1069: state that changes during a read ------------------------------------------------
+
+@pytest.mark.parametrize('change', ['closed', 'rebased', 'hold removed'])
+def test_a_new_cycle_that_is_gone_on_the_second_read_drops_nothing(net, monkeypatch, change):
+    h, told = net(stacked_1472()), Told()
+    hold(h, 1334, 1472, 'link')
+    real, reads = W.build, []
+
+    def build(*a):
+        got = real(*a)
+        reads.append(1)
+        if len(reads) == 1:
+            if change == 'closed':
+                h.close(PTW, 1472)
+            elif change == 'rebased':
+                h.git.pr(1472, h.git.chain(h.git.start(1469, 'm0', 'again'), 'own'))
+            else:
+                h.deps.clear()
+        return got
+    monkeypatch.setattr(W, 'build', build)
+    assert one_pass(h, told) == [] and W.drops() == set() and told.calls == [] and len(reads) == 2
+
+
+def freed_parent(net, repo=PTW):
+    h = net(stacked_1472(), repo)
+    hold(h, 1334, 1472, 'link')
+    one_pass(h, Told())
+    h.items[(repo, 1334)].update(labels=[], col=board.BLOCKED)
+    h.add(repo, 900, kind='Issue')
+    return h
+
+
+# (what happens, clean) -> the steps, when it happens during the review read and right after the move
+def relabel(h, repo):
+    h.items[(repo, 1334)]['labels'].append(B.LABEL)
+
+
+def new_link(h, repo):
+    h.block((repo, 1334), (repo, 900))
+
+
+def needs_input(h, repo):
+    h.items[(repo, 1334)]['col'] = board.NEEDS_INPUT
+
+
+def closed(h, repo):
+    h.close(repo, 1334)
+
+
+RACES = [(relabel, 'held'), (new_link, 'held'), (needs_input, 'left'), (closed, 'left')]
+
+
+@pytest.mark.parametrize('clean', [True, False])
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('race,want', RACES)
+def test_a_change_during_the_review_read_stops_the_step_matrix(net, repo, race, want, clean):
+    h, did = freed_parent(net, repo), []
+
+    def step():
+        return B.next_step(repo, 1334, [(repo, 1472)], None, 'k', gql=h.gql, sh=h.sh,
+                           move=lambda *a: did.append('move'), ready=lambda *a: did.append('ready'),
+                           resume=lambda *a: did.append('resume') or '', owner=lambda *a: did.append('wake') or '',
+                           reviewed=lambda *a: race(h, repo) or ('h' * 40 if clean else ''))
+    if want == 'held':
+        with pytest.raises(B.HeldAgain):
+            step()
+    else:
+        step()
+    assert did == []
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('race,want', RACES)
+def test_a_change_right_after_the_move_is_not_marked_ready_matrix(net, repo, race, want):
+    h, did = freed_parent(net, repo), []
+
+    def move(r, n, kind, card, to, frm):
+        did.append(to)
+        h.items[(r, n)]['col'] = to
+        if to == board.AUTO_REVIEW:
+            race(h, repo)
+
+    def step():
+        return B.next_step(repo, 1334, [(repo, 1472)], None, 'k', gql=h.gql, sh=h.sh, move=move,
+                           ready=lambda *a: did.append('ready'), reviewed=lambda *a: 'h' * 40)
+    if want == 'held':
+        with pytest.raises(B.HeldAgain):
+            step()
+        assert did == [board.AUTO_REVIEW, board.BLOCKED]
+    else:
+        assert 'not marked ready' in step() and did == [board.AUTO_REVIEW]
+
+
+def test_a_head_pushed_during_the_review_read_gets_the_usual_step(net):
+    h, did = freed_parent(net), []
+    B.next_step(PTW, 1334, [(PTW, 1472)], None, 'k', gql=h.gql, sh=h.sh, move=lambda *a: did.append(a[4]),
+                ready=lambda *a: did.append('ready'), resume=lambda *a: did.append('resume') or '',
+                reviewed=lambda *a: 'f' * 40)  # Codex was clean on a head that is not the head now
+    assert did == [board.IN_PROGRESS, 'resume']

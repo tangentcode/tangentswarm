@@ -13,7 +13,10 @@ sweep of the `blocked` holds. It builds the wait graph from every kind of hold:
                 branch of another open PR.
 A strongly connected component of two or more PRs is a cycle. Parents come from ancestry
 (ancestry.parent, or the base branch). A hold of a PR on its descendant is dropped. The others stay.
-With no such hold nothing is dropped, and the incident says so: a person has to choose.
+One link or comment can stand for more waits than one: its blocker can be an issue that two open PRs
+close, and its carrier too. It is dropped only when each of those waits is one of a PR on its descendant
+(_safe), since the drop ends all of them. With no such hold nothing is dropped, and the incident says so:
+a person has to choose. A new cycle counts only when a second read shows the same one.
 
 A drop is a record here, and nothing on GitHub is deleted. The code that makes the holds reads it:
 advance.carried leaves the PR out, and blocked.py reads the blocker as ended (DROPPED), so its own lift
@@ -41,7 +44,7 @@ def path():
 
 
 def load():
-    """[cycle record]: {prs, heads, key, url, holds, dropped, rest}."""
+    """[cycle record]: {prs, heads, base, key, url, holds, dropped, shared, rest, open}."""
     try:
         d = json.loads(path().read_text())
     except (OSError, ValueError):
@@ -117,10 +120,11 @@ def _held_by(gql, sh, me, node):
 
 
 def build(gql, sh, repos):
-    """(prs, edges, parents, unread) of the open PRs of repos.
+    """(prs, edges, parents, closers, unread) of the open PRs of repos.
       prs      {(repo, n): head}
       edges    {(waiter, blocker PR): [hold]}, a hold {kind, waiter, on, carrier, blocker} in text form
       parents  {PR: {its parents}} by ancestry
+      closers  {issue: [the open PRs that close it]}
       unread   the PRs whose `blocked` holds could not be read"""
     from . import advance, ancestry, stacked
     nodes = {(r, int(p['number'])): p for r in repos for p in open_prs(gql, r)}
@@ -170,7 +174,7 @@ def build(gql, sh, repos):
         for kind, carrier, b in held:
             for x in [b] if b in prs else closers.get(b, []):
                 edge(kind, k, x, carrier, b)
-    return prs, edges, parents, unread
+    return prs, edges, parents, closers, unread
 
 
 def components(edges):
@@ -201,19 +205,30 @@ def ancestors(parents, k):
     return seen
 
 
-def find(prs, edges, parents):
+def find(prs, edges, parents, closers):
     """[record] of each cycle: its PRs parent-first, each hold in it, the dropped holds (a PR on its
-    descendant) and the rest."""
+    descendant) and the rest. shared: the holds of a PR on its descendant that also stand for another wait."""
     up = {k: ancestors(parents, k) for k in prs}
+
+    def below(a, b):
+        return a in up[b] and b not in up[a]
+
+    def _safe(h):
+        """True when each wait that the hold stands for is one of a PR on its descendant. The PRs come from
+        the closing links, not from the edges: a PR whose own holds were not read counts too."""
+        waiters, ons = ([k] if k in prs else closers.get(k, []) for k in (_parse(h['carrier']), _parse(h['blocker'])))
+        return all(below(a, b) for a in waiters for b in ons if a != b)
     out = []
     for comp in components(edges):
         inside = {e: hs for e, hs in edges.items() if e[0] in comp and e[1] in comp}
-        gone = {(a, b) for a, b in inside if a in up[b] and b not in up[a]}
+        down = {e for e in inside if below(*e)}
+        gone = {e for e in down if all(_safe(h) for h in inside[e])}
         out.append(dict(
             prs=[_ref(k) for k in sorted(comp, key=lambda k: (len(up[k] & set(comp)), k))],
             heads={_ref(k): prs[k] for k in comp},
             holds=[h for e in sorted(inside) for h in inside[e]],
             dropped=[h for e in sorted(gone) for h in inside[e]],
+            shared=[h for e in sorted(down - gone) for h in inside[e] if not _safe(h)],
             rest=sorted([_ref(a), _ref(b)] for a, b in set(inside) - gone),
             open=bool(components(set(inside) - gone))))
     return out
@@ -231,6 +246,9 @@ def _hold_text(h):
 
 def _tell(rec, incident):
     dropped = '\n'.join(f'- {_hold_text(h)}' for h in rec['dropped'])
+    shared = '\n'.join(f'- {_hold_text(h)}' for h in rec['shared'])
+    shared = ("\n\nNot dropped, because the same link or comment also holds for another PR, which has to stay "
+              f"held or has to land first:\n{shared}") if shared else ''
     after = ("The PRs still wait for each other after that. A person has to remove one of the other holds."
              if rec['open'] else f"{rec['prs'][0]} can go on, and the others wait for it in order.")
     return incident(
@@ -239,8 +257,9 @@ def _tell(rec, incident):
         + '\n'.join(f"- {p} at {rec['heads'][p][:8]}" for p in rec['prs'])
         + '\n\nThe holds:\n' + '\n'.join(f'- {_hold_text(h)}' for h in rec['holds'])
         + '\n\n' + (f"Dropped, because a parent never waits for the PR that is built on it:\n{dropped}\n\n{after}"
-                    if dropped else "No hold was dropped: the commits do not show which PR is the parent. A person has "
-                                    "to remove one of the holds."),
+                    if dropped else "No hold was dropped: " + ("" if shared else "the commits do not show which PR is the "
+                                                                 "parent. ") + "A person has to remove one of the holds.")
+        + shared,
         fix=('The swarm dropped the holds named above (tangentswarm #1068).' if dropped and not rec['open'] else None))
 
 
@@ -259,9 +278,10 @@ def run(gql=None, sh=None, repos=None, incident=None, out=None):
             fcntl.flock(lk, fcntl.LOCK_UN)
 
 
-def _run(gql, sh, repos, incident, out):
-    prs, edges, parents, unread = build(gql, sh, repos)
-    old, kept = load(), []
+def _look(gql, sh, repos, old):
+    """(kept, new) from one read: the old records that stay as they are, and the cycles that are there now."""
+    prs, edges, parents, closers, unread = build(gql, sh, repos)
+    kept = []
     for r in old:
         ks = [_parse(x) for x in r['prs']]
         if any(k not in prs for k in ks):
@@ -274,12 +294,27 @@ def _run(gql, sh, repos, incident, out):
                 hs = edges.setdefault((_parse(h['waiter']), _parse(h['on'])), [])
                 if h not in hs:
                     hs.append(h)
-    new = [r for r in find(prs, edges, parents)
-           if not any(set(r['prs']) <= set(k['prs']) for k in kept)]
+    return kept, [r for r in find(prs, edges, parents, closers)
+                  if not any(set(r['prs']) <= set(k['prs']) for k in kept)]
+
+
+def _run(gql, sh, repos, incident, out):
+    old = load()
+    kept, new = _look(gql, sh, repos, old)
+
+    def known(r):
+        return any(o['prs'] == r['prs'] and o['dropped'] == r['dropped'] for o in old)
+    if not all(known(r) for r in new):
+        # AGENTS.md class 1: the read takes many calls, and a PR can close, get a new head or lose a hold
+        # meanwhile. The sweep acts on a drop at once, so a new one needs a second read that says the same.
+        first = new
+        kept, new = _look(gql, sh, repos, old)
+        new = [r for r in new if known(r) or r in first]
     for r in new:
         was = next((o for o in old if set(o['prs']) == set(r['prs'])), {})
-        r['key'] = was.get('key') or 'wait-cycle:' + ','.join(f"{x}@{r['heads'][x][:12]}" for x in sorted(r['prs']))
-        r['url'] = was.get('url')
+        r['base'] = was.get('base') or 'wait-cycle:' + ','.join(f"{x}@{r['heads'][x][:12]}" for x in sorted(r['prs']))
+        r['key'] = r['base'] + (':open' if r['open'] else '')  # a cycle that is not broken any more is news
+        r['url'] = was.get('url') if was.get('key') == r['key'] else None
     _save(kept + new)  # the drops count from here on, also when the incident fails
     for r in new:
         if r['url']:
