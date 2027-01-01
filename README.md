@@ -2562,7 +2562,14 @@ did not change for a minute has finished or stopped. It then acts on a worker pa
   (600) after the nudge: a nudge that works wakes no one (tangentswarm #479). The card is not
   moved
 - a question in the pane: queued as a needs-input report (a worker never asks in its pane)
-- a menu, a frozen busy screen, or a trust dialog that stays: swarmbot diagnoses
+- Claude's permission prompt "Dangerous rm operation on ..." (tangentswarm #1066,
+  `tangentswarm/rmprompt.py`), for a worker of any swarm board: the watcher answers No, never
+  Yes, and tells the worker to remove the literal path in a command of its own. Each answer is
+  an `rm-prompt` row in the events DB. The board's bot is told when the prompt stays, when the
+  worker comes back to it after `SWARM_RM_MAX_NOES` (3) answers in `SWARM_RM_WINDOW` s (3600),
+  or when the message does not arrive in `SWARM_RM_TELL_WAIT` s (300). Every brief tells the
+  worker not to write such a command (`gatechecks.RM_RULE`)
+- another menu, a frozen busy screen, or a trust dialog that stays: swarmbot diagnoses
 
 It also wakes swarmbot (an `alert` row in the events DB) for a new Needs Input card on any
 board, a Codex outage (one alert per outage) and Merging PRs that do not move on to Human Review or Ready

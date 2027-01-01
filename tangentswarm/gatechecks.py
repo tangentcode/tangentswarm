@@ -78,6 +78,12 @@ NO_UI_RULE = ("A PR with no visible UI changes needs no screenshots: the gate wa
 SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a throwaway user or a "
                 "scratch root. Do not sign in as the human, and never write, change, or delete files in "
                 "the real staging tree of the human.")
+# tangentswarm #1066: `rm -rf "$(cat .scratch/run)"` stopped the worker of platform #1693 on a permission
+# prompt that nothing answered. Every brief and the screenshot relay carry this. Keep it one line.
+RM_RULE = ("Never run rm on a target that Claude Code cannot read from the command: no $(...), no variable, no "
+           "glob, and no cd in the same command. It stops you on a permission prompt. Read the path first, "
+           "check that it is your own scratch path, then remove it in a command of its own with the literal "
+           "absolute path.")
 # tangentswarm #130: every worker gets this with SHOTS_RULE. Keep it one line.
 STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it is merged into work, not "
                "whether it is on staging, and not which commit a site serves. The board column shows that. "
