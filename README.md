@@ -333,6 +333,7 @@ tangentswarm/
   status_client.py read-only client of the status page API (board and status tools of swarm-mcp)
   agent_mcp_server.py  swarm-agent: agents' message tools (stdio, or one shared HTTP server)
   falsequestion.py releases a card whose Needs Input question is only a status report (#909)
+  settledq.py      finds and records the answer to a question that holds a PR in Auto Review (#976, #1053)
   agent_report.py  report_status: agent done / needs-input / blocked reports and the swarm's actions
   http_app.py      Streamable HTTP app + auth wiring shared by swarm-mcp and swarm-agent
   queue/           swarm-hub: SQLite message queue, its HTTP server and client
