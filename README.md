@@ -1248,7 +1248,9 @@ and a person, and it refuses `-p`.
 - A Claude start with no answer (`UNSURE`) or a quiet session (`QUIET`) may still run. No local worker
   starts or resumes on its branch until a person looks at it and runs `swarm-cloud-workers drop`.
 - The PR is read right before each start and each follow-up. A closed PR gets neither.
-- The sanity check, the idle sweep and the parking code count a cloud run as a live worker.
+- The sanity check, the idle sweep and the parking code count a cloud run as a live worker. The sanity
+  check also skips `no-live-claude` for each PR that has the `cloud` label or closes an issue with it,
+  so a cloud run that the swarm did not start is no false finding (#1046).
 - At Done, the `cloud` and `agent:<name>` labels come off. The Agent field stays.
 
 ```sh
