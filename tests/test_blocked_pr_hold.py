@@ -28,7 +28,8 @@ class PRHub(Hub):
         out = super().node(repo, n, **kw)
         if out:
             out['latestOpinionatedReviews'] = {'nodes': [
-                {'state': s, 'commit': {'oid': o}} for s, o in self.items[(repo, n)].get('reviews', ())]}
+                {'state': s, 'commit': {'oid': o}, 'submittedAt': (at or ['z'])[0]}
+                for s, o, *at in self.items[(repo, n)].get('reviews', ())]}
         return out
 
     def gql(self, query, **v):
@@ -353,3 +354,57 @@ def test_two_passes_at_once_lift_once():
     [t.start() for t in ts]
     [t.join(30) for t in ts]
     assert lifted(h) and len([b for b in h.bodies(*ME) if B.LIFT_MARK in b]) == 1
+
+
+# -- Codex on PR #1057: a blocker can end by an approval, which has no closedAt ------------------------
+
+def pr_of_the_issue():
+    """PR #20 closes the issue, whose comment waits on PR #9. It has an old native blocker that closed, and
+    the label with its event."""
+    h = world().add(TS, 20, closes=[ME]).add(TS, 7, kind='Issue').block((TS, 20), (TS, 7))
+    h.close(TS, 7)
+    B._label(h.sh, TS, 20)
+    return h
+
+
+def check20(h):
+    return B.check(TS, 20, gql=h.gql, sh=h.sh, wake=lambda *a: 'woke')['state']
+
+
+def test_a_pr_lifts_when_the_blocker_in_its_issues_comment_is_approved():
+    h = pr_of_the_issue()
+    assert check20(h) == 'held'
+    review(h, ('APPROVED', HEAD, h.stamp()))
+    assert check20(h) == 'lifted' and h.items[(TS, 20)]['labels'] == []
+
+
+def test_a_pr_lifts_when_that_approval_came_before_its_label():
+    """The comment on the issue still says why the PR waits, so the label is not unexplained."""
+    h = world().add(TS, 20, closes=[ME])
+    review(h, ('APPROVED', HEAD, h.stamp()))
+    B._label(h.sh, TS, 20)
+    assert check20(h) == 'lifted'
+
+
+@pytest.mark.parametrize('end', ['approved', 'closed'])
+def test_a_label_put_back_after_that_lift_waits_for_something_new(end):
+    """The comment on the issue is from before the lift of the PR. It does not explain the new label."""
+    h = pr_of_the_issue()
+    if end == 'approved':
+        review(h, ('APPROVED', HEAD, h.stamp()))
+    else:
+        h.close(TS, PR, 'MERGED')
+    assert check20(h) == 'lifted'
+    B._label(h.sh, TS, 20)
+    assert check20(h) == 'held' and h.items[(TS, 20)]['labels'] == ['blocked']
+    if end == 'approved':  # approved again, now after the label
+        review(h, ('APPROVED', HEAD, h.stamp()))
+    else:
+        h.comment(TS, ISSUE, f'Blocked by #{PR}')  # named again since
+    assert check20(h) == 'lifted'
+
+
+def test_an_approval_of_an_old_head_is_no_end():
+    h = pr_of_the_issue()
+    review(h, ('APPROVED', 'a' * 40, h.stamp()))
+    assert check20(h) == 'held'
