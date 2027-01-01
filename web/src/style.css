@@ -293,6 +293,24 @@ tr.row-parked td { opacity: 0.9; }
 .load-spark .ls-line { fill: none; stroke: var(--program); stroke-width: 1.2; stroke-linejoin: round; stroke-linecap: round; }
 .load-spark .ls-hold { stroke: var(--error); stroke-width: 1; stroke-dasharray: 3 2; opacity: 0.6; }
 
+/* the RAM and disk bars (#1044, host-bars.ts): the level sets the color of the bar and its number */
+.host-bars { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
+.hb { position: relative; }
+.hb-btn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 5px; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.hb-btn:hover, .hb-btn[aria-expanded="true"] { color: var(--fg); background: var(--head); }
+.hb-track { position: relative; width: 9px; height: 20px; border: 1px solid var(--muted); border-radius: 2px; overflow: hidden; }
+.hb-fill { position: absolute; left: 0; right: 0; bottom: 0; background: var(--hb-color); }
+.hb { --hb-color: var(--muted); }
+.hb[data-level="green"] { --hb-color: var(--working); }
+.hb[data-level="gold"] { --hb-color: var(--idle); }
+.hb[data-level="orange"] { --hb-color: #f0732a; }
+.hb[data-level="red"] { --hb-color: var(--error); }
+.hb[data-level="unknown"] .hb-track { border-style: dashed; }
+.hb-pop { position: absolute; top: 100%; left: 0; z-index: 60; width: max-content; max-width: min(400px, calc(100vw - 16px)); padding: 8px 10px; background: var(--head); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.hb-spark svg { display: block; width: 100%; height: auto; margin-top: 6px; }
+.hb-pop .ls-line { stroke: var(--hb-color); }
+.hb-axis { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 11px; }
+
 /* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
 .usage-strip { display: block; font-size: 11px; }
 /* The merged-PRs chart under the usage strip (#723, merged-chart.ts). */
@@ -720,4 +738,5 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 @media (max-width: 700px) {
   .app-bar, header, .status-line { flex-wrap: wrap; }
   .app-bar .usage-strip { order: 1; flex-basis: 100%; }
+  .hb-btn { min-width: 44px; height: 36px; justify-content: center; }   /* a finger, not a pointer (#1044) */
 }

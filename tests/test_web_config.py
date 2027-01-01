@@ -79,6 +79,17 @@ def test_load_history_file_comes_from_the_config(webconfig):
     assert webconfig('[web]\nload_history = "~/lh.json"\n').settings()['load_history'] == os.path.expanduser('~/lh.json')
 
 
+def test_host_history_is_in_the_state_directory(webconfig):
+    """tangentswarm #1044: the RAM and disk samples of the header bars."""
+    from tangentswarm import paths
+    s = webconfig('[project]\nnumber = 4\n').settings()
+    assert s['host_history'] == str(paths.state_dir() / 'web' / 'host-history.json')
+
+
+def test_host_history_file_comes_from_the_config(webconfig):
+    assert webconfig('[web]\nhost_history = "~/hh.json"\n').settings()['host_history'] == os.path.expanduser('~/hh.json')
+
+
 def test_dump_config_prints_the_settings(tmp_path):
     cfg = tmp_path / 'config.toml'
     cfg.write_text('[web]\nport = 9124\n')

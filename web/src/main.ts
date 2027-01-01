@@ -1,6 +1,7 @@
 import './style.css';
 import './server-clock.ts';
 import './server-load.ts';
+import './host-bars.ts';
 import './usage-strip.ts';
 import './merged-chart.ts';
 import './swarm-events.ts';
@@ -278,6 +279,7 @@ async function refreshLimits() {
 const UPTIME_API = '/status/api/uptime';
 const uptimeEl = document.querySelector('#uptime');
 const loadEl = document.querySelector('#load');
+const hostBarsEl = document.querySelector('#host-bars');   // RAM and disk (#1044)
 
 // Drop an answer that is older than the one on screen (an HTTP answer can arrive after a
 // newer push). key: the topic, for a pane its id.
@@ -293,6 +295,7 @@ function isNewer(key, data) {
 function showUptime(data) {
   uptimeEl.update(data);
   loadEl.update(data);
+  hostBarsEl.update(data);
 }
 
 async function refreshUptime() {
@@ -1361,7 +1364,7 @@ document.addEventListener('keydown', (e) => {
 // sees their state before their own Escape listeners close them.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !tableSolo.length || boardsMode !== 'table') return;
-  if (tablePop || hist.key || view || tableHelp.isOpen || viewMenu.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
+  if (tablePop || hist.key || view || tableHelp.isOpen || viewMenu.isOpen || hostBarsEl.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
   tableSolo = [];
   renderBoards();
 }, true);

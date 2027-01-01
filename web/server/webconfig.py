@@ -151,6 +151,8 @@ def settings():
         # tangentswarm #854: the header load. The limit is the 1-minute load rule of the start gate.
         'load_history': path('load_history', str(_paths.state_dir() / 'web' / 'load-history.json')),
         'load_per_cpu': p6cap.LOAD_PER_CPU,
+        # tangentswarm #1044: the RAM and disk samples of the header bars.
+        'host_history': path('host_history', str(_paths.state_dir() / 'web' / 'host-history.json')),
         'tmux_session': tmux_status.SESSION,
         'web_root': web_root(),
         'site_pin_file': site_pin_file(),
