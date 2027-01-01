@@ -378,6 +378,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
     monkeypatch.setattr(advance, 'REAL_OPEN_PR_COMMITS', advance.open_pr_commits, raising=False)
     monkeypatch.setattr(advance, 'open_pr_commits', lambda repo=None, gql=None: [])  # tangentswarm #174
+    from tangentswarm import ancestry  # tangentswarm #1068: no real read of the commit parents in a test
+    monkeypatch.setattr(ancestry, 'REAL_READ', ancestry.read, raising=False)
+    monkeypatch.setattr(ancestry, 'read', lambda gql, repo, numbers: {})
     from tangentswarm import startupfail as _sf  # tangentswarm #163: no real workflow-run read in a test
     monkeypatch.setattr(_sf, 'head_runs', lambda head, repo=None: [])
     from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read

@@ -1819,14 +1819,41 @@ the MinBot step and hr-gate condition 4.
   facts of the check decide, and the PR advances and closes its issue like any other.
 - **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
   also has (`advance.carried`, a GraphQL read of ALL the open PRs, page by page, and their
-  last 100 commits; a page that fails is a failed read, never a part of the list). Of PRs
-  that share work, the one first in one order for all open PRs owns it (`advance.land_order`):
-  fewer commits first (so a PR whose branch another PR merged lands first), then the lower
-  number. One order means the holds can never make a cycle. The other PRs are held back
-  from Ready, Merging and Human Review. The reason names the PR that has to land first; in
+  last 100 commits; a page that fails is a failed read, never a part of the list). Of two PRs
+  that share work, the parent owns it (`tangentswarm/ancestry.py`, tangentswarm #1068). The parent is
+  the PR that has the shared commits on its own first-parent line, above its `Start #N` commit. A PR
+  stacked on it has them below its own Start commit, and a PR that merged its branch has them on a
+  second parent. So a parent never waits for its child, also when it merged main so often that it
+  has more commits (platform #1334 waited for #1472, the PR stacked on it). With no Start commit, the
+  base branch, the force-push history and the times decide. Only when ancestry cannot tell does
+  `advance.land_order` decide: fewer commits first, then the lower number. The PR that does not own the
+  work is held back from Ready, Merging and Human Review. The reason names the PR that has to land first; in
   Auto Review and Ready it is also a "MinBot check" comment, once per head. The failed-check
   record of a held Auto Review PR names the PRs it waits on, so the cascade retries it when
   one of them merges or closes (a close without a merge wakes the cascade for it).
+
+**PRs that wait for each other (tangentswarm #1068, `tangentswarm/waitcycle.py`).** Right before each
+full sweep of the `blocked` holds (`blocked.SWEEP_EVERY` s), swarm-promoted builds the wait graph of
+the open PRs of all swarm repos. It has every kind of hold: shared commits, native "Blocked by" links
+and `Blocked by:` comments of a held PR and of the issues it closes, "Builds on" and "Depends on" lines,
+and base branches. In a cycle, each hold of a PR on a PR that is built on it is dropped, so the parent
+can land and the others wait for it in order.
+
+- Nothing is deleted on GitHub. The drop is a record in `wait-cycles.json` in the state directory. The
+  check of shared commits leaves the dropped PR out, and the `blocked` check reads the blocker as ended, so
+  the label comes off in the same sweep. A parent in Blocked that Codex already reviewed goes to Auto
+  Review and is marked ready, with no new round for its worker.
+- The record ends when a PR of the cycle closes, or when the other holds of the cycle are gone.
+- One Methodology incident per cycle names the PRs, each hold and where it comes from, and the dropped
+  holds. New heads of the same cycle open no second one. When the commits do not show a parent, nothing is
+  dropped, and the incident says that a person has to choose.
+
+**The same review round again and again (tangentswarm #1068, `tangentswarm/samerounds.py`).** A round ends
+when a check in Auto Review fails on a head. Rounds count together while the reason is the same and the
+PR's own commits are the same. A merge of main is not a change of its own; a rebase is. At
+`SWARM_SAME_ROUNDS` (3) such rounds, the card stays in Auto Review: no relay, no move and no "MinBot check"
+comment. One Methodology incident names the PR, the reason and the count. The check still runs, so the PR goes on
+when the reason is gone. A pass or a new commit of its own starts the count again.
 
 **A PR built on unmerged work shows only its own changes (tangentswarm #164).** Platform
 PR #614 was built on the work branch but targeted main: GitHub showed 636 commits and 779
