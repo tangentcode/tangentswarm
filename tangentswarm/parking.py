@@ -1584,7 +1584,9 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
     if not resumable(rec):
         return False, f"{pane}: the parked session {rec['session']} cannot be resumed (worktree or transcript gone)"
     from . import cloudworkers, slots
-    why = cloudworkers.blocks_wake(rec['repo'], rec['branch']) if rec.get('repo') and rec.get('branch') else None
+    why = None
+    if rec.get('repo') and rec.get('branch'):
+        why = cloudworkers.blocks_wake(rec['repo'], rec['branch'], rec.get('pr'))
     if why:  # tangentswarm #1030: never two workers on one branch
         return False, f"{pane}: {why}"
     sp = sp or slots.parking()
@@ -1704,7 +1706,7 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
                                             f"({h.get('why')}); the held launch starts it"}
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
         from . import cloudworkers
-        why = cloudworkers.blocks_wake(repo, branch)
+        why = cloudworkers.blocks_wake(repo, branch, n)
         if why:  # tangentswarm #1030: the cloud worker gets the relays
             return {'ok': True, 'note': f"nothing to wake: {why}"}
         ok, note = (wake_fn or wake)(rec['pane'])

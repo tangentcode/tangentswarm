@@ -799,3 +799,42 @@ def test_a_start_after_a_renewed_slot_wait_keeps_its_since(monkeypatch):
     p = sweep.pick([card(1, repo=TS)], set(), no, no, NOW)
     sweep.act(p, d, NOW, out=lambda l: None, starter=starter([]), room=lambda: 1)
     assert d['waits'][f'{TS}#1']['since'] == NOW - 7200 and d['waits'][f'{TS}#1']['launch'] == [TS, 800]
+
+
+# -- cloud workers (tangentswarm #1054) ----------------------------------------------------------
+
+def test_a_pick_with_a_cloud_worker_gets_no_local_worker():
+    """No state file: the issue has the mark and a thread that a person wrote down. #6 has none, and
+    the same number in another repo is another PR."""
+    import cloudfake
+    from tangentswarm import cloudworkers
+    for mark in ('label', 'field'):
+        cloudworkers._looked.clear()
+        gh, out = cloudfake.by_hand(TS, 5, mark), []
+        got = sweep.not_in_cloud([(card(n, repo=r), 'draft', 'idle') for r, n in ((TS, 5), (TS, 6), (PLAT, 5))], gh.gql, out.append)
+        assert [(c['repo'], c['n']) for c, _, _ in got] == [(TS, 6), (PLAT, 5)] and cloudfake.CODEX in out[0]
+
+
+def test_a_pick_whose_cloud_worker_is_not_read_waits_for_the_next_sweep():
+    import cloudfake
+    gh, out = cloudfake.by_hand(TS, 5), []
+    gh.fail = 'comments(last'
+    assert sweep.not_in_cloud([(card(5, repo=TS), 'draft', 'idle')], gh.gql, out.append) == [] and 'not read' in out[0]
+
+
+def test_an_idle_cloud_worker_of_the_swarm_is_still_resumed():
+    from tangentswarm import cloudworkers as C
+    C._rw(lambda d: d.__setitem__(f'{TS}#5', dict(repo=TS, pr=5, branch='b5', agent='codex', thread='t', status=C.FINISHED)))
+    pick = (card(5, repo=TS), sweep.PARKED, 'idle')
+    assert sweep.not_in_cloud([pick], None) == [pick]
+    C._update(f'{TS}#5', status=C.UNSURE)  # maybe a run works: no second worker
+    assert sweep.not_in_cloud([pick], None, lambda s: None) == []
+
+
+def test_the_sweep_run_asks_for_cloud_workers(monkeypatch):
+    log, asked = [], []
+    monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [card(5, repo=TS)] if TS in b.repos else [])
+    monkeypatch.setattr(sweep, 'not_in_cloud', lambda picks, gql, out: asked.extend(picks) or [])
+    sweep.run(None, now=NOW, live=set(), parked=no, waiting=no, starter=lambda *a: log.append(a), out=lambda s: None,
+              exited=False, fresh=lambda c: None, room=lambda: 1)
+    assert [c['n'] for c, _, _ in asked] == [5] and log == []

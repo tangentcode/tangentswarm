@@ -1156,13 +1156,15 @@ def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, 
 
 
 def _p6_has_worker(repo, n, branch):
-    """True when PR repo#n has a live Claude or a parked session (read now)."""
+    """True when PR repo#n has a live Claude, a parked session or a cloud worker (read now)."""
     from . import cloudworkers, parking, slots
     if cloudworkers.can_take(repo, n=n):  # tangentswarm #1030: it runs, or its thread can be resumed
         return True
     if slots.p6_worker(repo, branch, recover=True)[0] is not None:
         return True
-    return bool(parking.find_of_pr(repo=repo, branch=branch) or slots.closed_record(repo, n, branch))
+    if parking.find_of_pr(repo=repo, branch=branch) or slots.closed_record(repo, n, branch):
+        return True
+    return bool(cloudworkers.find(repo, n))  # tangentswarm #1054: also a cloud thread that a person started
 
 
 def write_brief(repo, n, branch, url, issues, text, no_issue=False):

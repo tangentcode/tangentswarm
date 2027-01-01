@@ -1270,8 +1270,9 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
     except ValueError as e:
         return False, f"refused: {e}"
     from . import cloudworkers  # tangentswarm #1030: a cloud worker is resumed by its thread, not by a pane
-    if tell is None and cloudworkers.owns(repo, n):
-        return cloudworkers.tell(repo, n, text)
+    cloud = cloudworkers.find(repo, n) if tell is None else None  # #1054: also one that a person started
+    if cloud:
+        return cloudworkers.send(cloud, text)
     if keep and branch and parked.is_kept(repo, n, text):
         return True, f"{repo}#{n}: the same relay is kept already; it is sent when the worker's prompt is empty"
     done = {}
@@ -1990,9 +1991,10 @@ def revive_p6(repo, n, text, dry=False, out=print, path=None, branch_of=None, cl
         out(f"refused: {where}: GitHub has no such PR")
         return 1
     from . import cloudworkers  # tangentswarm #1030
-    if tell is None and cloudworkers.owns(repo, n):
+    cloud = cloudworkers.find(repo, n) if tell is None else None
+    if cloud:
         ok, note = (True, f"would send the feedback to the cloud worker of {where}") if dry else \
-            cloudworkers.tell(repo, n, text)
+            cloudworkers.send(cloud, text)
         out(note)
         return 0 if ok else 1
     find = find_parked or parked.find_of_pr

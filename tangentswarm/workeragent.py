@@ -24,6 +24,7 @@ as workers, in a controlled way, and compare them with Claude.
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -79,6 +80,11 @@ def from_labels(labels):
 def is_cloud(labels):
     """True when one of the labels is the `cloud` label: the work runs in a cloud."""
     return any(_name(x).strip().lower() == CLOUD_LABEL for x in labels or ())
+
+
+def field_is_cloud(field):
+    """True when the Agent field itself names the cloud, for example "codex-cloud" (tangentswarm #1054)."""
+    return bool(re.search(r'\bcloud\b', str(field or '').replace('_', ' '), re.I))
 
 
 def route(labels, field=None):

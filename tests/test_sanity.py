@@ -3,6 +3,8 @@ deduped report per pass (#82). Fake GitHub and /proc data only, no network."""
 import json
 import os
 
+import pytest
+
 from tangentswarm import alerts, board, boardcache, boards, sanity, watchdog as WD
 from tangentswarm import webhook as W
 
@@ -1198,3 +1200,25 @@ def test_the_cloud_label_hides_no_other_rule():
     assert rules(sanity.check([c], [])) == [('not-draft', 10)]
     c['route_labels'] = set()  # the label was taken off: a local worker is expected again
     assert rules(sanity.check([c], [])) == [('no-live-claude', 10), ('not-draft', 10)]
+
+
+@pytest.mark.parametrize('mark', ['label', 'field'])
+def test_the_shared_cloud_check_hides_no_live_claude(monkeypatch, mark):
+    """tangentswarm #1054: no state file, no label on the PR; its issue has the mark and a thread. An
+    ordinary PR with no worker is still a finding, and a failed read is no finding but runs again."""
+    import cloudfake
+    from tangentswarm import slots
+    gh = cloudfake.by_hand(P, 80, mark)
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    snap = {'prs': [node(n, board.IN_PROGRESS, draft=True, closes=[(n + 100, ())]) for n in (80, 81)], 'issues': [], 'at': T0}
+
+    def run(failed):
+        return no_live(sanity.gather({'gql': gh.gql}, snap, T0, claudes=[], units=[], parked=[], menus=[], testslots=[],
+                                     labels=[], failed=failed))
+    failed = {}
+    assert run(failed) == [(P, 81)] and 'cloud' not in failed
+    from tangentswarm import cloudworkers
+    cloudworkers._looked.clear()
+    gh.fail = cloudworkers.MARK_Q
+    assert run(failed) == [] and 'GitHub said no' in failed['cloud']

@@ -32,6 +32,12 @@ Each change of one worker also holds that worker's own lock (alerts.once_lock).
              by itself: a second worker on one branch is worse. `drop` ends it.
   FAILED     it takes nothing more; a new start makes a new worker
 
+A person can start a cloud thread too (tangentswarm #1054). Then this file has no record, and the
+thread id is in a comment on the issue or the PR. cloud_worker() finds both kinds, and every check
+that expects a local worker asks it. send() gives such a thread a text: a record with hand=True
+lives only while the text is on its way. The swarm does not hand off that worker's PR, and a text
+that cannot be sent is logged and wakes nobody.
+
     swarm-cloud-workers                      the cloud workers and their state
     swarm-cloud-workers poll                 one poll pass now
     swarm-cloud-workers tell REPO#PR TEXT    send a follow-up
@@ -57,6 +63,7 @@ CALL_TIMEOUT = int(os.environ.get('SWARM_CLOUD_CALL_TIMEOUT', '180'))  # s of on
 RUN_MAX = int(os.environ.get('SWARM_CLOUD_RUN_MAX', '86400'))       # s one local stream may live
 RETRY = int(os.environ.get('SWARM_CLOUD_RETRY', '600'))             # s before a lost run is resumed
 MAX_TRIES = int(os.environ.get('SWARM_CLOUD_TRIES', '5'))           # resumes of a lost run in a row
+LOOKUP_TTL = int(os.environ.get('SWARM_CLOUD_LOOKUP_TTL', '60'))    # s one GitHub answer of cloud_worker is used
 HANDING_TTL = int(os.environ.get('SWARM_CLOUD_HANDING_TTL', '1800'))  # s before a dead handoff runs again
 
 STARTING, RUNNING, HANDING, LOST = 'STARTING', 'RUNNING', 'HANDING', 'LOST'
@@ -162,10 +169,14 @@ def owns(repo, n):
     return bool(_of(TAKES + (UNSURE,), repo, n=n))
 
 
-def blocks_wake(repo, branch):
-    """Why a parked local session of the branch must not be resumed, or None."""
+def blocks_wake(repo, branch, n=None):
+    """Why a parked local session of the branch must not be resumed, or None. n: its PR number, when it
+    is known: then a thread that a person started counts too (find)."""
     r = next(iter(_of(TAKES + (UNSURE,), repo, branch)), None)
-    return r and f"{key(repo, r['pr'])} has a {r['agent']} cloud worker ({r['status']}): no local session is resumed"
+    if r:
+        return f"{key(repo, r['pr'])} has a {r['agent']} cloud worker ({r['status']}): no local session is resumed"
+    w = find(repo, n) if str(n or '').isdigit() else None
+    return w and f"{key(repo, n)} has a cloud worker ({w['thread'] or w['why']}): no local session is resumed"
 
 
 def release_for_local(repo, n):
@@ -203,6 +214,166 @@ def worker_branches():
     """{(repo, branch)} of the workers that count as live for the sanity check: a run that
     works, and one that ended its turn and can be resumed (as a parked session does)."""
     return {(r['repo'], r['branch']) for r in _of(LIVE + (FINISHED,))}
+
+
+# -- which card has a cloud worker (tangentswarm #1054) -------------------------------------------
+
+_MARKS = """labels(first:100){nodes{name}}
+  projectItems(first:20){nodes{project{id} agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}}}"""
+MARK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issueOrPullRequest(number:$n){
+ ...on Issue{%s}
+ ...on PullRequest{headRefName %s
+  closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} %s}}}}}}""" % (_MARKS, _MARKS, _MARKS)
+_PAGE = "comments(last:50,before:$before){pageInfo{hasPreviousPage startCursor} nodes{createdAt authorAssociation body}}"
+COMMENTS_Q = """query($owner:String!,$name:String!,$n:Int!,$before:String){repository(owner:$owner,name:$name){
+ issueOrPullRequest(number:$n){...on Issue{%s} ...on PullRequest{%s}}}}""" % (_PAGE, _PAGE)
+MEMBERS = ('OWNER', 'MEMBER', 'COLLABORATOR')
+# The id of a cloud thread in a comment: after `--cloud`, after the word thread or session, or in the
+# link of a Claude session. The comment must name the cloud too: a local thread is no cloud worker.
+THREAD_RE = re.compile(
+    r"(?:--cloud\s+(?:--json\s+)?|\b(?:thread|session)(?:\s+id)?\s*(?:is\b|[:=])?\s*[`\"'(]*|claude\.ai/code/)"
+    r"(?:(?P<codex>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|(?P<claude>(?:session|cse)_[A-Za-z0-9]+))\b", re.I)
+_looked = {}  # (repo, n) -> (time, answer) of _on_github
+
+
+class Unread(RuntimeError):
+    """The card is marked for the cloud, but the comments that name its thread were not read."""
+
+
+def thread_in(text):
+    """(provider, thread id) of the cloud thread that a comment records, or None. Quoted lines do not
+    count."""
+    text = '\n'.join(x for x in (text or '').splitlines() if not x.lstrip().startswith('>'))
+    m = THREAD_RE.search(text) if re.search(r'\bcloud\b', text, re.I) else None
+    return m and (('codex', m['codex'].lower()) if m['codex'] else ('claude', m['claude']))
+
+
+def default_gql():
+    from .advance import hr_gate
+    return hr_gate()['gql']
+
+
+def cloud_worker(repo, n, gql=None):
+    """The cloud worker of issue or PR repo#n, or None: {repo, pr, provider, thread, hand, status, branch}.
+
+    Two kinds count:
+      - a record of this host (the swarm started it), unless its run failed;
+      - with no such record (no state file is normal): the card is marked for the cloud, and a member's
+        comment records a thread. The mark is the `cloud` label, or an Agent field that names the
+        cloud, on the item or on an issue that the PR closes. The newest comment wins. hand is True.
+
+    Raises when GitHub cannot be read (Unread: the card has the mark). One GitHub answer is used for
+    LOOKUP_TTL s, so the checks of one pass read a card once."""
+    n = int(n)
+    mine = [r for r in records().values() if r.get('repo') == repo and n in (int(r['pr']), r.get('issue'))]
+    for r in mine:
+        if r.get('status') in TAKES + (UNSURE,):
+            return dict(repo=repo, pr=int(r['pr']), provider=r['agent'], thread=r.get('thread'),
+                        hand=bool(r.get('hand')), status=r['status'], branch=r.get('branch'), why=r.get('last'))
+    at, w = _looked.get((repo, n), (None, None))
+    if at is None or time.time() - at >= LOOKUP_TTL:
+        w, now = _on_github(gql or default_gql(), repo, n), time.time()
+        for k in [k for k, v in list(_looked.items()) if now - v[0] >= LOOKUP_TTL]:
+            _looked.pop(k, None)
+        _looked[repo, n] = (now, w)
+    # the thread of a run that failed takes nothing more: the card needs a new worker
+    return None if w and w['thread'] in [r.get('thread') for r in mine] else w and dict(w)
+
+
+def find(repo, n, gql=None):
+    """cloud_worker for a caller that must go on when GitHub cannot be read. A card with the mark whose
+    thread was not read is a cloud worker with no thread, so no local worker takes its place. With
+    nothing known the answer is None: the card is a local one, as before."""
+    try:
+        return cloud_worker(repo, n, gql)
+    except Unread as e:
+        return dict(repo=repo, pr=int(n), provider=None, thread=None, hand=True, status=None, branch=None, why=str(e))
+    except Exception as e:
+        records()  # a broken state file still raises: no second worker starts
+        _event('lookup-failed', dict(repo=repo, pr=n), error=f"{type(e).__name__}: {str(e)[:200]}")
+        return None
+
+
+def at_work(w):
+    """True when a stall check must leave the card of cloud worker w alone: a turn runs or maybe runs, or a
+    person started the thread. An idle worker of the swarm is False: its thread can be resumed."""
+    return bool(w and (w['hand'] or w['status'] in LIVE + (UNSURE,)))
+
+
+def _on_github(gql, repo, n):
+    if not gql:
+        return None
+    owner, name = repo.split('/')
+    d = gql(MARK_Q, owner=owner, name=name, n=n)
+    it = ((d or {}).get('repository') or {}).get('issueOrPullRequest') or {}
+    issues = [((i.get('repository') or {}).get('nameWithOwner') or repo, int(i['number']), i)
+              for i in (it.get('closingIssuesReferences') or {}).get('nodes') or [] if i and i.get('number')]
+    if _marked(gql, repo, n, it):
+        ask = [(repo, n)] + [(r, i) for r, i, _ in issues]
+    else:
+        ask = [(r, i) for r, i, node in issues if _marked(gql, r, i, node)]
+        if not ask:
+            return None
+        ask.append((repo, n))
+    try:
+        found = [t for t in (_thread_of(gql, r, i) for r, i in ask) if t]
+    except Exception as e:
+        raise Unread(f"{repo}#{n} is marked for the cloud, but its thread was not read: {type(e).__name__}: "
+                     f"{str(e)[:200]}") from e
+    if not found:
+        return None
+    _, provider, thread = max(found)
+    return dict(repo=repo, pr=n, provider=provider, thread=thread, hand=True, status=None,
+                branch=it.get('headRefName'), why=None)
+
+
+def _marked(gql, repo, n, node):
+    """True when the `cloud` label or the Agent field of the card says that it runs in the cloud."""
+    from . import board, boards, tslaunch, workeragent
+    if workeragent.is_cloud((node.get('labels') or {}).get('nodes')):
+        return True
+    b = board.for_repo(repo)
+    if not b:
+        return False
+    for it in (node.get('projectItems') or {}).get('nodes') or []:
+        if it and (it.get('project') or {}).get('id') == b.id:
+            return workeragent.field_is_cloud((it.get('agent') or {}).get('name'))
+    if not boards.cross_owner(b, repo):
+        return False
+    item, _ = boards.content_item(gql, b, repo, n)  # the item of another owner's board is not in the node
+    d = gql(tslaunch.AGENT_Q, id=item) if item else None
+    return workeragent.field_is_cloud((((d or {}).get('node') or {}).get('agent') or {}).get('name'))
+
+
+def _thread_of(gql, repo, n):
+    """(time, provider, thread) of the newest comment of a member on repo#n that records a cloud
+    thread, or None."""
+    owner, name = repo.split('/')
+    before = None
+    while True:
+        d = gql(COMMENTS_Q, owner=owner, name=name, n=n, before=before)
+        got = (((d or {}).get('repository') or {}).get('issueOrPullRequest') or {}).get('comments') or {}
+        for c in reversed(got.get('nodes') or []):
+            t = thread_in(c.get('body')) if c and c.get('authorAssociation') in MEMBERS else None
+            if t:
+                return (c.get('createdAt') or '', *t)
+        page = got.get('pageInfo') or {}
+        if not page.get('hasPreviousPage') or not page.get('startCursor'):
+            return None
+        before = page['startCursor']
+
+
+def send(w, text, host=None):
+    """(ok, note): text to cloud worker w (an answer of cloud_worker or find). ok is True also when the
+    text is queued: the poll sends it. Never raises."""
+    k = key(w['repo'], w['pr'])
+    if w['hand'] and not w['thread']:
+        return False, w.get('why') or f"{k}: its cloud thread is not known"
+    try:
+        return tell(w['repo'], w['pr'], text, host=host, adopt=w if w['hand'] else None)
+    except Exception as e:
+        _event('tell-failed', dict(w, agent=w['provider']), error=f"{type(e).__name__}: {str(e)[:200]}")
+        return False, f"{k}: not sent to its cloud thread: {type(e).__name__}: {str(e)[:200]}"
 
 
 def _lock(k):
@@ -554,13 +725,20 @@ def _post_thread(host, k):
 
 # -- a follow-up -------------------------------------------------------------------------------
 
-def tell(repo, n, text, host=None):
+def tell(repo, n, text, host=None, adopt=None):
     """(ok, note): send text to the cloud worker of PR repo#n. ok is True also when the text is
-    queued (a turn runs, or the send failed): the poll sends it. False when no worker takes it."""
+    queued (a turn runs, or the send failed): the poll sends it. False when no worker takes it.
+    adopt: the cloud_worker answer of a thread that a person started. With no worker on record, it
+    gets a record until the text is sent and its turn ended."""
     host = host or Host()
     k = key(repo, n)
     with _lock(k):
         r = record(repo, n)
+        if adopt and (not r or r['status'] == FAILED):
+            r = dict(repo=repo, pr=int(n), branch=adopt.get('branch'), issue=None, agent=adopt['provider'], env=None,
+                     thread=adopt['thread'], status=FINISHED, hand=True, posted=True, at=host.now(),
+                     pending=[cloud_text(text, adopt['provider'])])  # in one write: the poll drops one with no text
+            _rw(lambda d: d.__setitem__(k, r))
         if not r or r['status'] not in TAKES:
             return False, _look(r) if r and r['status'] == UNSURE else f"{k}: no cloud worker takes a follow-up"
         text = cloud_text(text, r['agent'])
@@ -601,8 +779,7 @@ def _flush(host, k):
                 return gone
             _claude_call(host, r['repo'], claude_argv(None, session=r['thread']), t)
         except Exception as e:
-            _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
-            return f"{k}: not sent ({type(e).__name__}: {str(e)[:160]}); it is queued and the poll sends it"
+            return _unsent(host, k, r, e)
 
         def sent(d, t=t):
             d[k]['pending'] = [x for x in d[k].get('pending') or [] if x != t]
@@ -610,6 +787,26 @@ def _flush(host, k):
         _rw(sent)
     _event('told', r, note=q[-1])
     return f"{k}: follow-up sent to its claude cloud session {r['thread']}"
+
+
+def _unsent(host, k, r, e):
+    """The note of a send that failed. The text stays queued. For a thread that a person started there are
+    MAX_TRIES tries, RETRY s apart: nobody checked that this host can reach it."""
+    why = f"{type(e).__name__}: {str(e)[:160]}"
+    _event('tell-failed', r, error=why)
+    if r.get('hand'):
+        tries = int(r.get('tries') or 0) + 1
+        if tries >= MAX_TRIES:
+            return _give_up(k, r, tries, why)
+        _update(k, tries=tries, retry_at=host.now() + RETRY)
+    return f"{k}: not sent ({why}); it is queued and the poll sends it"
+
+
+def _give_up(k, r, tries, why):
+    """A text for a thread that a person started cannot be sent: only logged (tangentswarm #1054)."""
+    drop(r['repo'], r['pr'])
+    _event('gave-up', r, error=why[:300])
+    return f"{k}: not sent to its {r['agent']} cloud thread {r['thread']} after {tries} tries ({why[:200]}): logged only"
 
 
 def _resume(host, k, text, pending=()):
@@ -622,8 +819,7 @@ def _resume(host, k, text, pending=()):
             return gone
         got = _spawn(host, r, text, thread=r['thread'])
     except Exception as e:
-        _event('tell-failed', r, error=f"{type(e).__name__}: {str(e)[:200]}")
-        return f"{k}: not sent ({type(e).__name__}: {str(e)[:160]}); it is queued and the poll sends it"
+        return _unsent(host, k, r, e)
 
     def fn(d):
         d[k]['pending'] = [x for x in d[k].get('pending') or [] if x not in pending]
@@ -654,6 +850,14 @@ def poll(host=None, out=None):
     return notes
 
 
+def _poll_hand(host, k, r):
+    """An idle record of a thread that a person started: send what waits, else forget the record."""
+    if not r.get('pending'):
+        drop(r['repo'], r['pr'])
+        return None
+    return _flush(host, k) if host.now() >= float(r.get('retry_at') or 0) else None
+
+
 def _poll_codex(host, k):
     with _lock(k):
         r = records().get(k)
@@ -662,6 +866,8 @@ def _poll_codex(host, k):
         now = host.now()
         if r['status'] == HANDING and now - float(r.get('handing_at') or 0) <= HANDING_TTL:
             return None
+        if r.get('hand') and r['status'] == FINISHED:
+            return _poll_hand(host, k, r)
         if r['status'] == FINISHED:
             _post_thread(host, k)
             return _flush(host, k) if r.get('pending') else _prune(host, k, r)
@@ -692,7 +898,7 @@ def _poll_codex(host, k):
     except Exception as e:
         return _not_handed(host, k, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
     with _lock(k):
-        if state == 'gone':
+        if state == 'gone' or (r.get('hand') and not (records().get(k) or {}).get('pending')):
             drop(r['repo'], r['pr'])
         else:
             _update(k, status=FINISHED, handing_at=None, hands=None, hand_at=None, tries=None, checked=now,
@@ -739,6 +945,8 @@ def _finish(host, r, message):
     q = question_of(message)
     if q:
         return f"{k}: the cloud worker asks: {host.ask(r['repo'], r['pr'], q)}", None
+    if r.get('hand'):  # the person who started the thread says when its work is done
+        return f"{k}: its cloud thread ended the turn of the swarm's text at {pr['head'][:8]}", None
     if pr['head'] == r.get('start_head'):
         host.tell_owner(r['repo'], r['pr'], pr['head'], f"no-commit:{r.get('unit')}",
                         f"the codex cloud worker of {k} ended its run with no commit on {r['branch']}. "
@@ -760,6 +968,8 @@ def _lost(host, k, r, run):
     if r.get('thread') and tries < MAX_TRIES:
         _update(k, status=LOST, tries=tries, retry_at=now + RETRY, last=why[:300])
         return f"{k}: its cloud run stopped ({why[:200]}); resumed after {RETRY} s ({tries} of {MAX_TRIES})"
+    if r.get('hand'):
+        return _give_up(k, r, tries, why)
     gone = _closed(host, k, r)
     if gone:
         return gone
@@ -787,6 +997,8 @@ def _poll_claude(host, k):
         if not r or r['status'] not in TAKES:
             return None
         now = host.now()
+        if r.get('hand'):
+            return _poll_hand(host, k, r)
         if r['status'] == STARTING:  # the start died between the claim and the answer
             if now - float(r.get('at') or 0) > 2 * CALL_TIMEOUT:
                 host.tell_owner(r['repo'], r['pr'], r['start_head'], 'unsure', _look(r))  # first: a fail is tried again

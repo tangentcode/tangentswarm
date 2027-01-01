@@ -201,6 +201,7 @@ CODEX_PASSED = ("CODEX-PASSED RULE: Codex has passed this PR on {head}. If this 
                 "add it to this PR and do not push for it: ask the coordinator through needs_input to file a new "
                 "issue for the feature, which then gets its own PR, and leave this PR unchanged. Fixes for review "
                 "findings and bugs in this PR's own change still go on this PR.")
+CLOUD_NO_WAKE = ('CI failed', 'Codex findings')  # tangentswarm #1054: a relay that a cloud thread did not take
 P6_NO_WAKE = ('Codex findings',)  # tangentswarm #99: on Project 6, no live worker is logged only
 
 
@@ -1601,7 +1602,23 @@ class Executor:
         return self.once('relay', n, lambda: self._to_worker(n, text), done=lambda r: bool(r and r[0]),
                          skipped=(True, 'sent before the rate limit'))
 
+    def cloud_of(self, n):
+        """The cloud worker of PR n (cloudworkers.cloud_worker, tangentswarm #1054), or None. A rate limit or
+        a tooling error raises: the delivery is held and runs again. Any other failed read is a note."""
+        from . import cloudworkers, gqlmeter, proc
+        try:
+            return cloudworkers.cloud_worker(self.repo, n, self.g.get('gql'))
+        except Exception as e:
+            if gqlmeter.limited(e) or proc.transient(e):
+                raise
+            self.note(f"{self.repo}#{n}: its cloud worker was not read: {type(e).__name__}: {str(e)[:160]}")
+            return cloudworkers.find(self.repo, n, self.g.get('gql')) if isinstance(e, cloudworkers.Unread) else None
+
     def _to_worker(self, n, text):
+        cloud = self.cloud_of(n)
+        if cloud:
+            from . import cloudworkers
+            return cloudworkers.send(cloud, text)
         if self.give:
             return self.give(n, text)
         if not self.platform():  # #99: the live Claude in a worktree on the PR's head branch
@@ -1666,7 +1683,8 @@ class Executor:
         passed_rule: add CODEX_PASSED when Codex has passed the head (tangentswarm #179).
         tangentswarm #146: a Ready PR fixed in place (flow.fixing) gets the relay and stays in Ready.
         tangentswarm #99: Codex findings on a Project 6 PR with no live worker never wake
-        swarmbot; they are one deduped log line (the worker polls its own review)."""
+        swarmbot; they are one deduped log line (the worker polls its own review).
+        tangentswarm #1054: so is a CI failure that a cloud worker did not take: no local worker is missing."""
         from . import advance
         details = advance.codex_details(self.g['gql'], n, self.repo)
         state = (details.get('state') or 'OPEN')
@@ -1677,6 +1695,9 @@ class Executor:
             text += self.codex_passed(n, details)
         ok, said = self.to_worker(n, text)
         if not ok:
+            if why in CLOUD_NO_WAKE and self.cloud_of(n):
+                return self.log_once(n, f"{self.repo}#{n}: {why}; its cloud worker did not take the relay ({said}): "
+                                        "logged only, no swarmbot wake", key=f"{self.repo}:nocloud:{n}:{why[:40]}")
             if not self.platform() and why in P6_NO_WAKE:
                 return self.log_once(n, f"{self.repo}#{n}: {why}; no live worker took the relay ({said}): logged only, "
                                         "no swarmbot wake", key=f"{self.repo}:noworker:{n}:{why[:40]}")

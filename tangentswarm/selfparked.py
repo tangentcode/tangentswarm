@@ -37,6 +37,9 @@ An action that fails is tried again after ERROR_WAIT s, and after MAX_FAILS fail
 told. The full call that was denied can hold a secret, so no comment has it: only the tool, its
 description or file, and the reason.
 
+A card whose worker runs in the cloud is left alone, also when a person started the cloud thread
+(cloudworkers.cloud_worker, tangentswarm #1054). Nothing local is resumed or started for it.
+
 An issue in Active with no open PR and no launch in flight has no worker either. The sanity check
 reports it on the platform board. For the other boards this pass tells SwarmBot (active_pass).
 
@@ -57,6 +60,7 @@ GRACE = int(os.environ.get('SWARM_SELFPARK_GRACE', '60'))  # s with no worker be
 START_GRACE = int(os.environ.get('SWARM_SELFPARK_START_GRACE', '600'))
 MAX_TRIES = int(os.environ.get('SWARM_SELFPARK_MAX_TRIES', '2'))  # resumes per PR head
 RETRY_EVERY = int(os.environ.get('SWARM_SELFPARK_RETRY', '600'))  # s between two resumes
+CLOUD_EVERY = int(os.environ.get('SWARM_SELFPARK_CLOUD', '600'))  # s before a cloud worker is looked up again
 ERROR_WAIT = int(os.environ.get('SWARM_SELFPARK_ERROR_WAIT', '300'))  # s after a failed action
 MAX_FAILS = int(os.environ.get('SWARM_SELFPARK_MAX_FAILS', '3'))  # failures in a row before SwarmBot is told
 REALERT = int(os.environ.get('SWARM_SELFPARK_REALERT', '14400'))  # s between two "a person must look" alerts
@@ -326,6 +330,11 @@ class Ops:
         from . import sweep
         return sweep.busy_now(c)
 
+    def cloud(self, c):
+        """True when a cloud worker has issue or PR c, and nothing must resume it."""
+        from . import cloudworkers
+        return cloudworkers.at_work(cloudworkers.cloud_worker(c['repo'], c['n'], self.g['gql']))
+
     def history(self, c):
         owner, name = c['repo'].split('/')
         d = self.g['gql'](HISTORY_Q, owner=owner, name=name, n=int(c['n']))
@@ -503,7 +512,12 @@ def _one(c, k, rec, parked, ops, now, dry):
     since = rec.setdefault('since', now)
     if now - since < (GRACE if parked else START_GRACE) or now - rec.get('error_at', 0) < ERROR_WAIT:
         return None
-    if ops.in_flight(c, row):
+    if now - rec.get('cloud_at', 0) < CLOUD_EVERY or ops.in_flight(c, row):
+        return None
+    if ops.cloud(c):  # tangentswarm #1054
+        rec['cloud_at'] = now
+        for x in ('fails', 'error_at'):
+            rec.pop(x, None)
         return None
     # the snapshot can be old: the card and the worker are read again right before the action
     fresh = ops.card(c)
@@ -633,6 +647,14 @@ def active_pass(ops, cards, repos, d, now, dry, listed=store_active, flying=None
                 continue
             if tracking.alone(b, tracking.labels_of(it)):  # tangentswarm #1017: it is worked outside the swarm
                 rec['alone_at'] = now  # read again after REALERT s: it can be opted in later
+                continue
+            try:
+                cloud = ops.cloud(dict(repo=repo, n=n))
+            except Exception as e:  # not known: the next pass looks again
+                lines.append(f"self-parked: {repo}#{n}: its cloud worker was not read: {type(e).__name__}: {str(e)[:160]}")
+                continue
+            if cloud:  # tangentswarm #1054: its thread has no PR yet
+                rec['alone_at'] = now
                 continue
             text = (f"{repo}#{n} is in {board.ACTIVE} with no open PR, no worker and no launch on its way. "
                     "Start it again, or move it back to Backlog.")
