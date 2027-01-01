@@ -409,7 +409,8 @@ def read_labels(g):
     return blocked.label_findings((g or {}).get('gql'))
 
 
-def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False, combined=()):
+def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False, combined=(),
+          cloud=None):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
     a launch in flight (Active before its draft PR); hold_prs: {(repo, n)} of PRs whose Claude
     is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79).
@@ -418,7 +419,8 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
     parked record was not read, so no-live-claude is not checked in this pass.
     left_ni: {(repo, n)} of PRs seen in Needs Input in the last NI_GRACE s (#286). held: the
     platform start hold is on (#286): a platform PR waits for its start, it is not stuck.
-    combined: {(repo, n)} of the PRs that may close several Active issues (combined_prs, #988)."""
+    combined: {(repo, n)} of the PRs that may close several Active issues (combined_prs, #988).
+    cloud(card): True when the PR has a cloud worker (cloud_test, #1054); asked only before a finding."""
     out, unknown = [], {}
     for c in cards:
         what = f"{'PR' if c['kind'] == 'pr' else 'issue'} {c['repo']}#{c['n']}"
@@ -459,7 +461,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
                                              f"{len(names)} open card(s): {', '.join(sorted(names)[:10])}"
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
-    out += _claude_rules(cards, claudes, hold_prs, parked, left_ni, held)
+    out += _claude_rules(cards, claudes, hold_prs, parked, left_ni, held, cloud)
     out += _active_rules(cards, hold_issues, combined)
     return sorted(out, key=lambda f: f['key'])
 
@@ -475,7 +477,24 @@ def _cloud(card):
     return workeragent.is_cloud(set(card.get('labels') or ()) | set(card.get('route_labels') or ()))
 
 
-def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
+def cloud_test(gql, failed=None):
+    """cloud(card) for check: the shared check of cloudworkers (tangentswarm #1054). It also sees an
+    Agent field that names the cloud, which the card does not hold. A read that fails is no finding in
+    this pass, and the error goes in failed['cloud']: the pass runs again."""
+    from . import cloudworkers
+
+    def cloud(c):
+        try:
+            return bool(cloudworkers.cloud_worker(c['repo'], c['n'], gql))
+        except Exception as e:
+            if failed is None:
+                raise
+            failed['cloud'] = f"{c['repo']}#{c['n']}: {type(e).__name__}: {str(e)[:200]}"
+            return True
+    return cloud
+
+
+def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False, cloud=None):
     out = []
     by_root = {}
     for c in claudes:
@@ -510,7 +529,8 @@ def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
         if _cloud(c):  # #1046: its worker runs in a cloud, also one that the swarm did not start
             continue
         keys = {c['branch'], branch_slug(c['branch'])}
-        if not any((_repo_name(c['repo']), k) in live or (None, k) in live for k in keys):
+        if not any((_repo_name(c['repo']), k) in live or (None, k) in live for k in keys) \
+                and not (cloud and cloud(c)):
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
                                                  f"runs in a worktree on its branch {c['branch']}, and it has "
                                                  "no parked session to resume",
@@ -908,7 +928,8 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     # #286: a PR that just left Needs Input, or a platform PR behind the start hold, waits for a Claude
     left_ni = needs_input_seen(cards, now, record=record)
     found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
-                  parked, left_ni, start_held(), combined_prs(cards, g.get('gql'), failed))
+                  parked, left_ni, start_held(), combined_prs(cards, g.get('gql'), failed),
+                  cloud_test(g.get('gql'), failed))
     if menus is None:  # tangentswarm #366: a Claude on its /exit menu is blocked, not idle
         from . import exitmenu
         try:

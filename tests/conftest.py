@@ -165,6 +165,11 @@ def isolated_state(tmp_path, monkeypatch):
     # blocker. A test that needs blockers sets blockers._gh (or passes sh) itself.
     from tangentswarm import blockers
     monkeypatch.setattr(blockers, '_gh', lambda argv: '[[]]')
+    # tangentswarm #1054: the cloud-worker lookup with no gql of its own reads nothing in a test, and no
+    # answer stays for the next test. A test that needs GitHub's answer passes a gql (tests/cloudfake.py).
+    from tangentswarm import cloudworkers
+    monkeypatch.setattr(cloudworkers, 'default_gql', lambda: None)
+    monkeypatch.setattr(cloudworkers, '_looked', {})
     # tangentswarm #517: the open-PR read never runs gh in a test; by default no open PR covers an
     # issue. A test that needs open PRs sets covered._gh (or passes sh) itself.
     from tangentswarm import covered

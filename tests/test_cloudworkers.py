@@ -808,3 +808,186 @@ def test_the_daemon_polls_on_its_time():
     p.poll_cloud(now=9e9, poll=bad, thread=False)  # never raises, and gives its lock back
     p.poll_cloud(now=9.1e9, poll=lambda: ran.append(1), thread=False)
     assert len(ran) == 3
+
+
+# -- one check for every caller: threads that a person started (tangentswarm #1054) ----------------
+
+import cloudfake as G  # noqa: E402
+
+
+@pytest.mark.parametrize('mark', ['label', 'field'])
+@pytest.mark.parametrize('text, provider, thread', [
+    (G.BY_HAND, 'codex', G.CODEX),
+    (G.CLAUDE_BY_HAND, 'claude', G.CLAUDE),
+    (f'Started a Claude cloud worker.\n\nSession id: `{G.CLAUDE}`', 'claude', G.CLAUDE),
+])
+def test_a_thread_by_hand_is_found_with_no_state_file(mark, text, provider, thread):
+    gh = G.by_hand(TS, PR, mark, text)
+    assert not C.state_path().exists()
+    w = C.cloud_worker(TS, PR, gh.gql)
+    assert (w['provider'], w['thread'], w['hand'], w['branch']) == (provider, thread, True, f'b{PR}') and C.at_work(w)
+    assert C.cloud_worker(TS, 3, gh.gql)['thread'] == thread  # the issue itself
+    assert C.cloud_worker(METH, PR, gh.gql) is None           # the same number in another repo
+
+
+def test_the_thread_comment_of_the_swarm_is_found_when_the_state_file_is_lost():
+    h = Host()
+    codex(h)
+    C.state_path().unlink()
+    gh = G.by_hand(TS, PR, text=h.posts[0][1].removeprefix('body='))
+    assert C.cloud_worker(TS, PR, gh.gql)['thread'] == T1
+
+
+def test_the_agent_field_on_a_board_of_another_owner(monkeypatch):
+    repo = 'tangentproofs/conway-knots'
+    monkeypatch.setattr(board, 'for_repo', lambda r, b=board.for_repo(TS): b)
+    assert C.cloud_worker(repo, 7, G.by_hand(repo, 7, 'field').gql)['thread'] == G.CODEX
+
+
+@pytest.mark.parametrize('kw', [
+    dict(labels=[]),                                                     # a thread, but no mark
+    dict(labels=[], field='codex'),                                      # an agent, but not in the cloud
+    dict(comments=[]),                                                   # the mark, but no thread
+    dict(comments=[('t', f'codex exec resume {G.CODEX} in the cloud?')]),     # a local thread
+    dict(comments=[('t', '> ' + G.BY_HAND + '\n\nIs the cloud thread gone?')]),  # a quote
+    dict(by='NONE'),                                                     # not a member
+])
+def test_what_is_no_cloud_worker(kw):
+    gh = G.GitHub().item(TS, PR, closes=[(TS, 3)])
+    gh.item(TS, 3, **{**dict(labels=['cloud'], comments=[('t', G.BY_HAND)]), **kw})
+    assert C.cloud_worker(TS, PR, gh.gql) is None
+
+
+def test_the_newest_thread_wins_on_any_page():
+    new = G.BY_HAND.replace(G.CODEX, T1)
+    gh = G.GitHub().item(TS, PR, closes=[(TS, 3)], comments=[('2027-01-02', new), ('2027-01-03', 'ok')])
+    gh.item(TS, 3, labels=['Cloud'], comments=[('2027-01-01', G.BY_HAND)])
+    assert C.cloud_worker(TS, PR, gh.gql)['thread'] == T1
+
+
+def test_one_github_read_serves_a_pass(monkeypatch):
+    gh = G.by_hand(TS, PR)
+    C.cloud_worker(TS, PR, gh.gql)
+    n = len(gh.asked)
+    assert C.cloud_worker(TS, PR, gh.gql) and C.find(TS, PR, gh.gql) and len(gh.asked) == n
+    monkeypatch.setattr(C, 'LOOKUP_TTL', 0)
+    gh.items[TS, 3]['labels'] = []  # the label was taken off
+    assert C.cloud_worker(TS, PR, gh.gql) is None
+
+
+def test_a_record_of_this_host_needs_no_read_and_a_failed_run_is_no_worker():
+    h = Host()
+    codex(h)
+    gh = G.by_hand(TS, PR, text=h.posts[0][1].removeprefix('body='))
+    w = C.cloud_worker(TS, PR, gh.gql)
+    assert w['thread'] == T1 and not w['hand'] and C.at_work(w) and gh.asked == []
+    C._update(KEY, status=C.FINISHED)
+    assert not C.at_work(C.cloud_worker(TS, PR, gh.gql))  # its thread can be resumed
+    C._update(KEY, status=C.FAILED)
+    assert C.cloud_worker(TS, PR, gh.gql) is None  # the comment names the thread that failed
+    C._looked.clear()
+    gh.items[TS, 3]['comments'].append(dict(createdAt='2027-01-02', body=G.BY_HAND, authorAssociation='OWNER'))
+    assert C.cloud_worker(TS, PR, gh.gql)['thread'] == G.CODEX  # a person started a new one
+
+
+def test_a_failed_read_hides_no_mark():
+    gh = G.by_hand(TS, PR)
+    gh.fail = 'comments(last'
+    w = C.find(TS, PR, gh.gql)
+    assert w['thread'] is None and C.send(w, 'Fix CI')[0] is False and C.records() == {}
+    gh.fail = 'closingIssuesReferences'
+    assert C.find(TS, PR, gh.gql) is None
+
+
+def hand(provider='codex'):
+    return C.cloud_worker(TS, PR, G.by_hand(TS, PR, text=G.BY_HAND if provider == 'codex' else G.CLAUDE_BY_HAND).gql)
+
+
+def test_a_text_goes_to_the_codex_thread_of_a_person_and_the_pr_is_not_handed_off():
+    h = Host(log=ev(type='thread.started', thread_id=G.CODEX))
+    ok, note = C.send(hand(), 'Fix CI', h)
+    assert ok and h.spawns == [(['exec', 'resume', '--cloud', '--json', G.CODEX, '-'], 'Fix CI')]
+    C.poll(h)
+    assert C.running(TS, n=PR)
+    h.pr['head'] = H1
+    h.end(say('Fixed.'), DONE)
+    C.poll(h)
+    assert C.records() == {} and (h.dones, h.told, h.asked, h.posts) == ([], [], [], [])
+
+
+def test_a_busy_thread_of_a_person_gets_the_text_after_its_turn():
+    h = Host(log='')
+    C.send(hand(), 'Fix CI', h)
+    h.end(err=f'the thread {C.ACTIVE_TURN}')
+    C.poll(h)
+    assert C.record(TS, PR)['status'] == C.LOST and C.record(TS, PR)['pending'] == ['Fix CI']
+    h.t += C.RETRY
+    h.up = True
+    C.poll(h)
+    assert len(h.spawns) == 2 and h.spawns[1][1].endswith('Fix CI') and h.told == []
+
+
+@pytest.mark.parametrize('provider, what', [('codex', 'spawn'), ('claude', 'call')])
+def test_a_text_that_cannot_be_sent_is_tried_then_only_logged(provider, what):
+    h = Host()
+    h.fail[what] = OSError('no route')
+    ok, note = C.send(hand(provider), 'Fix CI', h)
+    for _ in range(C.MAX_TRIES + 1):
+        C.poll(h)  # too early: no try
+        h.t += C.RETRY
+        C.poll(h)
+    assert C.records() == {} and h.told == [] and 'OSError' in note
+
+
+def test_a_refused_thread_is_only_logged():
+    h = Host(log='')
+    C.send(hand(), 'Fix CI', h)
+    h.end(err='no such thread')
+    for _ in range(2 * C.MAX_TRIES):  # one poll sends the text again, the next one reads the refusal
+        C.poll(h)
+        h.write('', 'no such thread')
+        h.t += C.RETRY
+    assert C.records() == {} and h.told == []
+
+
+def test_a_claude_session_of_a_person_gets_the_text_once():
+    h = Host()
+    w = hand('claude')
+    assert C.send(w, 'Fix CI', h)[0]
+    assert h.calls == [(['-p', '--cloud', G.CLAUDE, '--output-format', 'json'], 'Fix CI')]
+    C.poll(h)
+    assert C.records() == {} and len(h.calls) == 1 and h.told == []
+
+
+def test_send_never_raises(monkeypatch):
+    monkeypatch.setattr(C, 'tell', lambda *a, **k: 1 / 0)
+    assert C.send(hand(), 'Fix CI', Host())[0] is False
+
+
+def test_the_local_paths_see_the_thread_of_a_person(monkeypatch):
+    """No local session is woken or started, and the relays go to the thread."""
+    from tangentswarm import blocked
+    h = Host()
+    monkeypatch.setattr(C, 'Host', lambda: h)
+    monkeypatch.setattr(C, 'default_gql', lambda: G.by_hand(TS, PR).gql)
+    assert blocked._p6_has_worker(TS, PR, f'b{PR}') and not blocked._p6_has_worker(METH, PR, f'b{PR}')
+    assert G.CODEX in C.blocks_wake(TS, f'b{PR}', PR) and C.blocks_wake(TS, f'b{PR}') is None
+    assert slots.tell_p6(TS, PR, f'b{PR}', 'Fix P1')[0] and h.spawns[0][1] == 'Fix P1'
+    C.drop(TS, PR)
+    assert slots.revive_p6(TS, PR, 'Fix P2', branch_of=lambda *a: f'b{PR}', out=lambda s: None) == 0
+    assert h.spawns[1][1] == 'Fix P2'
+
+
+def test_two_relays_and_a_poll_at_once_lose_no_text_and_start_one_turn():
+    h, w = Host(log=ev(type='thread.started', thread_id=G.CODEX)), hand()
+    jobs = [threading.Thread(target=f) for f in (lambda: C.send(w, 'Fix CI', h), lambda: C.poll(h),
+                                                 lambda: C.send(w, 'Fix P1', h))]
+    for j in jobs:
+        j.start()
+    for j in jobs:
+        j.join()
+    first = h.spawns[0][1]
+    assert len(h.spawns) == 1 and sorted([first, *C.record(TS, PR)['pending']]) == ['Fix CI', 'Fix P1']
+    h.end(DONE)
+    C.poll(h)  # the end of the turn sends the other text, and the record stays for it
+    assert len(h.spawns) == 2 and C.running(TS, n=PR)

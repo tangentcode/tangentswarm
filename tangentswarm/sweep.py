@@ -19,6 +19,8 @@ and for each one only when ALL of these are true:
   - the card is not in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs
     Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked label
     (an intentional hold, tangentswarm #245)
+  - no cloud worker has it (not_in_cloud; tangentswarm #1054). An idle cloud worker that the swarm
+    started is resumed by its thread
 
 tangentswarm #547: a parked worker is not a live worker. Platform #735, #736, #782, #821 and
 #915 sat in In Progress for 5 days: each had a tmux window that ran a plain bash and a parked
@@ -454,6 +456,26 @@ def waiting_test(st=None, p6flying=None, p6kept=None, no_worker=None):
         # tangentswarm #474: a launch keyed by the PR (it closes no issue) waits as (repo, PR)
         return (c['repo'], int(c['n'])) in p6flying or any((c['repo'], int(i)) in p6flying for i, _ in c['issues'])
     return waiting
+
+
+def not_in_cloud(picks, gql, out=print):
+    """The picks with no cloud worker at work (cloudworkers.cloud_worker, tangentswarm #1054): a run, or a
+    thread that a person started. Only the picks are looked up, so a busy card costs no read. A pick
+    that cannot be read is left out: the next sweep looks again."""
+    from . import cloudworkers
+    left = []
+    for p in picks:
+        c = p[0]
+        try:
+            w = cloudworkers.cloud_worker(c['repo'], c['n'], gql)
+        except Exception as e:
+            out(f"sweep: {c['repo']}#{c['n']}: its cloud worker was not read: {type(e).__name__}: {str(e)[:160]}: no start")
+            continue
+        if cloudworkers.at_work(w):
+            out(f"sweep: {c['repo']}#{c['n']} has a {w['provider']} cloud worker ({w['thread']}): left alone")
+        else:
+            left.append(p)
+    return left
 
 
 # -- the sweep ------------------------------------------------------------------------------
@@ -1115,6 +1137,7 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
         live = live_set() if live is None else live
         parked, waiting = parked or parked_test(), waiting or waiting_test()
         picks = pick(cards, live, parked, waiting, now) + pick_parked(cards, live, parked, waiting, now)
+        picks = not_in_cloud(picks, gql, out)
     if fresh is None:
         def fresh(c):
             return board.pr_card(gql, c['repo'], c['n'], next((b for b in board.BOARDS if b.number == c['board']), None))

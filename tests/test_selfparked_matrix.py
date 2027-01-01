@@ -71,6 +71,7 @@ class Ops:
         self.live, self.coming, self.parked, self.the_stop = set(), set(), parked, stop
         self.did, self.pings, self.fail, self.flying, self.is_answered = [], [], {}, False, False
         self.closed_refs, self.on_post, self.ping_ok = set(), lambda: None, True
+        self.clouds = set()  # the issues and PRs with a cloud worker (tangentswarm #1054)
         self.events, self.t = [], T0   # GitHub's status changes: (time, from, to)
 
     def workers(self, now):
@@ -91,6 +92,11 @@ class Ops:
 
     def busy(self, c):
         return 'live now' if (sweep._name(c['repo']), c['branch']) in self.live else None
+
+    def cloud(self, c):
+        if self.fail.get('cloud'):
+            raise RuntimeError('cloud failed')
+        return (c['repo'], c['n']) in self.clouds
 
     def history(self, c):
         project = board.for_repo(c['repo']).id
@@ -719,3 +725,40 @@ def test_the_watchdog_runs_the_pass_each_minute(dry):
     w = WD.Watchdog(g={'gql': None}, dry=dry, out=lambda line: None, st=object(), panes=object(),
                     selfparked=lambda g, snap, now, dry: calls.append((snap, now, dry)) or ['x'])
     assert w.selfparked_pass('SNAP', T0) == ['x'] and calls == [('SNAP', T0, dry)]
+
+
+# -- cloud workers (tangentswarm #1054) --------------------------------------------------------
+
+@pytest.mark.parametrize('parked', [True, False])
+@pytest.mark.parametrize('repo', [board.PLATFORM_REPO, TS])
+def test_a_card_with_a_cloud_worker_is_left_alone(path, repo, parked):
+    ops = Ops(card(repo=repo), stop=stop(), parked=parked)
+    ops.clouds = {(repo, 876)}
+    t = settle(ops, path)
+    go(ops, path, t + S.REALERT)
+    assert ops.did == [] and ops.pings == []
+    ops.clouds = set()  # the label was taken off: a local worker is expected again
+    go(ops, path, t + S.REALERT + S.CLOUD_EVERY)
+    assert ops.pings
+
+
+def test_a_cloud_worker_that_cannot_be_read_starts_nothing(path):
+    ops = Ops(card(), stop=stop())
+    ops.fail['cloud'] = True
+    settle(ops, path)
+    assert ops.did == [] and ops.pings == []
+
+
+@pytest.mark.parametrize('mark', ['label', 'field'])
+def test_the_real_cloud_read(mark):
+    import cloudfake
+    ops = S.Ops({'gql': cloudfake.by_hand(TS, 876, mark).gql})
+    assert ops.cloud(card()) and ops.cloud(dict(repo=TS, n=3)) and not ops.cloud(card(877))
+
+
+def test_an_active_issue_with_a_cloud_thread_and_no_pr_is_not_told():
+    ops, d = Ops(), {}
+    ops.clouds = {(TS, 874)}
+    active(ops, d, T0)
+    active(ops, d, T0 + S.START_GRACE)
+    assert ops.pings == []

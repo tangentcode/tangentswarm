@@ -2529,3 +2529,57 @@ def test_the_status_page_marker_is_not_part_of_the_answer():
     ex = _answer_fake()
     ex.run(_michal_says(REPLY))
     assert 'Take B. Build it' in ex.relays[0][1]
+
+
+# -- a CI failure of a cloud worker (tangentswarm #1054) --------------------------------------------
+
+def cloud_ci(monkeypatch, tmp_path, mark='label', fail=None, host=None):
+    """A red CI run on PR 73 of Project 6: no local Claude, no state file, and a thread by hand."""
+    import cloudfake
+    from tangentswarm import advance, cloudworkers as C
+    gh, sent = cloudfake.by_hand(P6[0], 73, mark), []
+    gh.fail = fail
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    monkeypatch.setattr(C, 'binary', lambda agent: agent)
+
+    class Host(C.Host):
+        def cwd(self, repo):
+            return '/w'
+
+        def sh(self, argv):
+            return json.dumps(dict(state='open', draft=True, head='a' * 40, updated='u'))
+
+        def spawn(self, unit, argv, base, cwd):
+            if host:
+                raise host
+            sent.append((argv[-2], open(f'{base}.in').read()))
+    monkeypatch.setattr(C, 'Host', Host)
+    ex, _ = p6_fake(monkeypatch, tmp_path, P6[0], live=False)
+    old = ex._g['gql']
+    ex._g['gql'] = lambda q, **v: gh.gql(q, **v) if q in (C.MARK_Q, C.COMMENTS_Q) else old(q, **v)
+    ex.run(W.Action('ci', 73, args={'repo': P6[0], 'sha': 'a' * 40, 'conclusion': 'failure'}))
+    return ex, sent, gh
+
+
+@pytest.mark.parametrize('mark', ['label', 'field'])
+def test_a_ci_failure_goes_to_the_cloud_thread(monkeypatch, tmp_path, mark):
+    import cloudfake
+    ex, sent, gh = cloud_ci(monkeypatch, tmp_path, mark)
+    assert [t for t, _ in sent] == [cloudfake.CODEX] and 'fix the root cause' in sent[0][1]
+    assert ex.wakes == [] and ex.errors == []
+    assert len(gh.asked) == 3  # the marks, and the comments of the issue and the PR: once
+    ex.run(W.Action('ci', 73, args={'repo': P6[0], 'sha': 'a' * 40, 'conclusion': 'failure'}))
+    assert len(sent) == 1  # a duplicate event
+
+
+@pytest.mark.parametrize('kw', [
+    dict(fail='comments(last'),                # the thread cannot be read
+    dict(host=OSError('no codex here')),       # the send fails on each try
+])
+def test_a_ci_failure_that_no_cloud_thread_takes_is_only_logged(monkeypatch, tmp_path, kw):
+    from tangentswarm import cloudworkers as C
+    monkeypatch.setattr(C, 'MAX_TRIES', 1)
+    ex, sent, _ = cloud_ci(monkeypatch, tmp_path, **kw)
+    assert sent == [] and ex.wakes == [] and ex.errors == [] and ex.calls == []
+    assert len([d for d in ex.done if 'its cloud worker did not take the relay' in d]) == 1
+    assert not (W._seen().get('cifix') or {})  # the next red event tries again
