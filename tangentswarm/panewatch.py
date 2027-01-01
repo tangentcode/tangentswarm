@@ -52,6 +52,10 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             No keys are sent and no incident is filed (tangentswarm #611: its "esc to cancel"
             footer filed seven "menu" incidents, methodology #387 to #393). The report notes
             the reset time. A screen still there after that is a stall: like a menu, once
+  menu      Claude's permission prompt for an rm that it cannot check (rmprompt, tangentswarm
+            #1066), on a worker of any swarm board: No, then a message that says how to remove
+            the path. The worker goes on, and no incident is filed. A prompt that stays, comes
+            back too often, or a message that does not arrive goes to the board's bot
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
 
 Incident tickets (tangentswarm #180): the findings of one pass go into ONE combined incident
@@ -68,7 +72,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board, resumedialog, trustprompt, usagelimit
+from . import board, resumedialog, rmprompt, trustprompt, usagelimit
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -160,6 +164,19 @@ def is_worker(p):
     return slots.is_platform_worktree(top) and not (p.get('window') or '').startswith(COORDINATOR_PREFIXES)
 
 
+def rm_repo(p):
+    """The repo of the worker in pane p for an answer of the rm prompt (tangentswarm #1066), or
+    None for a pane that is not a swarm worker's. Not only platform: a worker tree that the
+    swarm made for another board, in a window that names its PR."""
+    from . import slots, stophook, tick
+    if is_worker(p):
+        return stophook.REPO
+    window = p.get('window') or ''
+    if window.startswith(COORDINATOR_PREFIXES) or tick.window_pr(window) is None:
+        return None
+    return slots.project6_repo(p.get('path'))
+
+
 def dirty_bits(wt):
     return ((['uncommitted changes'] if wt.get('dirty') else []) +
             ([f"{wt['ahead']} unpushed commit(s)"] if wt.get('ahead') else []) +
@@ -170,6 +187,9 @@ def decide(p, pr):
     """[(action, detail)] for one pane. p: the pane (cls, wt, screen); pr: its open board PR
     {number, col, draft, head} or None."""
     cls, wt = p.get('cls'), p.get('wt') or {}
+    if cls == 'menu' and rmprompt.on_prompt(p.get('screen')):  # tangentswarm #1066: every board
+        repo = rm_repo(p)
+        return [('rm', repo)] if repo else []
     if not is_worker(p) or cls in ('shell', 'new', 'working'):
         return []
     if cls == 'limit':  # tangentswarm #611: never keys; act waits for the reset on the screen
@@ -283,7 +303,7 @@ class PaneWatch:
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
                  report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None, trust=None,
-                 sent_back=None, redeliver=None, slot_runs=None):
+                 sent_back=None, redeliver=None, slot_runs=None, rm=None, tell_bot=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -297,6 +317,8 @@ class PaneWatch:
         self.said_held = {}  # pane id -> the hold reason last logged for it
         self.resume = resume or self._resume
         self.trust = trust or self._trust
+        self.rm = rm or self._rm
+        self.tell_bot = tell_bot or alerts.tell_methbot
         self.transcript = transcript or transcript_of
         self.procs = procs or self._procs
         self.slot_runs = slot_runs or self._slot_runs
@@ -414,6 +436,20 @@ class PaneWatch:
             if pr and (pr.get('col') == board.IN_PROGRESS or pr.get('draft')) and is_worker(p):
                 pr = dict(pr, sent_back=self.sent_back(pr['number']))  # read each pass (class 1)
             seen[p['id']] = p
+            off_rm = not self.dry and not rmprompt.on_prompt(screen)
+            if off_rm and p['claude'] and screen.strip() and rmprompt.stuck(p):  # a failed read says nothing
+                with contextlib.suppress(OSError):  # one pane never stops the pass; tried again next pass
+                    rmprompt.set_stuck(p, None)  # the next prompt of this pane is a new one
+            if off_rm and rmprompt.owed(p):
+                # tangentswarm #1066: before every other rule. Claude's "What should Claude do
+                # instead?" after a No is no question, and /exit or a handoff would drop the job
+                try:
+                    line = self.rm_tell(p, now)
+                except Exception as e:
+                    line = f"{p['id']} {p['window']}: rm prompt message failed: {type(e).__name__}: {str(e)[:200]}"
+                if line:
+                    done.append(line)
+                continue
             if pr and is_worker(p) and self.reported(pr['number']):
                 p['note'] = 'its agent reported recently: left to the report'
                 continue
@@ -425,6 +461,9 @@ class PaneWatch:
                 if line:
                     done.append(line)
         self.latest = seen
+        if seen and not self.dry:
+            with contextlib.suppress(OSError):  # tried again next pass
+                rmprompt.prune(seen.values(), now)
         self.save_report(now)
         if not self.dry:
             try:
@@ -560,6 +599,8 @@ class PaneWatch:
             if res['answered']:
                 return f"{tag}{where}: {resumedialog.note(res)}"
             return self.diagnose('resume', p, n, resumedialog.note(res))
+        if action == 'rm':
+            return self.refuse_rm(p, detail, now)
         if action in ('menu', 'frozen'):
             what = ('a menu blocks the Claude: ' + self._menu(p['screen'])) if action == 'menu' else \
                 f"the busy screen has not changed for {int((p.get('unchanged_s') or 0) // 60)} min"
@@ -587,6 +628,98 @@ class PaneWatch:
         if action == 'nudge':
             return self.nudge(p, n, tag, where, detail, now)
         return None
+
+    # -- Claude's rm permission prompt (tangentswarm #1066, rmprompt) ------------------------
+
+    def refuse_rm(self, p, repo, now):
+        """Answer No, then tell the worker how to go on. The message is owed on disk before the
+        Enter and settled only after it was sent, so a failed send or a restart tries again."""
+        if rmprompt.stuck(p):
+            return None  # the bot has it: no more keys
+        n = self.rm_pr(p)
+        where = f"{p['id']} {p['window']}"
+        given = rmprompt.noes(p, now)
+        if given >= rmprompt.MAX_NOES:
+            line = self.rm_stuck(p, repo, f"the worker is on Claude's rm permission prompt again after {given} "
+                                 "answers with No, so the swarm left the prompt open")
+            rmprompt.set_stuck(p, now)  # only after the bot was told
+            return line
+        res = self.rm(p['id'], n, repo, lambda reason: rmprompt.owe(p, reason, now))
+        if res is None:
+            return None  # it left the prompt since the capture
+        if not res['answered']:
+            rmprompt.settle(p)
+            if not res['keys'] or res['keys'][-1] != 'Enter':
+                # the screen changed, or another answer held the pane: look again before the bot gets it
+                if not rmprompt.on_prompt(self.cap(p['id'])[0]):
+                    return None
+            line = self.rm_stuck(p, repo, rmprompt.note(res))
+            rmprompt.set_stuck(p, now)
+            return line
+        rmprompt.count(p, now)
+        said = self.rm_tell(p, now, fresh=True)
+        return f"{where}: {rmprompt.note(res)}" + (f"; {said}" if said else '')
+
+    def rm_tell(self, p, now, fresh=False):
+        """Send the message that the worker of p is owed. fresh: right after the answer. Later
+        passes come here first: a Claude that works again was told by someone else."""
+        from . import tick
+        rec = rmprompt.owed(p)
+        if not rec:
+            return None
+        where = f"{p['id']} {p['window']}"
+        if not fresh:
+            if p.get('command') in SHELLS:  # the Claude ended
+                rmprompt.settle(p)
+                return None
+            screen = self.cap(p['id'])[0] if p.get('claude') else ''  # now, not the pass's capture
+            if not screen.strip() or rmprompt.on_prompt(screen):
+                return None  # a failed read, or a prompt that the next pass answers: still owed
+            if tick.BUSY_RE.search('\n'.join(screen.rstrip('\n').split('\n')[-40:])):
+                rmprompt.settle(p)
+                return None
+        try:
+            self.tell(p['id'], rmprompt.tell_text(rec.get('reason') or ''))
+        except Exception as e:
+            why = f"{type(e).__name__}: {str(e)[:200]}"
+            if now - rec['owed'] < rmprompt.TELL_WAIT:
+                return f"{where}: the message after the No did not arrive ({why}): tries again"
+            line = self.rm_stuck(p, rm_repo(p), "the swarm answered Claude's rm permission prompt with No, but the "
+                                 f"message that says how to go on did not reach the worker: {why}")
+            rmprompt.settle(p)  # only after the bot was told
+            return line
+        rmprompt.settle(p)
+        return f"{where}: told the worker to remove the literal path"
+
+    @staticmethod
+    def rm_pr(p):
+        from . import tick
+        return p.get('pr') or tick.window_pr(p.get('window'))
+
+    def rm_stuck(self, p, repo, what):
+        """The swarm cannot get this worker on: once per screen to the bot of its board. The
+        platform board's is swarmbot (diagnose, with an incident). Another board's owner bot is
+        told through its needs-input hook; when that fails, swarmbot gets it."""
+        from . import stophook
+        n = self.rm_pr(p)
+        if not repo or repo == stophook.REPO:
+            return self.diagnose('rm-prompt', p, n, what)
+        key = f"watch-rm-stuck:{repo}#{n}:{rmprompt.key(p)}:{p['hash']}"
+        if self.seen(key):
+            return None
+        said = self.tell_bot('needs-input', repo, n, question=(
+            f"The worker of {repo}#{n} in tmux pane {p['id']} ({p['window']}) is stopped: {what}. Look at the pane "
+            f"and get the worker going again. (screen {p['hash']})"))
+        if said is not True and said != 'already sent':
+            # no PR number here: swarmbot's wake reads a bare number as a platform PR
+            return self.diagnose('rm-prompt', p, None, f"{repo}#{n}: {what}; its board's bot was not told: {said}")
+        self.mark(key)
+        return f"{p['id']} {p['window']}: {what}: told the bot of {repo}"
+
+    @staticmethod
+    def _rm(pane, n, repo, before):
+        """Answer Claude's rm prompt on pane with No (rmprompt.answer_pane, logged)."""
+        return rmprompt.answer_pane(pane, 'pane-watch', pr=n, repo=repo, before=before)
 
     def limit(self, p, n, tag, where, now):
         """Claude's usage-limit screen (tangentswarm #611). It is a wait, not a menu: Claude

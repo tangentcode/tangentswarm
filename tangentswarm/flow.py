@@ -376,11 +376,11 @@ RELAY_DIR = Path(os.environ.get('SWARM_RELAY_DIR', '/tmp'))  # relay-<N>-<kind>.
 
 
 def shots_text(n):
-    from .gatechecks import NO_UI_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import NO_UI_RULE, RM_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     # tangentswarm #795: the job comes in Pre-Merge, before staging serves the head: a local run
     return (f"Coordinator: #{n} needs screenshots before Human Review. Take them from a local run of the "
             f"real app, never an isolated component page (staging does not serve your head yet). "
-            f"{SCRATCH_RULE} {SHOTS_RULE} {NO_UI_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
+            f"{SCRATCH_RULE} {RM_RULE} {SHOTS_RULE} {NO_UI_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
 
 
 def body_text(n, why):
