@@ -71,8 +71,10 @@ class Ops:
         self.live, self.coming, self.parked, self.the_stop = set(), set(), parked, stop
         self.did, self.pings, self.fail, self.flying, self.is_answered = [], [], {}, False, False
         self.closed_refs, self.on_post, self.ping_ok = set(), lambda: None, True
+        self.cloud_reads = []
         self.clouds = set()  # the issues and PRs with a cloud worker (tangentswarm #1054)
         self.events, self.t = [], T0   # GitHub's status changes: (time, from, to)
+        self.reads, self.batch_ok = [], True   # ('card' or 'history', n) alone, ('facts', n, ...) batched
 
     def workers(self, now):
         return self.live, lambda c: (c['repo'], c['n']) in self.coming, lambda c: self.parked
@@ -83,10 +85,23 @@ class Ops:
     def stop(self, row):
         return self.the_stop
 
+    def mark(self, row):
+        return repr(self.the_stop)
+
     def in_flight(self, c, row):
         return self.flying
 
+    def facts(self, cards):
+        self.reads.append(('facts', *(c['n'] for c in cards)))
+        if not self.batch_ok:
+            raise RuntimeError('the batched read failed')
+        kept = list(self.reads)
+        out = {(c['repo'], c['n']): (self.card(c), self.history(c)) for c in cards}
+        self.reads = kept
+        return out
+
     def card(self, c):
+        self.reads.append(('card', c['n']))
         now = self.cards[c['repo'], c['n']]
         return dict(state='OPEN', draft=True, head=now['head'], item=f"IT{c['n']}", col=now['col'])
 
@@ -94,11 +109,13 @@ class Ops:
         return 'live now' if (sweep._name(c['repo']), c['branch']) in self.live else None
 
     def cloud(self, c):
+        self.cloud_reads.append(c['n'])
         if self.fail.get('cloud'):
             raise RuntimeError('cloud failed')
         return (c['repo'], c['n']) in self.clouds
 
     def history(self, c):
+        self.reads.append(('history', c['n']))
         project = board.for_repo(c['repo']).id
         return S.history_of([dict(createdAt=iso(t), previousStatus=a, status=b, project={'id': project})
                              for t, a, b in self.events], project)
@@ -666,6 +683,209 @@ def test_the_worker_reads_find_the_parked_session(monkeypatch, tmp_path):
     assert ops.in_flight(c, row) and not ops.in_flight(card(5), None)
 
 
+# -- fewer reads (tangentswarm #1056) ---------------------------------------------------------
+
+FAR = 'someone/far'   # a repo of another owner on a board of ours
+
+
+@pytest.fixture
+def far(monkeypatch):
+    b = board.for_repo(TS)
+    monkeypatch.setattr(b, 'repos', (*b.repos, FAR))
+    assert boards.cross_owner(b, FAR) and board.for_repo(FAR) is b
+    return b
+
+
+def stuck(ops, path, t=T0):
+    """Passes until SwarmBot was told of every card (no session: nothing to resume). The time."""
+    t = settle(ops, path, t)
+    assert len(ops.pings) == len(ops.cards)
+    ops.reads.clear(), ops.pings.clear()
+    return t
+
+
+def test_unchanged_stuck_cards_are_not_read_again_and_the_alert_still_comes(path, far, monkeypatch):
+    monkeypatch.setattr(S, 'RECHECK', 10 * S.REALERT)        # only the alert timer is due here
+    ops = Ops(card(1, FAR), card(2, FAR), card(3, FAR), parked=False)
+    t = stuck(ops, path)
+    for i in range(1, 4):
+        go(ops, path, t + 60 * i)
+    assert ops.reads == [] and ops.pings == []
+    go(ops, path, t + S.REALERT)
+    assert ops.reads == [('facts', 1, 2, 3)] and len(ops.pings) == 3
+    go(ops, path, t + S.REALERT + 60)
+    assert len(ops.reads) == 1 and len(ops.pings) == 3
+
+
+@pytest.mark.parametrize('repo', [PLAT, TS, FAR])
+@pytest.mark.parametrize('change', ['head', 'labels', 'moved', 'worker', 'transcript', 'backstop'])
+def test_a_change_or_the_backstop_reads_the_card_again(path, far, change, repo, monkeypatch):
+    monkeypatch.setattr(S, 'REALERT', 10 * S.RECHECK)
+    ops = Ops(card(1, repo), card(2, repo), parked=change == 'transcript', stop=STOPS['plain'])
+    t = T0 + 10
+    for _ in range(S.MAX_TRIES + 3):
+        go(ops, path, t)
+        t += max(S.RETRY_EVERY, S.START_GRACE)
+    ops.reads.clear()
+    go(ops, path, t - 1)
+    if ops.reads:       # the backstop can end in the passes above, by its configured value
+        ops.reads.clear()
+    last = json.loads(path.read_text())[f'{repo}#1']['seen']['at']
+    go(ops, path, last + 1)
+    assert ops.reads == []
+    one = ops.cards[repo, 1]
+    t = last + 2
+    if change == 'head':
+        one['head'] = 'c' * 40
+    elif change == 'labels':
+        one['labels'] = {'bug'}
+    elif change == 'moved':
+        one['moved'] = iso(t)
+    elif change == 'worker':                 # one came, and it is gone again
+        ops.coming = {(repo, 1)}
+        go(ops, path, t)
+        ops.coming = set()
+        go(ops, path, t)
+        t += S.START_GRACE
+        monkeypatch.setattr(S, 'RECHECK', 10 * S.RECHECK + S.START_GRACE)
+    elif change == 'transcript':
+        ops.the_stop = dict(STOPS['plain'], text='New words.')
+    else:
+        t = last + S.RECHECK
+    go(ops, path, t)
+    want = ('facts', 1, 2) if change in ('backstop', 'transcript') else ('facts', 1)
+    assert ops.reads[0] == want
+
+
+def test_an_action_reads_the_card_alone_right_before_it(path):
+    ops = Ops(card(1), card(2), stop=STOPS['plain'])
+    settle(ops, path)
+    assert ops.kinds() == ['resume'] * 2
+    assert ops.reads == [('facts', 1, 2), ('card', 1), ('history', 1), ('card', 2), ('history', 2)]
+
+
+def test_a_card_that_moved_after_the_batched_read_gets_no_action(path):
+    ops = Ops(card(1), card(2), stop=STOPS['plain'])
+    real = ops.resume
+
+    def resume(c, *a):   # the resume of the first card takes a while
+        ops.cards[TS, 2]['col'] = board.AUTO_REVIEW
+        return real(c, *a)
+    ops.resume = resume
+    settle(ops, path)
+    assert [x[2] for x in ops.did] == [1]
+
+
+def test_a_failed_read_is_not_kept_and_a_failed_batch_reads_each_card(path):
+    ops = Ops(card(1), card(2), parked=False)
+    ops.batch_ok = False
+    real = ops.card
+
+    def one_fails(c):
+        if c['n'] == 1:
+            raise RuntimeError('GitHub is down')
+        return real(c)
+    ops.card = one_fails
+    t = settle(ops, path)
+    d = json.loads(path.read_text())
+    assert 'seen' not in d[f'{TS}#1'] and d[f'{TS}#1']['fails'] == 1 and d[f'{TS}#2']['seen']
+    ops.card, ops.batch_ok = real, True
+    ops.reads.clear()
+    go(ops, path, t + S.ERROR_WAIT)
+    assert ops.reads == [('facts', 1)] and len(ops.pings) == 2
+
+
+@pytest.mark.parametrize('seen', [None, {}, {'key': 'x'}])
+def test_a_record_with_no_or_an_old_look_is_read(path, seen):
+    path.write_text(json.dumps({f'{TS}#1': {'since': T0 - 2 * S.START_GRACE, 'looked_at': T0 - 1, 'seen': seen}}))
+    ops = Ops(card(1), parked=False)
+    go(ops, path, T0)
+    assert ops.reads == [('facts', 1)]
+
+
+def test_a_dry_run_always_looks(path):
+    ops = Ops(card(1), parked=False)
+    t = stuck(ops, path)
+    assert 'would act' in go(ops, path, t + 1, dry=True)[0] and ops.reads == [('facts', 1)]
+
+
+class BatchGql:
+    """GitHub for Ops.facts: the PRs in cols ({(repo, n): column}), with the cards of FAR left out
+    of projectItems. pages: the card lookup of a repo gives its cards one a page."""
+
+    def __init__(self, b, cols, pages=False):
+        self.b, self.cols, self.pages, self.asked, self.lost = b, cols, pages, [], None
+
+    def value(self, col):
+        return {'name': col, 'optionId': self.b.option.get(col)}
+
+    def items(self, repo, at=0):
+        nodes = [{'id': f'{r}:{n}', 'isArchived': False, 'fieldValueByName': self.value(col),
+                  'content': {'__typename': 'PullRequest', 'number': n, 'repository': {'nameWithOwner': r}}}
+                 for (r, n), col in self.cols.items() if r == repo]
+        size = 1 if self.pages else len(nodes)
+        return {'nodes': nodes[at:at + size], 'pageInfo': {'hasNextPage': at + size < len(nodes), 'endCursor': str(at + size)}}
+
+    def __call__(self, q, **v):
+        import re
+        self.asked.append(q)
+        if q == boards.CONTENT_ITEMS_Q:
+            return {'node': {'items': self.items(v['search'][5:], int(v['c']))}}
+        out = {}
+        for k, owner, name, n in re.findall(r'(c\d+): repository\(owner:"(.+?)",name:"(.+?)"\)\{pullRequest\(number:(\d+)\)', q):
+            repo, n = f'{owner}/{name}', int(n)
+            own = [] if repo == FAR else [{'id': f'{repo}:{n}', 'project': {'id': self.b.id},
+                                           'fieldValueByName': self.value(self.cols[repo, n])}]
+            ev = dict(createdAt=iso(T0 + n), previousStatus=NI, status=IP, project={'id': self.b.id})
+            out[k] = {'pullRequest': {'state': 'OPEN', 'isDraft': True, 'headRefOid': f'h{n}',
+                                      'projectItems': {'nodes': own}, 'timelineItems': {'nodes': [ev]}}}
+        for k, repo in re.findall(r'(r\d+): node\(id:"[^"]+"\).*?query: ?"repo:(.+?)"', q):
+            out[k] = {'items': self.items(repo)}
+        return {k: x for k, x in out.items() if k != self.lost}
+
+
+@pytest.mark.parametrize('pages', [False, True])
+def test_the_reads_of_several_cards_are_batched_with_one_lookup_for_a_repo(far, pages):
+    cols = {(FAR, 1): IP, (FAR, 2): NI, (FAR, 3): IP, (TS, 1): IP}
+    gql = BatchGql(far, cols, pages)
+    got = S.Ops({'gql': gql}).facts([card(n, repo) for repo, n in cols])
+    assert len(gql.asked) == (2 + 2 if pages else 2)   # the PRs, the cards of FAR (and its next pages)
+    for (repo, n), col in cols.items():
+        fresh, past = got[repo, n]
+        assert fresh == dict(state='OPEN', draft=True, head=f'h{n}', item=f'{repo}:{n}', col=col)
+        assert past == dict(held=None, left=T0 + n, stay=T0 + n)
+    S.Ops({'gql': gql}).facts([card(1, FAR)])
+    assert len(gql.asked) == (4 if pages else 2) + (4 if pages else 2)   # the next pass looks it up again
+
+
+@pytest.mark.parametrize('lost', ['c1', 'r0'])
+def test_an_answer_that_is_not_whole_is_a_failed_read(far, lost):
+    gql = BatchGql(far, {(FAR, 1): IP, (FAR, 2): IP})
+    gql.lost = lost
+    with pytest.raises(LookupError):
+        S.Ops({'gql': gql}).facts([card(1, FAR), card(2, FAR)])
+
+
+def test_many_cards_take_few_queries(far, monkeypatch):
+    monkeypatch.setattr(board, 'PR_CARDS', 3)
+    cols = {(TS, n): IP for n in range(1, 8)}
+    gql = BatchGql(far, cols)
+    assert len(S.Ops({'gql': gql}).facts([card(n) for _, n in cols])) == 7 and len(gql.asked) == 3
+
+
+def test_the_mark_follows_the_transcript(tmp_path, monkeypatch):
+    from tangentswarm import parking, slots
+    monkeypatch.setattr(slots, 'PROJECTS', tmp_path)
+    ops, row = S.Ops({'gql': None}), {'cwd': '/w/1', 'session': 's1'}
+    assert ops.mark(row) is None
+    t = parking.transcript('/w/1', 's1')
+    t.parent.mkdir(parents=True)
+    write(t, user('Go.'))
+    before = ops.mark(row)
+    write(t, user('Go.'), say('Done.'))
+    assert before and ops.mark(row) != before
+
+
 # -- Active issues ---------------------------------------------------------------------------
 
 def active(ops, d, t, cards=(), repos=(TS,), col=board.ACTIVE, flying=()):
@@ -762,3 +982,47 @@ def test_an_active_issue_with_a_cloud_thread_and_no_pr_is_not_told():
     active(ops, d, T0)
     active(ops, d, T0 + S.START_GRACE)
     assert ops.pings == []
+
+
+def test_an_unchanged_stuck_card_costs_no_cloud_read(path, monkeypatch):
+    """tangentswarm #1056: the cloud lookup reads GitHub, so the skip comes before it."""
+    monkeypatch.setattr(S, 'RECHECK', 10 * S.REALERT)
+    ops = Ops(card(1), card(2), parked=False)
+    t = stuck(ops, path)
+    ops.cloud_reads.clear()
+    go(ops, path, t + 60)
+    assert ops.cloud_reads == [] and ops.reads == []
+    ops.clouds = {(TS, 1)}                       # a person started a thread since the last look
+    go(ops, path, t + S.REALERT)
+    assert ops.cloud_reads == [1, 2] and ops.reads == [('facts', 2)] and len(ops.pings) == 1
+
+
+def test_a_cloud_worker_that_came_after_the_batched_read_stops_the_action(path):
+    ops = Ops(card(1), card(2), stop=STOPS['plain'])
+    real = ops.resume
+
+    def resume(c, *a):
+        ops.clouds = {(TS, 2)}
+        return real(c, *a)
+    ops.resume = resume
+    settle(ops, path)
+    assert [x[2] for x in ops.did] == [1]
+
+
+def test_the_cloud_lookups_of_a_pass_share_one_read_of_a_repo_and_keep_no_failure(far):
+    asked, down = [], [True]
+
+    def gql(q, **v):
+        asked.append(q)
+        if down[0]:
+            raise RuntimeError('GitHub is down')
+        return {'node': {'items': {'nodes': [], 'pageInfo': {'hasNextPage': False}}}}
+    ops = S.Ops({'gql': gql})
+    with pytest.raises(RuntimeError):
+        boards.content_item(ops.lookup, far, FAR, 1)
+    down[0] = False
+    for n in (1, 2, 3):
+        boards.content_item(ops.lookup, far, FAR, n)
+    assert len(asked) == 2
+    boards.content_item(S.Ops({'gql': gql}).lookup, far, FAR, 1)    # the next pass reads again
+    assert len(asked) == 3

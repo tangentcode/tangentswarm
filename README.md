@@ -2445,7 +2445,9 @@ journal: it reads a board's open issues again only after `SWARM_P6_BACKLOG_TTL` 
 (about 1 point). The `--minbot N` event reads the one card of its PR from the PR itself
 (`boards.pr_item`), never the board. The Ready sweep takes its list from the same snapshot
 (tangentswarm #568); each merge reads its own PR and card again, and after a merge the sweep
-reads the board. Check the points with `python -m tangentswarm.gqlmeter --since 60`: the
+reads the board. The platform board (Project 4) has this file too, for its Ready sweep. One
+board read fills it and the cache of the cascade (`boardcache`), whoever reads first, and each
+swarm move changes both (tangentswarm #1056). Check the points with `python -m tangentswarm.gqlmeter --since 60`: the
 `organization.projectV2.items` lines are the board reads. For a past hour, add `--until MINUTES`: `--since 180 --until 120` is
 the hour that ended 2 hours ago.
 
@@ -2641,6 +2643,12 @@ which can hold a secret. SwarmBot also gets the path of the saved screen.
 
 An issue in Active with no open PR and no launch in flight is told to SwarmBot too, on the boards
 whose issues the sanity check does not read. The state is `selfparked.json`, beside the watch state.
+
+A card where a look found nothing to do is not read from GitHub again each minute (tangentswarm
+#1056). The pass reads it again when its card, head, labels, worker or transcript changes, when a
+resume or an alert is due, and `SWARM_SELFPARK_RECHECK` s (1800) after the last read, for a lost
+event. All cards that need a look are read with batched queries. Right before an action the card is
+read alone again.
 
 ### A lost tmux server (tangentswarm #1013)
 

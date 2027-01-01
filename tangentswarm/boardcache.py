@@ -56,7 +56,7 @@ SYNC_LOG = Path(os.environ.get('SWARM_BOARD_SYNC_LOG',
 REPO = localcfg.MAIN_REPO
 
 STATUS = '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
-PR_FIELDS = """number state title isDraft author{__typename login} headRefName headRefOid updatedAt body repository{nameWithOwner}
+PR_FIELDS = """number state title isDraft author{__typename login} headRefName headRefOid mergeable updatedAt body repository{nameWithOwner}
  milestone{title dueOn} labels(first:100){pageInfo{hasNextPage} nodes{name}}
  closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn}
   labels(first:10){pageInfo{hasNextPage} nodes{name}}}}
@@ -69,8 +69,10 @@ ISSUE_FIELDS = 'number title state updatedAt body subIssuesSummary{total} reposi
 def _items(alias, filt, fields, kind, first, cursor_var):
     # the Agent field picks the worker of an issue: the launch picker reads it (tangentswarm #1029)
     agent = ' agent:fieldValueByName(name:"Agent"){...on ProjectV2ItemFieldSingleSelectValue{name}}' if kind == 'Issue' else ''
+    # the fields of boards.ITEM_FIELDS: the read also fills that snapshot (boards.keep_read, #1056)
+    more = ' updatedAt isArchived' if kind == 'PullRequest' else ''
     return (f'{alias}: items(first:{first}, after:${cursor_var}, query:"{filt}"){{pageInfo{{hasNextPage endCursor}}'
-            f' nodes{{id fieldValueByName(name:"Status"){STATUS}{agent} content{{__typename ...on {kind}{{{fields}}}}}}}}}')
+            f' nodes{{id{more} fieldValueByName(name:"Status"){STATUS}{agent} content{{__typename ...on {kind}{{{fields}}}}}}}}}')
 
 
 PRS = ('prs', 'is:pr is:open', PR_FIELDS, 'PullRequest', 60, 'pc')
@@ -173,8 +175,14 @@ def snapshot(gql, max_age=None, path=None, now=time.time, stale_ok=False):
         pass
     why = ('first read' if d is None else 'dirty' if d.get('dirty') else
            'read now' if max_age <= 0 else 'stale' if d.get('stale') else 'sync')
-    t0 = now()
+    from . import boards
+    t0, gen = now(), boards.generation(board.DEFAULT)
     fresh = dict(fetch(gql), at=t0)
+    if path == PATH:  # tangentswarm #1056: one read serves the cascade, the board passes and the Ready sweep
+        boards.keep_read(board.DEFAULT, fresh['prs'], gen, t0)
+    for it in fresh['prs']:  # only for that snapshot: a new mergeable state is no change of this one
+        for d_, key in ((it, 'updatedAt'), (it, 'isArchived'), (it.get('content') or {}, 'mergeable')):
+            d_.pop(key, None)
     with _locked(path):
         raw = _raw(path)
         old = _snap(raw)
@@ -195,6 +203,9 @@ def snapshot(gql, max_age=None, path=None, now=time.time, stale_ok=False):
                 fresh[flag] = max(float(fresh.get(flag) or 0), float(p.get('t') or 0))
         fresh['patches'] = late
         fresh['gone'] = (old or {}).get('gone') or []
+        here = {it.get('id') for it in fresh['prs']}
+        fresh['moves'] = {**{i: t for i, t in ((old or {}).get('moves') or {}).items() if i in here},
+                          **(fresh.get('moves') or {})}
         for flag in ('dirty', 'stale'):
             if old and old.get(flag) and float(old[flag]) >= t0:
                 fresh[flag] = old[flag]
@@ -288,6 +299,8 @@ def _apply(d, op):
                     return False  # out of order: the cache is newer or lost a step; read the board
             it['fieldValueByName'] = ({'name': op.get('name'), 'optionId': op.get('optionId')}
                                       if op.get('name') or op.get('optionId') else None)
+            # tangentswarm #1056: a card that left and came back did change (selfparked reads it again)
+            d['moves'] = {**(d.get('moves') or {}), op['item']: op.get('t')}
             hit = True
         return hit or op['item'] in (d.get('gone') or [])  # a move of a card that just closed
     if kind == 'gone':

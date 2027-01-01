@@ -410,3 +410,20 @@ def test_a_main_move_rechecks_the_ready_prs_already_on_staging(tmp_path, monkeyp
     assert seen == [[(8, None), (5, board.READY)]]  # #5 has a gate pass in LOG; #6 is BLOCKED
     assert mainmerge._col({'col': board.READY}) == 'Ready' and mainmerge._col({}) == 'Merging'
 
+
+
+def test_the_daemon_read_serves_the_board_passes_of_other_processes(monkeypatch):
+    """tangentswarm #1056: the kept answer of a platform board read is the same for both caches, and
+    a field that only the other snapshot needs is no change of the cascade's cache (cascadegate)."""
+    from tangentswarm import boardcache, boards, cascadegate
+    it = item(5, ST, H5)
+    it.update(updatedAt='2027-01-01T00:00:00Z', isArchived=False)
+    it['content'].update(isDraft=False, mergeable='UNKNOWN', updatedAt='2027-01-01T00:00:00Z')
+    P.read_columns(lambda q, **v: page(it))
+    cols = boards.snapshot(lambda q, **v: pytest.fail('a second board read'), board.DEFAULT)
+    assert [(p['number'], p['mergeable'], p['moved']) for p in cols[board.STAGING]] == [(5, 'UNKNOWN', '2027-01-01T00:00:00Z')]
+    before = cascadegate.board_version()
+    it.update(updatedAt='2027-01-01T00:05:00Z')
+    it['content'].update(mergeable='MERGEABLE')
+    boardcache.snapshot(lambda q, **v: page(it), max_age=0)
+    assert cascadegate.board_version() == before

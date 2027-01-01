@@ -43,10 +43,18 @@ A card whose worker runs in the cloud is left alone, also when a person started 
 An issue in Active with no open PR and no launch in flight has no worker either. The sanity check
 reports it on the platform board. For the other boards this pass tells SwarmBot (active_pass).
 
+tangentswarm #1056: a card where a look found nothing to do is not read again each minute. Its record
+keeps seen = {key, at, due}: key, a hash of what the events and this host show (the card of the
+snapshot, its worker, the parked session and its transcript: _key); due, when a timer of this pass
+ends (the next resume or the next alert). The pass reads the card again when the key changed, at
+due, and RECHECK s after the last read (an event can get lost). All cards that need a look are read
+together (Ops.facts). Those facts never start an action: the card is read alone right before it.
+
 State: selfparked.json beside the watch state, keyed by owner/repo#n. One pass runs at a time.
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -64,6 +72,8 @@ CLOUD_EVERY = int(os.environ.get('SWARM_SELFPARK_CLOUD', '600'))  # s before a c
 ERROR_WAIT = int(os.environ.get('SWARM_SELFPARK_ERROR_WAIT', '300'))  # s after a failed action
 MAX_FAILS = int(os.environ.get('SWARM_SELFPARK_MAX_FAILS', '3'))  # failures in a row before SwarmBot is told
 REALERT = int(os.environ.get('SWARM_SELFPARK_REALERT', '14400'))  # s between two "a person must look" alerts
+# tangentswarm #1056: s after which a card with no change is read again (a lost event)
+RECHECK = int(os.environ.get('SWARM_SELFPARK_RECHECK', '1800'))
 TAIL = 4_000_000  # bytes of a transcript that are read
 DENIED, ASKED, QUESTION, WAITS, RETRY, GONE = 'denied', 'asked', 'question', 'waits', 'retry', 'gone'
 # the spool requests that can still move the card or start its worker
@@ -239,15 +249,15 @@ def read_cards(gql, snap, out=print):
     from . import boardcache, boards, noissue
     cards, repos = [], set()
 
-    def add(b, repo, n, col, branch, head, labels, closes, mergeable, no_issue=False):
+    def add(b, repo, n, col, branch, head, labels, closes, mergeable, no_issue=False, moved=None):
         cards.append(dict(board=b.number, repo=repo, n=int(n), col=col, branch=branch, head=head or '',
                           labels={str(x).lower() for x in labels}, closes=[int(i) for i in closes],
                           issues=[(int(i), '') for i in closes],
-                          mergeable=mergeable, no_issue=no_issue, url=f'https://github.com/{repo}/pull/{n}'))
+                          mergeable=mergeable, no_issue=no_issue, moved=moved, url=f'https://github.com/{repo}/pull/{n}'))
     for it, c in boardcache.open_prs(snap):
         add(board.DEFAULT, boardcache.REPO, c['number'], boardcache.col(it), c.get('headRefName'), c.get('headRefOid'),
             boardcache.pr_labels(c), [i['number'] for i in boardcache.closes(c)], c.get('mergeable'),
-            noissue.exempt(c))
+            noissue.exempt(c), moved=(snap.get('moves') or {}).get(it.get('id')))
     repos.add(boardcache.REPO)
     for b in board.BOARDS[1:]:
         if b.manager:
@@ -256,16 +266,17 @@ def read_cards(gql, snap, out=print):
             for col, rows in boards.snapshot(gql, b).items():
                 for p in rows:
                     add(b, p['repo'], p['number'], col, p.get('branch'), p.get('head'), p.get('labels') or (),
-                        p.get('closes') or (), p.get('mergeable'))
+                        p.get('closes') or (), p.get('mergeable'), moved=p.get('moved'))
             repos |= set(b.repos)
         except Exception as e:
             out(f"self-parked: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
     return cards, repos
 
 
+HISTORY_FIELDS = """timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
+  ...on ProjectV2ItemStatusChangedEvent{createdAt previousStatus status project{id}}}}"""
 HISTORY_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
- timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
-  ...on ProjectV2ItemStatusChangedEvent{createdAt previousStatus status project{id}}}}}}}"""
+ %s}}}""" % HISTORY_FIELDS
 
 
 def history_of(nodes, project):
@@ -281,11 +292,15 @@ def history_of(nodes, project):
                 stay=last([t for t, _, _ in ev]))
 
 
+def _history(pr, repo):
+    return history_of(((pr or {}).get('timelineItems') or {}).get('nodes'), board.for_repo(repo).id)
+
+
 class Ops:
     """What the pass reads and does outside this module. Tests replace the methods."""
 
     def __init__(self, g):
-        self.g = g
+        self.g, self.pages = g, {}
 
     # -- reads
     def workers(self, now):
@@ -311,6 +326,15 @@ class Ops:
             rec = slots.closed_record(c['repo'], c['n'], c['branch'])
         return dict(rec, cwd=rec.get('worktree') or '') if rec else None
 
+    def mark(self, row):
+        """What changes when the parked session of row writes its transcript: [mtime, size], or None."""
+        from . import parking
+        try:
+            st = os.stat(parking.transcript(row.get('cwd') or '', row.get('session') or ''))
+        except OSError:
+            return None
+        return [st.st_mtime_ns, st.st_size]
+
     def stop(self, row):
         from . import parking
         return read_stop(parking.transcript(row.get('cwd') or '', row.get('session') or ''))
@@ -323,6 +347,12 @@ class Ops:
                                                      and r.get('repo') in (None, '', c['repo']))
                    for r in spool.in_flight(ops=SPOOL_OPS))
 
+    def facts(self, cards):
+        """{(repo, n): (card, history)} of the cards, read now with batched queries: the answers
+        of card() and history(). Raises when they were not all read."""
+        got = board.pr_cards(self.g['gql'], [(c['repo'], c['n']) for c in cards], HISTORY_FIELDS)
+        return {(repo, n): (card, _history(pr, repo)) for (repo, n), (card, pr) in got.items()}
+
     def card(self, c):
         return board.pr_card(self.g['gql'], c['repo'], c['n'], board.for_repo(c['repo']))
 
@@ -333,13 +363,24 @@ class Ops:
     def cloud(self, c):
         """True when a cloud worker has issue or PR c, and nothing must resume it."""
         from . import cloudworkers
-        return cloudworkers.at_work(cloudworkers.cloud_worker(c['repo'], c['n'], self.g['gql']))
+        return cloudworkers.at_work(cloudworkers.cloud_worker(c['repo'], c['n'], self.lookup))
+
+    def lookup(self, q, **v):
+        """gql, with one read of the cards of a repo for this pass (an Ops lives for one pass): the
+        cloud lookup of each card of another owner asks for them (tangentswarm #1056). Only an
+        answer is kept, and no action uses it."""
+        from . import boards
+        if q != boards.CONTENT_ITEMS_Q:
+            return self.g['gql'](q, **v)
+        k = tuple(sorted(v.items(), key=lambda x: x[0]))
+        if k not in self.pages:
+            self.pages[k] = self.g['gql'](q, **v)
+        return self.pages[k]
 
     def history(self, c):
         owner, name = c['repo'].split('/')
         d = self.g['gql'](HISTORY_Q, owner=owner, name=name, n=int(c['n']))
-        pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
-        return history_of((pr.get('timelineItems') or {}).get('nodes'), board.for_repo(c['repo']).id)
+        return _history(((d or {}).get('repository') or {}).get('pullRequest'), c['repo'])
 
     def answered(self, c, since):
         """True when the question of the turn that began at since has an answer. An older question
@@ -411,19 +452,30 @@ def run(g, snap, now=None, dry=False, ops=None, path=None, cards=None, active=No
         d = _load(path)
         got, repos = cards if cards is not None else read_cards(g['gql'], snap, lines.append)
         live, waiting, parked = ops.workers(now)
+        plans = {}
+        for c in got:
+            k = f"{c['repo']}#{c['n']}"
+            try:
+                plans[k] = _plan(c, d.setdefault(k, {}), live, waiting, parked, ops, now, dry)
+            except Exception as e:  # told below, in the turn of its card
+                plans[k] = e
+        facts = _facts(ops, [c for c in got if isinstance(p := plans[f"{c['repo']}#{c['n']}"], dict) and p['look']])
         for c in got:
             k = f"{c['repo']}#{c['n']}"
             rec = d.setdefault(k, {})
             try:
-                stuck = _stuck(c, live, waiting)
-                if not stuck:
-                    rec.pop('since', None)
+                plan = plans[k]
+                if isinstance(plan, Exception):
+                    raise plan
+                if not plan:
+                    for x in ('since', 'seen'):
+                        rec.pop(x, None)
                     if c['col'] != board.IN_PROGRESS:
                         for x in ('fails', 'error_at'):
                             rec.pop(x, None)
                     line = None
                 else:
-                    line = _one(c, k, rec, parked(c), ops, now, dry)
+                    line = _one(c, k, rec, plan, ops, now, dry, facts.get((c['repo'], c['n']))) if plan['look'] else None
             except Exception as e:  # one card never stops the rest
                 line = _failed(c, k, rec, e, now)
             if line:
@@ -503,28 +555,81 @@ def decide(stop, c, handled, answered=lambda: False, open_refs=lambda refs: refs
     return RETRY, bool(handled or came_back or (stop and stop['asked']))
 
 
-def _one(c, k, rec, parked, ops, now, dry):
-    """Act on one stuck card. Returns the log line, or None."""
+def _key(c, parked, row, ops):
+    """A hash of what the events and this host show of card c and its worker."""
+    row = row or {}
+    what = [c['col'], c['head'], c['branch'], sorted(c['labels']), sorted(c['closes']), c.get('moved'), bool(parked),
+            [str(row.get(x) or '') for x in ('session', 'cwd', 'at')], ops.mark(row) if row else None]
+    return hashlib.sha1(json.dumps(what).encode()).hexdigest()
+
+
+def _plan(c, rec, live, waiting, is_parked, ops, now, dry):
+    """What this pass knows of card c with no GitHub read: None when it is not stuck, else {look,
+    parked, row, key}. look: the card must be read now."""
+    if not _stuck(c, live, waiting):
+        return None
+    parked = is_parked(c)
     row = ops.row(c) if parked else None
     if dry and row:
         from .parking import at_key
         rec.setdefault('since', at_key(row))
     since = rec.setdefault('since', now)
     if now - since < (GRACE if parked else START_GRACE) or now - rec.get('error_at', 0) < ERROR_WAIT:
-        return None
+        return dict(look=False)
     if now - rec.get('cloud_at', 0) < CLOUD_EVERY or ops.in_flight(c, row):
-        return None
-    if ops.cloud(c):  # tangentswarm #1054
-        rec['cloud_at'] = now
-        for x in ('fails', 'error_at'):
-            rec.pop(x, None)
+        return dict(look=False)
+    key, seen = _key(c, parked, row, ops), rec.get('seen') or {}
+    same = seen.get('key') == key and 0 <= now - seen.get('at', 0) < RECHECK and now < seen.get('due', 0)
+    look = dry or not same
+    if look and _in_cloud(c, rec, ops, now):  # it reads GitHub: only for a card that needs a look (#1056)
+        look = False
+    return dict(look=look, parked=parked, row=row, key=key)
+
+
+def _in_cloud(c, rec, ops, now):
+    """True when a cloud worker has card c (tangentswarm #1054): it is left alone for CLOUD_EVERY s."""
+    if not ops.cloud(c):
+        return False
+    rec['cloud_at'] = now
+    for x in ('fails', 'error_at', 'seen'):
+        rec.pop(x, None)
+    return True
+
+
+def _facts(ops, cards):
+    """Ops.facts of the cards that need a look. When the batched read fails, {}: each card is then
+    read alone, so one bad card stops no other, and a failure is counted for its own card."""
+    if not cards:
+        return {}
+    try:
+        return ops.facts(cards)
+    except Exception:
+        return {}
+
+
+def _due(rec, kind, now):
+    """When a timer of this pass ends for a card that stays as it is."""
+    again = rec.get('tried_at', 0) + RETRY_EVERY
+    return again if kind == RETRY and now < again else rec.get('looked_at', now) + REALERT
+
+
+def _one(c, k, rec, plan, ops, now, dry, facts=None):
+    """Act on one stuck card. Returns the log line, or None. facts: what the batched read of this
+    pass says of it, enough to see that there is nothing to do; an action reads the card again."""
+    parked, row, given = plan['parked'], plan['row'], c
+    rec.pop('seen', None)  # a look that fails leaves none: the next pass reads the card again
+    # the actions on other cards can take a while
+    if not facts and (ops.in_flight(c, row) or _in_cloud(c, rec, ops, now)):
         return None
     # the snapshot can be old: the card and the worker are read again right before the action
-    fresh = ops.card(c)
-    if not fresh or fresh.get('state') != 'OPEN' or fresh.get('col') != board.IN_PROGRESS or ops.busy(c):
+    fresh = facts[0] if facts else ops.card(c)
+    if not fresh or fresh.get('state') != 'OPEN' or fresh.get('col') != board.IN_PROGRESS:
+        rec['seen'] = dict(key=plan['key'], at=now, due=now + RECHECK)
+        return None
+    if ops.busy(c):
         return None
     c = dict(c, head=fresh.get('head') or c['head'])
-    past = ops.history(c)
+    past = facts[1] if facts else ops.history(c)
     if (rec.get('head'), rec.get('stay')) != (c['head'], past['stay']):  # new work, or the card came in again
         for x in ('tries', 'tried_at', 'looked_at'):
             rec.pop(x, None)
@@ -537,6 +642,9 @@ def _one(c, k, rec, parked, ops, now, dry):
                           (past['left'] or 0) > at) if parked else (GONE, None)
     if dry:
         return f"would act: {kind}{f' {detail}' if kind == WAITS else ''}"
+    if facts and not (kind == GONE or kind == RETRY and (now - rec.get('tried_at', 0) < RETRY_EVERY
+                                                         or int(rec.get('tries') or 0) >= MAX_TRIES)):
+        return _one(given, k, rec, plan, ops, now, dry)
     stop_key = f"{k}:{(row or {}).get('session') or '-'}@{int(at)}"
     if kind == RETRY:
         line = _retry(c, k, rec, detail, ops, now)
@@ -571,6 +679,8 @@ def _one(c, k, rec, parked, ops, now, dry):
         line = f"its worker {why}: moved the card to {board.NEEDS_INPUT}" + (f"; {note}" if note else '')
     for x in ('fails', 'error_at'):
         rec.pop(x, None)
+    if kind in (RETRY, GONE):
+        rec['seen'] = dict(key=plan['key'], at=now, due=_due(rec, kind, now))
     return line
 
 
