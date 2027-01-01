@@ -231,3 +231,7 @@ def test_every_worker_text_forbids_the_ready_mark_while_it_waits(tmp_path):
     assert rule in launches.brief_line(str(f))
     assert rule in tslaunch.brief_text(TS, 878, 't', 'b', 879, '/wt')
     assert 'never mark the PR ready' in ' '.join(worker_mcp.INSTRUCTIONS.split())
+
+
+def test_every_brief_says_to_record_an_order_on_the_item_that_waits():  # tangentswarm #1052
+    assert gatechecks.ORDER_RULE in gatechecks.AFTER_REPORT_RULE and '`Blocked by: owner/repo#N`' in gatechecks.ORDER_RULE

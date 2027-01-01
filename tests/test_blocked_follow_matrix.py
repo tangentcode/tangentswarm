@@ -181,7 +181,7 @@ def test_removing_the_issue_label_returns_the_pr_to_the_normal_flow(mover):
     resumed = []
 
     def wake(repo, n, blockers, head, key):
-        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=m,
+        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=m, sh=h.sh,
                            resume=lambda *a: resumed.append(a[:2]) or 'resumed')
     rs = B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=wake)
     it = h.items[(TS, 120)]
@@ -485,3 +485,47 @@ def test_a_pr_labeled_in_blocked_is_lifted_with_its_issue(mover):
     h.items[(TS, 928)]['labels'] = []
     rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
     assert [r['state'] for r in rs] == ['unfollowed'] and h.items[(TS, 120)]['labels'] == []
+
+
+# -- tangentswarm #1052: the follow lift uses the same full set of blockers as the check ------------------
+
+def _by(how, h):
+    line = B.hold_body([(PTW, 203)], 'order')
+    if how == 'own native':
+        h.block((TS, 120), (PTW, 203))
+    elif how == 'issue native':
+        h.block((TS, 928), (PTW, 203))
+    elif how == 'own comment':  # older than the follow comment, so the follow hold is still the latest
+        h.items[(TS, 120)]['comments'].insert(0, {'id': 'C0', 'body': line, 'createdAt': '0'})
+    else:
+        h.comment(TS, 928, line)
+
+
+@pytest.mark.parametrize('how', ['own native', 'own comment', 'issue native', 'issue comment'])
+@pytest.mark.parametrize('when', ['before', _lift_comment, _delete])
+def test_the_follow_keeps_a_pr_that_still_has_an_open_blocker(how, when, mover):
+    h = held_world(mover)
+    h.add(PTW, 203, kind='Issue')
+    h.items[(TS, 928)]['labels'] = []
+    sh = h.sh
+    if when == 'before':
+        _by(how, h)
+    else:
+        sh = _on(h, when, lambda: _by(how, h))
+    w = Waker(h)
+    B.follow(gql=h.gql, sh=sh, repos=[TS], wake=w)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    it = h.items[(TS, 120)]
+    assert w.calls == [] and 'blocked' in it['labels'] and it['col'] == board.BLOCKED
+    h.close(PTW, 203)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(w.calls) == 1 and it['labels'] == [] and it['col'] == board.IN_PROGRESS
+
+
+def test_a_failed_read_keeps_the_follow_hold(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    h.dep_fail.add((TS, 928))
+    w = Waker(h)
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert [r['state'] for r in rs] == ['error'] and w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']

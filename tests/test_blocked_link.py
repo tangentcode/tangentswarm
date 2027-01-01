@@ -124,9 +124,9 @@ def link(h, repo=TS, n=N):
     return B.link_comment(repo, n, gql=h.gql, sh=h.sh)['state']
 
 
-def test_the_latest_comment_names_the_blockers():
+def test_every_comment_of_the_hold_names_blockers():  # tangentswarm #1052: a later comment adds to the hold
     h = world(['blocked'], [f'Blocked by: {TS}#7', LINE])
-    assert link(h) == 'linked' and h.deps == {ME: [(TS, BY)]}
+    assert link(h) == 'linked' and sorted(h.deps[ME]) == sorted([(TS, 7), (TS, BY)])
 
 
 def test_an_open_native_link_to_another_issue_is_the_hold_already():
@@ -253,7 +253,6 @@ CHANGES = {
     'the blocker closed': lambda h: h.items[(TS, BY)].update(state='CLOSED'),
     'the label came off': lambda h: h.items[ME]['labels'].clear(),
     'the item closed': lambda h: h.items[ME].update(state='CLOSED'),
-    'a newer comment': lambda h: h.comment(TS, N, f'Blocked by: {TS}#7'),
 }
 
 
@@ -263,6 +262,15 @@ def test_a_change_before_the_link_makes_no_link(what, k):
     h = world(['blocked'], [LINE])
     seen = at_read(h, k, CHANGES[what])
     assert link(h) == 'skip' and links(h) == [] and len(seen) > k
+
+
+@pytest.mark.parametrize('k', [0, 1, 2])
+def test_a_newer_comment_before_the_link_adds_a_blocker_and_keeps_the_first(k):
+    h = world(['blocked'], [LINE])
+    at_read(h, k, lambda h: h.comment(TS, N, f'Blocked by: {TS}#7'))
+    assert link(h) == 'linked' and (TS, BY) in h.deps[ME]
+    link(h)  # the event of the newer comment
+    assert sorted(h.deps[ME]) == sorted([(TS, 7), (TS, BY)])
 
 
 def test_another_native_link_during_the_last_item_read_makes_no_link():

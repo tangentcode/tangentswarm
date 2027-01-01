@@ -137,7 +137,7 @@ def test_next_step_matrix(repo, kind, col, want):
     node = {'__typename': kind, 'state': 'OPEN', 'headRefOid': S, 'labels': _labels(),
             'comments': {'nodes': []}, 'projectItems': {'nodes': cards}}
     moves, wakes, resumed = [], [], []
-    note = B.next_step(repo, 7, [(TS, 203)], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+    note = B.next_step(repo, 7, [(TS, 203)], None, 'k', sh=lambda a: '[]', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
                        move=lambda *a: moves.append(a), owner=lambda *a: wakes.append(a) or 'woke',
                        resume=lambda *a: resumed.append(a[:2]) or 'resumed')
     if want == 'stay':
@@ -156,7 +156,7 @@ def test_next_step_matrix(repo, kind, col, want):
 def test_next_step_of_a_closed_item_does_nothing(state):
     from tangentswarm import blocked as B
     node = {'__typename': 'PullRequest', 'state': state}
-    note = B.next_step(TS, 7, [], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+    note = B.next_step(TS, 7, [], None, 'k', sh=lambda a: '[]', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
                        move=lambda *a: pytest.fail('moved'), owner=lambda *a: pytest.fail('woke'))
     assert 'no next step' in note
 
@@ -184,11 +184,11 @@ LIFT_LABEL_MATRIX = [
     (board.BLOCKED, ('fast-track',), board.ACTIVE),
     (board.BLOCKED, ('work2',), board.BACKLOG),
     (board.BLOCKED, ('Work2',), board.BACKLOG),
-    (board.BLOCKED, ('blocked',), board.BACKLOG),
-    (board.BLOCKED, ('Blocked', 'work2'), board.BACKLOG),
+    (board.BLOCKED, ('blocked',), 'held'),  # tangentswarm #1052: the label is on again, so the card stays
+    (board.BLOCKED, ('Blocked', 'work2'), 'held'),
     (board.BACKLOG, (), board.ACTIVE),
     (board.BACKLOG, ('work2',), 'stay'),
-    (board.BACKLOG, ('blocked',), 'stay'),
+    (board.BACKLOG, ('blocked',), 'held'),
 ]
 
 
@@ -208,9 +208,18 @@ def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, wan
                 {'number': 9, 'state': pstate, 'repository': {'nameWithOwner': repo},
                  'projectItems': {'nodes': pr_cards}}]}}
     moves = []
-    note = B.next_step(repo, 7, [(TS, 203)], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
-                       move=lambda *a: moves.append(a), owner=lambda *a: pytest.fail('woke'),
-                       resume=lambda *a: pytest.fail('resumed'))
+
+    def step():
+        return B.next_step(repo, 7, [(TS, 203)], None, 'k', sh=lambda a: '[]',
+                           gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+                           move=lambda *a: moves.append(a), owner=lambda *a: pytest.fail('woke'),
+                           resume=lambda *a: pytest.fail('resumed'))
+    if want == 'held':
+        with pytest.raises(B.HeldAgain):
+            step()
+        assert moves == []
+        return
+    note = step()
     if want == 'stay':
         assert moves == [], note
     else:

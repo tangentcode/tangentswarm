@@ -86,6 +86,11 @@ STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it i
 # Part of AFTER_REPORT_RULE, so every brief and start line carries it.
 WAITING_RULE = ("While your PR's card is in Needs Input or Blocked, never mark the PR ready (`gh pr ready`): "
                 "the swarm made it a draft on purpose. Leave it a draft until the swarm resumes you.")
+# tangentswarm #1052: the order "#1591, #1593, then #1334" was written only in words, so the swarm lifted the
+# hold of platform #1334 too early.
+ORDER_RULE = ("When you write that an issue or PR must wait for another one, record it on the one that waits: a "
+              "native \"Blocked by\" link, or a comment there with one line `Blocked by: owner/repo#N` for each "
+              "blocker. The swarm does not read an order that is written only in words.")
 # tangentswarm #307 (Michal 2026-12-07): workers ran their own Codex watchers, and the /exit after
 # their report stopped on Claude's 'Background work is running' menu. Every brief carries this.
 AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loops, Monitor, watchers) to "
@@ -95,7 +100,7 @@ AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loop
                      "Absolute rule: nothing of yours may run after you report done or file your question. "
                      "No background tasks, no polling loops, no watchers. Stop every one you started "
                      "before you report, so you exit with zero background processes. Any runtime after "
-                     "the report is forbidden. " + WAITING_RULE)
+                     "the report is forbidden. " + WAITING_RULE + " " + ORDER_RULE)
 # tangentswarm #552: five '.mna-tmp/drive.sh avo 5400' runs outlived their 5400 s limit and their
 # worker by 5 hours. Every brief carries this. Keep it one line, with no local-only tool in it
 # (a cloud worker gets it too).

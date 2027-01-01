@@ -24,8 +24,8 @@ class PRHub(Hub):
         super().__init__()
         self.broken = {}
 
-    def node(self, repo, n):
-        out = super().node(repo, n)
+    def node(self, repo, n, **kw):
+        out = super().node(repo, n, **kw)
         if out:
             out['latestOpinionatedReviews'] = {'nodes': [
                 {'state': s, 'commit': {'oid': o}} for s, o in self.items[(repo, n)].get('reviews', ())]}
@@ -58,7 +58,7 @@ def check(h, **kw):
     def wake(repo, n, blockers, head, key):
         def move(repo, n, kind, card, to, frm):
             h.items[(repo, n)]['col'] = to
-        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=move)
+        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=move, sh=h.sh)
     return B.check(TS, ISSUE, gql=h.gql, sh=h.sh, wake=wake, **kw)
 
 
@@ -107,12 +107,12 @@ def test_the_text_form(body, want):
     assert B.hold_state([{'body': body}], TS)[0] == want
 
 
-def test_the_latest_hold_comment_counts():
+def test_every_hold_comment_counts():  # tangentswarm #1052: a later one adds its blockers
     def said(*bodies):
         return B.hold_state([{'body': b} for b in bodies], TS)[0]
-    assert said('Blocked by #9', 'Blocked by #8', 'Thanks.') == [(TS, 8)]
-    assert said('Blocked by #9', f'Blocked by: {TS}#7') == [(TS, 7)]
-    assert said(f'Blocked by: {TS}#7', 'Blocked by #9') == [(TS, 9)]
+    assert said('Blocked by #9', 'Blocked by #8', 'Thanks.') == [(TS, 9), (TS, 8)]
+    assert said('Blocked by #9', f'Blocked by: {TS}#7') == [(TS, 9), (TS, 7)]
+    assert said(f'Blocked by: {TS}#7', 'Blocked by #9') == [(TS, 7), (TS, 9)]
     assert B.hold_state([{'body': TEXT}]) == ([], None, False)  # with no repo (a PR item): no text form
 
 
@@ -268,19 +268,21 @@ def both(*bodies, closes=()):
 
 @pytest.mark.parametrize('bodies', [(f'Blocked by: {TS}#8', f'Blocked by #{PR}'), ('Blocked by #8', LINE),
                                     ('Blocked by #8', f'Blocked by #{PR}'), (f'Blocked by: {TS}#8', LINE)])
-def test_a_later_hold_comment_replaces_the_older_one(bodies):
+def test_a_later_hold_comment_adds_to_the_older_one(bodies):  # tangentswarm #1052
     h = both(*bodies)
     h.items[(TS, 8)]['state'] = 'MERGED'  # the older one ended: this lifts nothing
     assert check(h)['state'] == 'held' and held(h) and rows(h) == []
     h = both(*bodies)
-    h.items[(TS, PR)]['state'] = 'MERGED'  # #8 is open, and does not hold the issue any more
+    h.items[(TS, PR)]['state'] = 'MERGED'  # #8 is open, and still holds the issue
+    assert check(h)['state'] == 'held' and held(h)
+    h.items[(TS, 8)]['state'] = 'MERGED'
     assert check(h)['state'] == 'lifted' and lifted(h)
 
 
-def test_no_link_is_made_from_a_machine_line_that_a_text_hold_replaced():
+def test_a_later_text_hold_keeps_the_link_of_an_older_machine_line():  # tangentswarm #1052
     h = both(f'Blocked by: {TS}#{PARENT}', f'Blocked by #{PR}')
-    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'skip'
-    assert check(h)['state'] == 'held' and h.deps == {}
+    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'linked'
+    assert check(h)['state'] == 'held' and h.deps == {ME: [(TS, PARENT)]}
 
 
 def test_one_comment_with_both_forms_links_only_the_machine_line():
