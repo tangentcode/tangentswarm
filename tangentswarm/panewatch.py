@@ -437,9 +437,9 @@ class PaneWatch:
                 pr = dict(pr, sent_back=self.sent_back(pr['number']))  # read each pass (class 1)
             seen[p['id']] = p
             off_rm = not self.dry and not rmprompt.on_prompt(screen)
-            if off_rm and rmprompt.stuck(p):
+            if off_rm and p['claude'] and screen.strip() and rmprompt.stuck(p):  # a failed read says nothing
                 with contextlib.suppress(OSError):  # one pane never stops the pass; tried again next pass
-                    rmprompt.set_stuck(p, False)  # the next prompt of this pane is a new one
+                    rmprompt.set_stuck(p, None)  # the next prompt of this pane is a new one
             if off_rm and rmprompt.owed(p):
                 # tangentswarm #1066: before every other rule. Claude's "What should Claude do
                 # instead?" after a No is no question, and /exit or a handoff would drop the job
@@ -461,6 +461,9 @@ class PaneWatch:
                 if line:
                     done.append(line)
         self.latest = seen
+        if seen and not self.dry:
+            with contextlib.suppress(OSError):  # tried again next pass
+                rmprompt.prune(seen.values(), now)
         self.save_report(now)
         if not self.dry:
             try:
@@ -639,7 +642,7 @@ class PaneWatch:
         if given >= rmprompt.MAX_NOES:
             line = self.rm_stuck(p, repo, f"the worker is on Claude's rm permission prompt again after {given} "
                                  "answers with No, so the swarm left the prompt open")
-            rmprompt.set_stuck(p, True)  # only after the bot was told
+            rmprompt.set_stuck(p, now)  # only after the bot was told
             return line
         res = self.rm(p['id'], n, repo, lambda reason: rmprompt.owe(p, reason, now))
         if res is None:
@@ -651,7 +654,7 @@ class PaneWatch:
                 if not rmprompt.on_prompt(self.cap(p['id'])[0]):
                     return None
             line = self.rm_stuck(p, repo, rmprompt.note(res))
-            rmprompt.set_stuck(p, True)
+            rmprompt.set_stuck(p, now)
             return line
         rmprompt.count(p, now)
         said = self.rm_tell(p, now, fresh=True)
@@ -666,10 +669,13 @@ class PaneWatch:
             return None
         where = f"{p['id']} {p['window']}"
         if not fresh:
+            if p.get('command') in SHELLS:  # the Claude ended
+                rmprompt.settle(p)
+                return None
             screen = self.cap(p['id'])[0] if p.get('claude') else ''  # now, not the pass's capture
-            if rmprompt.on_prompt(screen):
-                return None  # the next pass answers it
-            if not p.get('claude') or tick.BUSY_RE.search('\n'.join(screen.rstrip('\n').split('\n')[-40:])):
+            if not screen.strip() or rmprompt.on_prompt(screen):
+                return None  # a failed read, or a prompt that the next pass answers: still owed
+            if tick.BUSY_RE.search('\n'.join(screen.rstrip('\n').split('\n')[-40:])):
                 rmprompt.settle(p)
                 return None
         try:

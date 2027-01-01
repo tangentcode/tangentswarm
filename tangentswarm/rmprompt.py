@@ -30,6 +30,9 @@ The rules:
      stays, and a message that does not arrive in TELL_WAIT s go to the board's bot (panewatch).
      A prompt that the bot got ('stuck' in the records) gets no more keys: the bot or a person
      works on that pane until it leaves the prompt.
+  7. Time alone never ends an 'owed' or a 'stuck' of a live pane: only what the watcher saw of that
+     pane does (settle, set_stuck). A record is dropped only when its pane is gone, or when it
+     holds nothing but old answers (prune).
 """
 import contextlib
 import fcntl
@@ -168,7 +171,7 @@ def answer_pane(pane, source, capture=None, sendkey=None, sleep=time.sleep, pr=N
 
 
 # -- the records: {"<pane id>/<pane pid>": {'noes': [time], 'owed': time or None, 'reason',
-# 'stuck': True while the bot has the prompt}} ------
+# 'stuck': the time the bot got the prompt that the pane is still on, or None}} ------
 
 def key(p):
     """A pane id is used again after a restart of tmux, so the pane's own pid is in the key."""
@@ -212,10 +215,8 @@ def noes(p, now):
 
 
 def owe(p, reason, now):
-    """Before the Enter: the worker of p gets TELL (rule 5). Old records are dropped."""
+    """Before the Enter: the worker of p gets TELL (rule 5)."""
     with records() as d:
-        for k in [k for k, r in d.items() if k != key(p) and now - max([r.get('owed') or 0] + (r.get('noes') or [])) >= WINDOW]:
-            del d[k]
         r = d.setdefault(key(p), {})
         r.update(owed=now, reason=reason)
 
@@ -245,6 +246,23 @@ def stuck(p):
     return bool((load().get(key(p)) or {}).get('stuck'))
 
 
-def set_stuck(p, on):
+def set_stuck(p, at):
+    """at: the time the bot was told, or None when the pane left that prompt."""
     with records() as d:
-        d.setdefault(key(p), {})['stuck'] = bool(on)
+        d.setdefault(key(p), {})['stuck'] = at
+
+
+def _spent(k, r, live, now):
+    """True when record r of key k has no more use (rule 7). A pane that is not listed is gone
+    only WINDOW s after its last record, so one short listing drops nothing."""
+    last = max([r.get('owed') or 0, r.get('stuck') or 0, *(r.get('noes') or [])])
+    return now - last >= WINDOW and (k not in live or not (r.get('owed') or r.get('stuck')))
+
+
+def prune(panes, now):
+    """Drop the spent records. panes: every pane of this pass."""
+    live = {key(p) for p in panes}
+    if any(_spent(k, r, live, now) for k, r in load().items()):  # no write in an ordinary pass
+        with records() as d:  # read again under the lock
+            for k in [k for k, r in d.items() if _spent(k, r, live, now)]:
+                del d[k]

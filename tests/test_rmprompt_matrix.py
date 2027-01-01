@@ -259,7 +259,8 @@ def test_a_worker_that_went_on_or_ended_gets_no_late_message(ver, after):
     if after == 'busy':
         p.now = BUSY
     else:
-        r.w.is_claude = lambda p: False
+        row = dict(r.w.panes_fn()[0], command='bash')
+        r.w.panes_fn, r.w.is_claude = lambda: [row], lambda p: False
     r.run(2 * MIN)
     assert r.told == [] and R.owed(dict(id='%1', pane_pid='100')) is None
 
@@ -347,8 +348,62 @@ def test_two_writers_of_the_records_do_not_lose_each_other(ver):
     R.settle(b)
     d = json.loads(R.path().read_text())
     assert d['%1/1'] == {'owed': 10, 'reason': 'x', 'noes': [12]} and d['%2/2']['owed'] is None
-    R.owe(b, 'z', 12 + R.WINDOW)
-    assert set(R.load()) == {'%2/2'}  # a pane that is gone is dropped
+
+
+A, B, GONE = (dict(id=f'%{i}', pane_pid=str(i)) for i in (1, 2, 3))
+
+
+@pytest.mark.parametrize('state', ['stuck', 'owed'])
+def test_an_open_record_of_a_live_pane_is_never_dropped_by_time_or_by_another_pane(ver, state):
+    """Codex on PR #1067: an owe() for pane B dropped the stuck mark of pane A, which has no
+    other time in its record, and the watcher typed into the prompt that the bot had."""
+    for p in (A, GONE):
+        R.set_stuck(p, 10) if state == 'stuck' else R.owe(p, 'x', 10)
+    R.owe(B, 'y', 20)
+    R.prune([B], 20)  # a listing that missed A once
+    assert set(R.load()) == {'%1/1', '%2/2', '%3/3'}
+    R.prune([A, B], 10 + 5 * R.WINDOW)
+    assert getattr(R, state)(A) and '%3/3' not in R.load()
+
+
+def test_old_answers_are_dropped_and_recent_ones_are_kept(ver):
+    R.count(A, 10)
+    R.count(B, 10 + R.WINDOW)
+    R.prune([A, B], 10 + R.WINDOW)
+    assert set(R.load()) == {'%2/2'}
+
+
+def test_a_stuck_prompt_gets_no_more_keys_while_other_panes_are_answered_or_a_read_fails(ver):
+    p = Pane(stays=True)
+    r = rig(ver, p)
+    r.run(0)
+    r.run(MIN)
+    keys = list(p.keys)
+    R.owe(B, 'y', 2 * MIN)
+    r.run(2 * MIN)
+    shown, p.now = p.screen(), ''  # tmux gave no capture
+    r.run(3 * MIN)
+    p.now = shown
+    for i in (4, 5):
+        r.run(i * MIN)
+    r.run(5 * MIN + 2 * R.WINDOW)
+    assert p.keys == keys and len(r.wakes) == 1
+
+
+def test_a_failed_read_does_not_settle_the_owed_message(ver):
+    p = Pane()
+    r = rig(ver, p)
+    tell, r.w.tell = r.w.tell, fail_tell(r, [])
+    r.run(0)
+    r.run(MIN)
+    r.w.tell, r.w.is_claude = tell, lambda p: False  # ps failed: the pane does not run a shell
+    r.run(2 * MIN)
+    r.w.is_claude, p.now = (lambda p: True), ''
+    r.run(3 * MIN)
+    assert r.told == []
+    p.now = REFUSED
+    r.run(4 * MIN)
+    assert len(r.told) == 1
 
 
 # -- the brief rule -----------------------------------------------------------------------
