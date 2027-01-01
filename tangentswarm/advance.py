@@ -265,10 +265,14 @@ def fill_pages(gql, repo, n, pr):
     return settledq.add(gql, repo, n, pr)  # tangentswarm #976: only for a PR that a question holds
 
 
-def _fill(gql, repo, n, pr, key):
+def _fill(gql, repo, n, pr, key, until=None):
+    """fill_pages of one connection. until(nodes) (tangentswarm #1053): stop when the nodes read so
+    far, oldest first, are enough; pageInfo then still tells of the pages that were not read."""
     conn = pr.get(key)
     info = conn.get('pageInfo') if isinstance(conn, dict) else None
     if not isinstance(info, dict) or info.get('hasPreviousPage') is not True:
+        return pr
+    if until and until([x for x in conn.get('nodes') or [] if x]):
         return pr
     head = pr.get('headRefOid') or ''
     nodes, cursor, seen, why = list(conn.get('nodes') or []), info.get('startCursor'), set(), ''
@@ -287,9 +291,9 @@ def _fill(gql, repo, n, pr, key):
                 why = f'a page of older {key} came with no page info'
                 break
             nodes = list(page.get('nodes') or []) + nodes
-            if not pinfo['hasPreviousPage']:
+            if not pinfo['hasPreviousPage'] or until and until([x for x in nodes if x]):
                 return dict(pr, **{key: dict(conn, nodes=[x for x in nodes if x], pageInfo={
-                    'hasPreviousPage': False, 'startCursor': pinfo.get('startCursor')})})
+                    'hasPreviousPage': pinfo['hasPreviousPage'], 'startCursor': pinfo.get('startCursor')})})
             cursor = pinfo.get('startCursor')
         else:
             why = f'more than {PAGES_MAX} older pages of {key}'
@@ -298,6 +302,16 @@ def _fill(gql, repo, n, pr, key):
             raise
         why = f'a page read failed: {type(e).__name__}: {str(e)[:120]}'
     return dict(pr, **{key: dict(conn, cut=why)})
+
+
+def fill_comments(gql, repo, n, pr, until):
+    """tangentswarm #1053: PR read pr with its older comments, back to where until(nodes) is true
+    or to the first one. Raises when a page cannot be read: the caller keeps its hold."""
+    pr = _fill(gql, repo, n, pr, 'comments', until)
+    conn = pr.get('comments') or {}
+    if (conn.get('pageInfo') or {}).get('hasPreviousPage') is True and not until([x for x in conn.get('nodes') or [] if x]):
+        raise RuntimeError(f"{repo}#{n}: the older comments were not read: {conn.get('cut') or 'unknown'}")
+    return pr
 
 
 def codex_clean(pr):
@@ -357,7 +371,8 @@ def open_question(pr, repo=None):
     tangentswarm #450: repo (default: the PR's own repository, else platform) picks the board
     owner bot whose answer counts too.
     tangentswarm #976: a move of the card out of Needs Input after the question, or an answer on a
-    linked tangentswarm ticket, answers it too (settledq.why, from the facts of fill_pages)."""
+    linked tangentswarm ticket, answers it too (settledq.why, from the facts of fill_pages).
+    tangentswarm #1053: so does an answer that is older than the comments of this read."""
     from .stophook import QUESTION_MARK
     repo = repo or (pr.get('repository') or {}).get('nameWithOwner') or REPO
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
@@ -391,7 +406,7 @@ def answered_on_pr(pr, asked_at, repo=None):
 
 
 ANSWERED_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
- pullRequest(number:$n){body comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
+ pullRequest(number:$n){body headRefOid comments(last:40){pageInfo{hasPreviousPage startCursor} """ + COMMENT_NODES + """}
   closingIssuesReferences(first:5){nodes{number comments(last:30){nodes{author{__typename login} body createdAt}}}}}}}"""
 
 
@@ -434,10 +449,24 @@ def latest_question(pr):
 
 
 def read_question_pr(gql, n, repo=None):
-    """The ANSWERED_Q read of PR n of repo (fresh)."""
-    owner, name = (repo or REPO).split('/')
-    d = gql(ANSWERED_Q, owner=owner, name=name, n=int(n))
-    return ((d or {}).get('repository') or {}).get('pullRequest') or {}
+    """The ANSWERED_Q read of PR n of repo (fresh). tangentswarm #1053: when it shows a question,
+    the PR comments go back to that question, or to a newer one on the PR, so neither an answer
+    nor a newer question is missed. Raises when an older page cannot be read."""
+    from .stophook import QUESTION_MARK
+    repo = repo or REPO
+    owner, name = repo.split('/')
+    for _ in range(READ_TRIES):
+        d = gql(ANSWERED_Q, owner=owner, name=name, n=int(n))
+        pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
+        asked = latest_question(pr)
+        if not asked:
+            return pr
+        try:
+            return fill_comments(gql, repo, n, pr, lambda cs: settledq.reaches(cs, asked)
+                                 or any(QUESTION_MARK in (c.get('body') or '') for c in cs))
+        except HeadMoved:
+            continue
+    raise RuntimeError(f'{repo}#{n}: the head kept moving during the read of its question')
 
 
 def read_answered(gql, n, repo=None):

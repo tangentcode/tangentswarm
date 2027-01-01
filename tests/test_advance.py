@@ -1,6 +1,7 @@
 """swarm-advance: one step from the end of the line (promote, else pull, else MinBot pass)."""
 import json
 import os
+import re
 
 import pytest
 
@@ -677,6 +678,69 @@ def test_an_answer_on_the_pr_answers_the_issue_question_too():
     pr['comments']['nodes'] = [q2, c('Use the new colors.', '2026-11-20T11:00:00Z')]
     assert A.open_question(pr) == held
     assert 'comments(last:1){nodes{body createdAt}}' in A.CODEX_FIELDS
+
+
+class QuestionRead:
+    """tangentswarm #1053: the ANSWERED_Q read of PR 7 and its older comment pages."""
+
+    def __init__(self, comments, issue, fail=None, heads=()):
+        self.comments, self.issue, self.fail, self.heads, self.pages = comments, issue, fail, list(heads), 0
+
+    def __call__(self, q, **v):
+        m = re.search(r' comments\(last:(\d+)(?:,before:"c(\d+)")?', q)
+        end = len(self.comments) if m.group(2) is None else int(m.group(2))
+        start = max(0, end - int(m.group(1)))
+        pr = {'body': 'Closes #70', 'headRefOid': 'a' * 40, 'comments': {
+            'nodes': self.comments[start:end], 'pageInfo': {'hasPreviousPage': start > 0, 'startCursor': f'c{start}'}}}
+        if m.group(2) is None:
+            pr['closingIssuesReferences'] = {'nodes': [{'number': 70, 'comments': {'nodes': self.issue}}]}
+            return {'repository': {'pullRequest': pr}}
+        self.pages += 1
+        if self.fail:
+            raise self.fail
+        return {'repository': {'p': dict(pr, headRefOid=self.heads.pop(0) if self.heads else 'a' * 40)}}
+
+
+def _said(body, minute, who='tangentstorm'):
+    return {'author': {'login': who}, 'body': body, 'createdAt': f'2026-12-08T{20 + minute // 60}:{minute % 60:02}:00Z'}
+
+
+def _question_read(*comments, asked=True, **kw):
+    """Comments, then more notes than one read has; the issue has a question at minute 0."""
+    from tangentswarm.stophook import QUESTION_MARK
+    window = int(re.search(r'comments\(last:(\d+)\)', A.ANSWERED_Q).group(1))
+    notes = [_said('a note', 20 + k, 'github-actions') for k in range(window)]
+    return QuestionRead(list(comments) + notes, [_said(QUESTION_MARK if asked else 'hello', 0)], **kw)
+
+
+def test_the_fresh_question_read_finds_an_answer_older_than_its_window():
+    gql = _question_read(_said('Use A.', 5))
+    assert A.read_answered(gql, 7) == (True, 'answered by tangentstorm at 2026-12-08T20:05:00Z') and gql.pages == 1
+    assert A.read_answered(_question_read(_said('+1', 5, 'someone')), 7)[0] is False
+
+
+def test_the_fresh_question_read_finds_a_newer_question_older_than_its_window():
+    from tangentswarm.stophook import QUESTION_MARK
+    gql = _question_read(_said('Use A.', 5), _said(QUESTION_MARK, 10))
+    assert A.latest_question(A.read_question_pr(gql, 7)) == '2026-12-08T20:10:00Z'
+    assert A.read_answered(gql, 7)[0] is False
+
+
+def test_the_fresh_question_read_without_a_question_reads_no_page():
+    gql = _question_read(_said('Use A.', 5), asked=False)
+    assert A.read_answered(gql, 7)[0] is False and gql.pages == 0
+
+
+def test_the_fresh_question_read_fails_when_a_page_fails():
+    """stophook.release_answered then keeps the card held, and the next Stop tries again."""
+    with pytest.raises(RuntimeError, match='HTTP 502'):
+        A.read_answered(_question_read(_said('Use A.', 5), fail=RuntimeError('HTTP 502')), 7)
+
+
+def test_the_fresh_question_read_starts_again_when_the_head_moves():
+    assert A.read_answered(_question_read(_said('Use A.', 5), heads=['b' * 40]), 7)[0] is True
+    with pytest.raises(RuntimeError, match='head kept moving'):
+        A.read_answered(_question_read(_said('Use A.', 5), heads=['b' * 40] * A.READ_TRIES), 7)
 
 
 def test_a_minbot_pass_from_green_ci_queues_a_cascade(board_read, monkeypatch):

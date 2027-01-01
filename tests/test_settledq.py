@@ -267,3 +267,255 @@ def test_the_facts_survive_the_shared_cache():
     """prcache keeps the read as JSON."""
     for gh in (GH([move(LATER, NI, IP)]), GH(tickets=ticket(944, say(ANSWER)), xrefs=[(TS, 944)])):
         assert A.open_question(json.loads(json.dumps(A.codex_details(gh, 1380, PLAT))), PLAT) is None
+
+
+# -- tangentswarm #1053: answers older than the first read ------------------------------------
+
+def t(minute):
+    """minute after the question, as an ISO time (the question is at minute 0)."""
+    return f'2026-12-29T{2 + minute // 60:02}:{minute % 60:02}:00Z'
+
+
+CW = int(re.search(r'\n comments\(last:(\d+)\)', A.CODEX_FIELDS).group(1))      # the comments of the first read
+MW = int(re.search(r'cardMoves: timelineItems\(last:(\d+)', S.FACTS_Q).group(1))  # its card moves
+
+
+def notes(frm, count):
+    return [say('a note', t(frm + k), {'__typename': 'Bot', 'login': 'github-actions'}) for k in range(count)]
+
+
+def other_moves(frm, count, repo=PLAT):
+    return [move(t(frm + k), *((IP, AR) if k % 2 else (AR, IP)), repo=repo) for k in range(count)]
+
+
+class Long(GH):
+    """GH that gives the last comments and card moves first, and the older ones in pages. A cursor
+    is c<index> of the first node of a page."""
+
+    def __init__(self, moves=(), comments=(), **kw):
+        super().__init__(moves, comments, **kw)
+        self.comments, self.page_head = list(comments), H
+
+    def conn(self, nodes, q, what):
+        m = re.search(what + r'\(last:(\d+)(?:,before:"c(\d+)")?', q)
+        end = len(nodes) if m.group(2) is None else int(m.group(2))
+        start = max(0, end - int(m.group(1)))
+        return {'nodes': nodes[start:end], 'pageInfo': {'hasPreviousPage': start > 0, 'startCursor': f'c{start}'}}
+
+    def __call__(self, q, **v):
+        kind = ('comment page' if re.search(r' comments\(last:\d+,before:', q) else
+                'move page' if re.search(r'timelineItems\(last:\d+,before:', q) else None)
+        if kind:
+            self.queries.append(kind)
+            if self.fail.get(kind):
+                raise self.fail[kind]
+            assert f'name:"{self.repo.split("/")[1]}"' in q and 'pullRequest(number:1380)' in q
+            if kind == 'move page':
+                return {'repository': {'pullRequest': {'cardMoves': self.conn(self.moves, q, 'timelineItems')}}}
+            return {'repository': {'p': {'headRefOid': self.page_head, 'comments': self.conn(self.comments, q, 'comments')}}}
+        out = super().__call__(q, **v)
+        if q == S.FACTS_Q:
+            out['repository']['pullRequest']['cardMoves'] = self.conn(self.moves, q, 'timelineItems')
+        elif 'issueOrPullRequest' not in q:
+            out = {'repository': {'p': dict(self.pr, comments=self.conn(self.comments, q, r'\n comments'))}}
+        return out
+
+    def read(self):
+        """(held, the queries of this pass)"""
+        self.queries = []
+        return self.held(), self.queries
+
+
+ANSWERED = say('Use option A.', t(5))
+
+
+@pytest.mark.parametrize('repo, who', [(PLAT, ME), (PLAT, MINBOT), (TS, ME), (TS, METHBOT)])
+def test_an_answer_on_the_pr_older_than_the_first_read(repo, who):
+    """Platform #1334: the answer of Dec 27 was not in the last comments on Dec 31."""
+    gh = Long(comments=[ask(t(0)), say('Answer: option A.', t(5), who)] + notes(6, CW), repo=repo)
+    assert gh.read() == (None, ['pr', 'comment page'])
+
+
+@pytest.mark.parametrize('repo', [PLAT, TS])
+def test_a_move_out_of_needs_input_older_than_the_first_read(repo):
+    gh = Long([move(t(1), AR, NI, repo=repo), move(t(5), NI, IP, repo=repo)] + other_moves(6, MW, repo), repo=repo)
+    assert gh.read() == (None, ['pr', 'facts', 'move page'])
+
+
+def test_more_than_one_older_page_is_read():
+    n = CW + A.PAGE
+    assert Long(comments=[ANSWERED] + notes(6, n)).read() == (None, ['pr', 'comment page', 'comment page'])
+    n = MW + A.PAGE
+    assert Long([move(t(5), NI, IP)] + other_moves(6, n), repo=PLAT, asked=t(1)).read() == (
+        None, ['pr', 'facts', 'move page', 'move page'])
+
+
+@pytest.mark.parametrize('who, body', [
+    ({'__typename': 'User', 'login': 'someone'}, 'Answer: A.'), (METHBOT, 'Answer: A.'), (MINBOT, 'A note.'),
+    (ME, 'MERGE-READY abc'), (ME, '@codex review')])
+def test_an_older_comment_that_is_no_answer_leaves_it_open(who, body):
+    assert Long(comments=[say(body, t(5), who)] + notes(6, CW)).held() == HELD
+
+
+def test_an_older_answer_from_before_the_question_leaves_it_open():
+    gh = Long([move(BEFORE, NI, IP)] + other_moves(6, MW), [say('Use A.', BEFORE)] + notes(6, CW))
+    assert gh.held() == HELD
+
+
+def new_process(monkeypatch, tmp_path):
+    """Only the files of the state dir are left: the PR cache starts empty."""
+    from tangentswarm import prcache
+    monkeypatch.setattr(prcache, 'DIR', tmp_path / 'new-cache')
+
+
+def test_a_settled_answer_stays_settled_after_a_restart_and_more_comments(monkeypatch, tmp_path):
+    gh = Long(comments=[ANSWERED] + notes(6, CW))
+    assert gh.read() == (None, ['pr', 'comment page'])
+    new_process(monkeypatch, tmp_path)
+    gh.comments += notes(6 + CW, CW // 2)
+    assert gh.read() == (None, ['pr'])  # the record answers: no older page
+    gh.comments += notes(100, 2 * CW)   # many comments in one gap: read only back to the record
+    assert gh.read() == (None, ['pr', 'comment page'])
+    assert gh.read() == (None, ['pr'])
+
+
+def test_a_settled_move_stays_settled_after_a_restart_and_more_moves(monkeypatch, tmp_path):
+    gh = Long([move(t(5), NI, IP)] + other_moves(6, MW))
+    assert gh.read() == (None, ['pr', 'facts', 'move page'])
+    new_process(monkeypatch, tmp_path)
+    gh.moves += other_moves(6 + MW, MW // 2)
+    assert gh.read() == (None, ['pr', 'facts'])
+    gh.moves += other_moves(100, 2 * MW)
+    assert gh.read() == (None, ['pr', 'facts', 'move page'])
+    assert gh.read() == (None, ['pr', 'facts'])
+
+
+def test_a_card_that_goes_back_to_needs_input_ends_the_record_of_a_move():
+    gh = Long([move(t(5), NI, IP)] + other_moves(6, MW))
+    assert gh.held() is None
+    gh.moves += [move(t(100), AR, NI), move(t(101), NI, board.BLOCKED)] + other_moves(102, MW)
+    assert gh.held() == HELD
+
+
+@pytest.mark.parametrize('fail', ['error', 'empty'])
+def test_a_recorded_move_does_not_count_when_the_card_moves_cannot_be_read(fail, monkeypatch):
+    """The card can be back in Needs Input since."""
+    gh = Long([move(t(5), NI, IP)] + other_moves(6, MW))
+    assert gh.held() is None
+    if fail == 'error':
+        gh.fail['facts'] = RuntimeError('HTTP 502')
+        assert gh.held() == HELD
+    else:
+        empty = lambda q, **v: {'repository': {'pullRequest': None}} if q == S.FACTS_Q else gh(q, **v)
+        assert A.open_question(A.codex_details(empty, 1380, PLAT), PLAT) == HELD
+    gh.fail.clear()
+    assert gh.held() is None
+
+
+def test_an_answer_on_a_ticket_is_recorded():
+    gh = Long(tickets=ticket(944, say(ANSWER)), xrefs=[(TS, 944)])
+    assert gh.read() == (None, ['pr', 'facts', 'tickets'])
+    assert gh.read() == (None, ['pr'])
+
+
+def test_a_newer_question_on_the_issue_holds_the_pr_again():
+    gh = Long(comments=[ANSWERED] + notes(6, CW))
+    assert gh.held() is None
+    gh.pr['closingIssuesReferences'] = {'nodes': [{'number': 83, 'comments': {'nodes': [ask(t(100))]}}]}
+    assert gh.held() == HELD
+    gh.comments += [say('Use B.', t(110))] + notes(111, CW)
+    assert gh.held() is None
+
+
+@pytest.mark.parametrize('recorded', [True, False])
+@pytest.mark.parametrize('after', [0, CW])
+@pytest.mark.parametrize('moves', [[], [move(t(50), NI, IP)]])
+def test_a_newer_question_on_the_pr_holds_it_also_when_it_is_old(recorded, after, moves):
+    """The post on the issue failed. The newer question can be older than the first read too, and
+    the card left Needs Input before it."""
+    gh = Long(moves, [ANSWERED] + notes(6, CW))
+    if recorded:
+        assert gh.held() is None
+    gh.comments += [ask(t(100))] + notes(101, after)
+    assert gh.held() == HELD
+
+
+@pytest.mark.parametrize('kind', ['comment', 'move'])
+def test_an_unanswered_question_with_a_long_history_still_holds(kind):
+    gh = Long(other_moves(-30, 3 * A.PAGE), notes(-30, 3 * A.PAGE))
+    held, queries = gh.read()
+    assert held == HELD and f'{kind} page' in queries
+    # no page from before the question is read
+    assert queries.count(f'{kind} page') == -(-(3 * A.PAGE - 30 + 1 - (CW if kind == 'comment' else MW)) // A.PAGE)
+    assert not S.store_path().exists()
+
+
+@pytest.mark.parametrize('kind', ['comment page', 'move page'])
+def test_a_failed_page_keeps_the_hold_and_the_next_read_tries_again(kind):
+    """With a failed comment page a newer question can be hidden, so the move does not count."""
+    gh = Long([move(t(5), NI, IP)] + other_moves(6, MW), notes(0, 2 * CW))
+    gh.fail[kind] = RuntimeError('HTTP 502')
+    assert gh.held() == HELD and not S.store_path().exists()
+    gh.fail.clear()
+    assert gh.held() is None
+
+
+@pytest.mark.parametrize('kind', ['comment page', 'move page'])
+def test_a_rate_limit_of_a_page_is_raised(kind, monkeypatch):
+    class Limited(Exception):
+        pass
+    monkeypatch.setattr(gqlmeter, 'limited', lambda e: isinstance(e, Limited))
+    gh = Long(other_moves(6, 2 * MW), notes(6, 2 * CW))
+    gh.fail[kind] = Limited()
+    with pytest.raises(Limited):
+        gh.held()
+
+
+def test_a_head_that_moves_during_the_page_read_gives_no_read():
+    gh = Long(comments=[ANSWERED] + notes(6, CW))
+    gh.page_head = 'b' * 40
+    assert A.codex_details(gh, 1380, PLAT) == {} and gh.queries.count('pr') == A.READ_TRIES
+
+
+@pytest.mark.parametrize('last', [say('ok'), ask(t(0))])
+def test_no_page_is_read_without_an_open_question(last):
+    """No question, or a question with its answer in the first read."""
+    gh = Long(other_moves(6, 2 * MW), notes(6, 2 * CW) + [say('Use A.', t(150))],
+              closingIssuesReferences={'nodes': [{'number': 83, 'comments': {'nodes': [last]}}]})
+    assert gh.read() == (None, ['pr'])
+
+
+def test_the_record_is_of_one_pr_and_one_issue():
+    """AGENTS.md class 4: the same numbers in another repo, and the other issue of the PR."""
+    assert Long(comments=[ANSWERED] + notes(6, CW)).held() is None
+    assert Long(comments=notes(6, CW), repo=TS).held() == HELD
+    gh = two_issues(Long(tickets=ticket(944, say('Answer: platform #83: A.')), xrefs=[(TS, 944)], repo=PLAT))
+    gh.comments = [ANSWERED] + notes(6, CW)
+    gh.pr['closingIssuesReferences']['nodes'][1]['comments']['nodes'] = [ask(t(50))]
+    assert gh.held() == OTHER
+
+
+def test_a_slow_reader_does_not_replace_a_newer_record():
+    def rec(asked, to):
+        return {'83': dict(kind='comment', why='x', issue_asked=asked, asked=asked, comments=to, moves='')}
+    S._save(PLAT, 1380, rec(t(9), t(20)))
+    S._save(PLAT, 1380, rec(t(0), t(30)))
+    S._save(PLAT, 1380, rec(t(9), t(10)))
+    S._save(TS, 1380, rec(t(1), t(1)))
+    got = S._load()
+    assert got[f'{PLAT}#1380']['83']['comments'] == t(20) and got[f'{TS}#1380']['83']['comments'] == t(1)
+
+
+@pytest.mark.parametrize('text', ['', '[]', '{"x": 1}', json.dumps({f'{PLAT}#1380': {f'{PLAT}#83': {'kind': 'comment'}}})])
+def test_a_broken_record_file_is_no_record(text):
+    S.store_path().parent.mkdir(parents=True, exist_ok=True)
+    S.store_path().write_text(text)
+    gh = Long(comments=[ANSWERED] + notes(6, CW))
+    assert gh.held() is None and gh.read() == (None, ['pr'])
+
+
+def test_a_record_that_cannot_be_written_settles_this_pass(monkeypatch, tmp_path):
+    (tmp_path / 'file').write_text('')
+    monkeypatch.setenv('SWARM_SETTLED_QUESTIONS', str(tmp_path / 'file' / 'x.json'))
+    gh = Long(comments=[ANSWERED] + notes(6, CW))
+    assert gh.held() is None and gh.held() is None

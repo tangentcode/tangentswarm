@@ -18,22 +18,42 @@ on another ticket and the owner bot had moved the card on. Two more facts answer
             that the PR only mentions releases nothing.
 
 add() makes the reads, only for an open, ready PR that a question holds (advance.fill_pages calls
-it), and keeps the facts in the PR read under KEY. why() is pure. A failed read adds no fact, so the
-question still holds the PR (AGENTS.md class 3), and the next read tries again.
+it), and keeps the settled questions in the PR read under KEY. why() is pure. A failed read settles
+nothing, so the question still holds the PR (AGENTS.md class 3), and the next read tries again.
+
+tangentswarm #1053: the first read has only the last comments and card moves of the PR. Platform
+#1334 stayed held on a question whose answer was older than both. So add() reads the older pages
+back to the question. A settled question is recorded in store_path(), and the record holds for
+that question only:
+
+  issue_asked  the time of the question on the issue
+  asked        the time of the newest question, on the issue or on the PR
+  comments     the PR comments were read up to this time
+  moves        kind "moved" only: the card moves were read up to this time
+
+A later pass reads back only to those times. A newer question ends the record, and so does a move
+back to Needs Input when the record is of a move.
 """
+import contextlib
+import fcntl
 import json
+import os
 import re
+import time
+from pathlib import Path
 
 from . import board, localcfg
 
 KEY = 'settledFacts'
+KEEP = 90 * 86400  # s: an older record is dropped; a PR that still needs it reads the pages again
 TICKETS_MAX = 8  # linked tickets that one read follows, the newest numbers first
 NO_ANSWER_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)
 XREFS = """xrefs: timelineItems(last:50,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{...on CrossReferencedEvent{source{
   ...on Issue{number repository{nameWithOwner}} ...on PullRequest{number repository{nameWithOwner}}}}}}"""
+MOVE_NODES = """pageInfo{hasPreviousPage startCursor} nodes{
+  ...on ProjectV2ItemStatusChangedEvent{createdAt actor{__typename login} previousStatus status project{id}}}"""
 FACTS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
- cardMoves: timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
-  ...on ProjectV2ItemStatusChangedEvent{createdAt actor{__typename login} previousStatus status project{id}}}}
+ cardMoves: timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){""" + MOVE_NODES + """}
  """ + XREFS + """
  closingIssuesReferences(first:3){nodes{number body repository{nameWithOwner}
   comments(last:20){nodes{body}} """ + XREFS + """}}}}}"""
@@ -54,29 +74,181 @@ def _nodes(d, key):
     return [x for x in ((d or {}).get(key) or {}).get('nodes') or [] if x]
 
 
+def reaches(nodes, since):
+    """True when nodes (oldest first) go back to before the time since. A node of the same second
+    is not enough: the page before can have more of that second."""
+    return bool(nodes) and '' < (nodes[0].get('createdAt') or '') < since
+
+
+# -- the records of settled questions ---------------------------------------------------------
+
+def store_path():
+    from . import paths
+    return Path(os.environ.get('SWARM_SETTLED_QUESTIONS') or paths.state_dir() / 'settled-questions.json')
+
+
+@contextlib.contextmanager
+def _locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(f'{path}.lock', 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
+def _load():
+    """{'owner/repo#PR': {'owner/repo#issue': record}}. A record that cannot be read is none."""
+    try:
+        d = json.loads(store_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: {i: r for i, r in v.items() if isinstance(r, dict) and r.get('kind') in ('comment', 'moved', 'ticket')
+                and all(isinstance(r.get(x), str) for x in ('issue_asked', 'asked', 'comments', 'moves', 'why'))}
+            for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def _save(repo, n, recs):
+    """Keep recs of PR repo#n. A record of a newer read, by another process, stays. A record that
+    cannot be written is no error: the next pass reads the pages again."""
+    def age(r):
+        return r['issue_asked'], r['asked'], r['comments']
+    path, now = store_path(), time.time()
+    try:
+        with _locked(path):
+            d = _load()
+            mine = d.setdefault(f'{repo}#{int(n)}', {})
+            for k, r in recs.items():
+                if k not in mine or age(mine[k]) <= age(r):
+                    mine[k] = dict(r, at=now)
+            d = {k: {i: r for i, r in v.items() if now - (r.get('at') or 0) < KEEP} for k, v in d.items()}
+            tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps({k: v for k, v in d.items() if v}, indent=1, sort_keys=True))
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+# -- the reads --------------------------------------------------------------------------------
+
+def _issue_key(issue, repo):
+    return f"{(issue.get('repository') or {}).get('nameWithOwner') or repo}#{issue.get('number')}"
+
+
+def _asked(issue):
+    """The time of the Needs Input question that ends the thread of issue ('' when it has no
+    time), or None when its last comment is no question."""
+    from .stophook import QUESTION_MARK
+    last = (_nodes(issue, 'comments') or [{}])[-1]
+    return (last.get('createdAt') or '') if QUESTION_MARK in (last.get('body') or '') else None
+
+
+def _newest_question(pr):
+    from .stophook import QUESTION_MARK
+    return max((c.get('createdAt') or '' for c in _nodes(pr, 'comments') if QUESTION_MARK in (c.get('body') or '')),
+               default='')
+
+
 def add(gql, repo, n, pr):
-    """PR read pr of repo#n with the facts of its card moves and its linked tickets under KEY. The
-    tickets are read only when the moves do not answer the question. A GraphQL rate limit is
-    raised (the caller queues the run), no other error."""
+    """PR read pr of repo#n with its settled questions under KEY. Each read is made only when the
+    ones before it do not settle every question: the older comments, the card moves, the linked
+    tickets. A GraphQL rate limit is raised (the caller queues the run), and so is a moved head
+    (the caller reads the PR again); no other error."""
     from . import advance, gqlmeter
     if pr.get('state', 'OPEN') != 'OPEN' or pr.get('isDraft') or not advance.open_question(pr, repo) \
             or advance.OPEN_QUESTION_RE.search(pr.get('body') or ''):
         return pr  # no question of an issue holds it, or it waits for another reason first
     try:
+        settled = _settle(gql, repo, n, pr)
+    except Exception as e:
+        if isinstance(e, advance.HeadMoved) or gqlmeter.limited(e):
+            raise
+        return pr
+    return dict(pr, **{KEY: settled}) if settled else pr
+
+
+def _settle(gql, repo, n, pr):
+    """{issue key: record} of the questions that hold PR read pr and have an answer."""
+    from . import advance
+    held = {_issue_key(i, repo): i for i in _nodes(pr, 'closingIssuesReferences')
+            if _asked(i) is not None and not advance.answered_on_pr(pr, _asked(i), repo)}
+    if not all(_asked(i) for i in held.values()):
+        return {}  # a question with no time: no answer is known to be later
+    known = {k: r for k, r in _load().get(f'{repo}#{int(n)}', {}).items()
+             if k in held and r['issue_asked'] == _asked(held[k])}
+    since = min(known[k]['comments'] if k in known else _asked(i) for k, i in held.items())
+    full = advance.fill_comments(gql, repo, n, pr, lambda cs: reaches(cs, since))
+    asked = {k: max(_asked(i), _newest_question(full), known[k]['asked'] if k in known else '') for k, i in held.items()}
+    known = {k: r for k, r in known.items() if r['asked'] == asked[k]}  # a newer question ends the record
+    read_to = max([c.get('createdAt') or '' for c in _nodes(full, 'comments')] + list(asked.values()))
+    out, save = {}, {}
+
+    def settle(k, kind, why, moves=''):
+        out[k] = save[k] = dict(kind=kind, why=why, issue_asked=_asked(held[k]), asked=asked[k],
+                                comments=read_to, moves=moves)
+
+    for k in held:
+        if k in known and known[k]['kind'] != 'moved':
+            out[k] = known[k]
+            if full is not pr:  # older pages were read: the next pass need not read them again
+                save[k] = dict(known[k], comments=read_to)
+        elif advance.answered_on_pr(full, asked[k], repo):
+            settle(k, 'comment', f'answered on {repo}#{n}')
+    if len(out) < len(held):
         owner, name = repo.split('/', 1)
         d = gql(FACTS_Q, owner=owner, name=name, n=int(n))
         got = ((d or {}).get('repository') or {}).get('pullRequest') or {}
-        issues = _nodes(got, 'closingIssuesReferences')
-        facts = {'moves': _nodes(got, 'cardMoves'), 'tickets': [],
-                 'names': [[repo, int(n)]] + [[(i.get('repository') or {}).get('nameWithOwner') or repo, i['number']]
-                                              for i in issues if i.get('number')]}
-        pr = dict(pr, **{KEY: facts})
-        if advance.open_question(pr, repo):
-            facts['tickets'] = _tickets(gql, linked(repo, pr, got, issues, facts['names']))
-    except Exception as e:
-        if gqlmeter.limited(e):
-            raise
-    return pr
+        if not got.get('cardMoves'):
+            raise RuntimeError(f'{repo}#{n}: the card moves were not read')  # a recorded move is not proved
+        rest = [k for k in held if k not in out]
+        moves, paged = _moves(gql, repo, n, got, min(known[k]['moves'] if k in known else asked[k] for k in rest))
+        moved_to = max([m.get('createdAt') or '' for m in moves] + [asked[k] for k in rest])
+        for k in rest:
+            if k in known and not _touch(moves, repo):  # no move in or out of Needs Input since
+                out[k] = known[k]
+                if paged or full is not pr:
+                    save[k] = dict(known[k], comments=read_to, moves=moved_to)
+                continue
+            why = _moved(moves, asked[k], repo)
+            if why and k in known and not paged and full is pr:
+                out[k] = known[k]
+            elif why:
+                settle(k, 'moved', why, moved_to)
+        rest = [k for k in rest if k not in out]
+        if rest:
+            issues = _nodes(got, 'closingIssuesReferences')
+            names = [[repo, int(n)]] + [[(i.get('repository') or {}).get('nameWithOwner') or repo, i['number']]
+                                        for i in issues if i.get('number')]
+            facts = {'names': names, 'tickets': _tickets(gql, linked(repo, full, got, issues, names))}
+            for k in rest:
+                why = _answered(facts, asked[k], repo, (k.rsplit('#', 1)[0], held[k].get('number')))
+                if why:
+                    settle(k, 'ticket', why)
+    if save:
+        _save(repo, n, save)
+    return out
+
+
+def _moves(gql, repo, n, got, since):
+    """(the card moves of the FACTS_Q read got with the older ones, True when older pages were
+    read), back to the newest move in or out of Needs Input (it decides) or to the time since.
+    Raises when a page cannot be read."""
+    from . import advance
+    conn, moves, seen = got.get('cardMoves') or {}, _nodes(got, 'cardMoves'), set()
+    owner, name = (json.dumps(x) for x in repo.split('/', 1))
+    while (conn.get('pageInfo') or {}).get('hasPreviousPage') is True \
+            and not _touch(moves, repo) and not reaches(moves, since):
+        cursor = conn['pageInfo'].get('startCursor')
+        if not cursor or cursor in seen or len(seen) >= advance.PAGES_MAX:
+            raise RuntimeError(f'{repo}#{n}: the older card moves cannot be read')
+        seen.add(cursor)
+        d = gql(f'query{{repository(owner:{owner},name:{name}){{pullRequest(number:{int(n)}){{'
+                f'cardMoves: timelineItems(last:{advance.PAGE},before:{json.dumps(str(cursor))},'
+                f'itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){{{MOVE_NODES}}}}}}}}}')
+        page = ((d or {}).get('repository') or {}).get('pullRequest') or {}
+        conn = page.get('cardMoves') or {}
+        if not isinstance((conn.get('pageInfo') or {}).get('hasPreviousPage'), bool):
+            raise RuntimeError(f'{repo}#{n}: a page of older card moves came with no page info')
+        moves = _nodes(page, 'cardMoves') + moves
+    return moves, bool(seen)
 
 
 def linked(repo, pr, got, issues, names):
@@ -174,32 +346,30 @@ def _tickets(gql, numbers):
 
 def why(pr, issue, repo):
     """Why the Needs Input question that ends the thread of issue (a closing issue in PR read pr of
-    repo) is answered, from the facts of add(), or None. A newer question on the PR itself is the
-    one to answer."""
-    from .stophook import QUESTION_MARK
-    facts = pr.get(KEY)
-    asked = (_nodes(issue, 'comments') or [{}])[-1].get('createdAt')
-    if not asked or not facts:
+    repo) is answered, from the records of add(), or None. A newer question on the PR itself is
+    the one to answer."""
+    rec = (pr.get(KEY) or {}).get(_issue_key(issue, repo)) or {}
+    if not rec or rec.get('issue_asked') != _asked(issue) or _newest_question(pr) > rec['asked']:
         return None
-    asked = max([asked] + [c.get('createdAt') or '' for c in _nodes(pr, 'comments')
-                           if QUESTION_MARK in (c.get('body') or '')])
-    return _moved(facts['moves'], asked, repo) or _answered(
-        facts, asked, repo, ((issue.get('repository') or {}).get('nameWithOwner') or repo, issue.get('number')))
+    return rec['why']
+
+
+def _touch(moves, repo):
+    """The newest move of the card of repo's board in or out of Needs Input, or None."""
+    b = board.for_repo(repo)
+    return max((m for m in moves if b and (m.get('project') or {}).get('id') == b.id and board.NEEDS_INPUT in (
+        board.column({'name': m.get('status')}), board.column({'name': m.get('previousStatus')}))),
+        key=lambda m: m.get('createdAt') or '', default=None)
 
 
 def _moved(moves, asked, repo):
     from .webhook import MICHAL, is_owner_bot, login
-    b = board.for_repo(repo)
-    mine = [m for m in moves if b and (m.get('project') or {}).get('id') == b.id]
-    for m in sorted(mine, key=lambda m: m.get('createdAt') or '', reverse=True):  # the newest first
-        at, to = m.get('createdAt') or '', board.column({'name': m.get('status')})
-        if at <= asked or to == board.NEEDS_INPUT:
-            return None  # no move out since the question, or the card went back
-        if board.column({'name': m.get('previousStatus')}) == board.NEEDS_INPUT:
-            who = m.get('actor')
-            if to and to not in NO_ANSWER_COLS and (login(who) == MICHAL or is_owner_bot(who, repo)):
-                return f"{login(who)} moved the card from {board.NEEDS_INPUT} to {to} at {at}"
-            return None
+    m = _touch(moves, repo) or {}
+    at, to, who = m.get('createdAt') or '', board.column({'name': m.get('status')}), m.get('actor')
+    if at <= asked or to == board.NEEDS_INPUT:
+        return None  # no move out since the question, or the card went back
+    if to and to not in NO_ANSWER_COLS and (login(who) == MICHAL or is_owner_bot(who, repo)):
+        return f"{login(who)} moved the card from {board.NEEDS_INPUT} to {to} at {at}"
     return None
 
 
