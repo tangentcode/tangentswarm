@@ -77,6 +77,11 @@ The latest hold comment of an issue, in either form, is its hold (hold_state): a
 other form does not count. Each name in it counts until it is known to have ended, an issue too, and
 a name that cannot be read or is not there keeps the hold.
 
+tangentswarm #1048: an issue can wait for a condition that is not a GitHub item (a network policy, an
+account setting). Its comment names the condition in the same line, `Blocked by: the condition`, with no
+issue or PR reference (condition_in). No link is possible, so the sanity check does not report it. The
+swarm cannot see when the condition is met: a person removes the label then.
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -102,6 +107,10 @@ _TEXT_WORDS = r'(?:(?:the|an?|open|draft|issue|PR|pull[ \t]+request)[ \t]+)*'
 TEXT_HOLD_RE = re.compile(r'^[ \t>*_`-]*Blocked by\b[ \t:*_`]*(' + _TEXT_WORDS + _TEXT_REF +
                           r'(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)' + _TEXT_WORDS + _TEXT_REF + r')*)', re.M | re.I)
 TEXT_REF_RE = re.compile(r'(?:https://github\.com/)?(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?(?:#|/(?:pull|issues)/)(\d+)')
+# tangentswarm #1048: any `Blocked by:` line, and the text that names a GitHub item (#N, owner/repo#N, a URL)
+BLOCKED_BY_LINE_RE = re.compile(r'^[ \t>*_`-]*Blocked by:(.*)$', re.M | re.I)
+ITEM_TEXT_RE = re.compile(r'#\d+\b|/(?:issues|pull)/\d+\b', re.I)
+NO_CONDITION = ('', 'none', 'nothing', 'unknown', 'tbd', 'n/a', 'na')  # words that name no condition
 REF_RE = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$')
 SWEEP_EVERY = 300  # s between the daemon's sweeps
 # s a PR may sit in Blocked with no label before unheld() acts: a bot that makes a hold by hand
@@ -135,6 +144,11 @@ LABELED_Q = """query($search:String!,$after:String){search(query:$search,type:IS
  ...on Issue{number repository{nameWithOwner}}
  ...on PullRequest{number repository{nameWithOwner}
   closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}}}}}"""
+
+# tangentswarm #1048: the comments of a `blocked` issue with no open link, and when labels came off it
+CONDITION_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+ issueOrPullRequest(number:$n){__typename ...on Issue{comments(last:100){nodes{body createdAt}}
+  timelineItems(last:50,itemTypes:[UNLABELED_EVENT]){nodes{...on UnlabeledEvent{createdAt label{name}}}}}}}}"""
 
 RULE_PR = 'blocked-pr-issue'  # sanity rule ids (tangentswarm #590)
 RULE_ISSUE = 'blocked-no-link'
@@ -178,6 +192,43 @@ def named_in(body, repo=None):
     text = [(m.group(1) or repo, int(m.group(2)))
             for t in (TEXT_HOLD_RE.finditer(body) if repo else ()) for m in TEXT_REF_RE.finditer(t.group(1))]
     return list(dict.fromkeys(blockers_in(body) + text))
+
+
+def condition_in(body):
+    """tangentswarm #1048: the condition that the `Blocked by:` lines of body name when it is not a
+    GitHub item, else ''. Each such line must name a condition: a line with an issue or PR
+    reference is a hold on that item, and it needs the native link."""
+    said = [m.group(1).strip(' \t\r>*_`-.:?') for m in BLOCKED_BY_LINE_RE.finditer(body or '')]
+    if any(s.lower() in NO_CONDITION or ITEM_TEXT_RE.search(s) for s in said):
+        return ''
+    return '; '.join(said)
+
+
+def held_on_condition(node):
+    """tangentswarm #1048: the condition that holds the issue node (a CONDITION_Q read), or ''. Only
+    the latest comment with a `Blocked by:` line counts, and not when the hold it made is over: a lift
+    comment came after it, or the label came off after it (a new label needs a new comment)."""
+    said, at = '', ''
+    for c in _comments(node):
+        body = c.get('body') or ''
+        if LIFT_MARK in body:
+            said = ''
+        elif BLOCKED_BY_LINE_RE.search(body):
+            said, at = condition_in(body), c.get('createdAt') or ''
+    for e in ((node or {}).get('timelineItems') or {}).get('nodes') or []:
+        if is_blocked([((e or {}).get('label') or {}).get('name')]) and (e.get('createdAt') or '') > at:
+            return ''
+    return said
+
+
+def read_condition(gql, repo, n):
+    """held_on_condition() of the issue repo#n, read now. An issue that is not there raises."""
+    owner, name = repo.split('/')
+    d = gql(CONDITION_Q, owner=owner, name=name, n=int(n))
+    node = ((d or {}).get('repository') or {}).get('issueOrPullRequest')
+    if not node:
+        raise HoldError(f"{repo}#{n} could not be read")
+    return held_on_condition(node)
 
 
 def ref(r):
@@ -1967,9 +2018,10 @@ def label_findings(gql=None, repos=None, open_of=None):
     the sanity check: [{'rule', 'repo', 'n', 'text'}], in a fixed order.
       RULE_PR     a PR with the label, but no issue it closes has the label (rule 1);
       RULE_ISSUE  an issue with the label, but no open native "Blocked by" link (rule 2). Not an
-                  issue that waits on an open PR that no link can name (said_states, tangentswarm #1047).
+                  issue whose comment names a condition outside GitHub (read_condition, tangentswarm
+                  #1048), or that waits on an open PR that no link can name (said_states, #1047).
     open_of(repo, n) -> the open blockers of an issue (default: blockers.open_blockers, through
-    its cache). An issue whose blockers cannot be read is left out of this pass: unknown is not
+    its cache). An issue whose blockers or comments cannot be read is left out of this pass: unknown is not
     a finding. A failed search raises."""
     from . import blockers as N, board, gqlmeter, tracking
     gql = gql or _gql()
@@ -1996,7 +2048,7 @@ def label_findings(gql=None, repos=None, open_of=None):
                             text=f"PR {repo}#{n} has the {LABEL} label, but {why}: nothing clears this hold"))
             continue
         try:
-            got = open_of(repo, n)
+            got = open_of(repo, n) or read_condition(gql, repo, n)
             said = {} if got else said_states(gql, repo, n, read_item(gql, repo, n))
         except gqlmeter.RateLimited:
             raise
@@ -2006,8 +2058,8 @@ def label_findings(gql=None, repos=None, open_of=None):
             continue  # a blocker that its comment names was not read: unknown
         if not got and PR_OPEN not in said.values():
             out.append(dict(rule=RULE_ISSUE, repo=repo, n=int(n),
-                            text=f"issue {repo}#{n} has the {LABEL} label, but no open \"Blocked by\" link: "
-                                 "nothing clears this hold"))
+                            text=f"issue {repo}#{n} has the {LABEL} label, but no open \"Blocked by\" link, and no "
+                                 "comment that names a condition outside GitHub: nothing clears this hold"))
     return sorted(out, key=lambda f: (f['rule'], f['repo'], f['n']))
 
 

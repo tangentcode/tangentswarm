@@ -54,7 +54,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          (tangentswarm #590; tangentswarm.blocked.label_findings)
   blocked-no-link        an open issue with the `blocked` label and no open native "Blocked by"
                          link (tangentswarm #590), unless its comment holds it on an open PR that
-                         no link can name (tangentswarm #1047)
+                         no link can name (tangentswarm #1047) or on a condition outside GitHub
+                         (tangentswarm #1048)
 
 Deferred (#82, #1012) is a valid hold column on every board: work that the team put off on
 purpose. A card in Deferred is never a finding. A PR in Deferred still counts as
@@ -146,8 +147,9 @@ RULES = {
     'blocked-pr-issue': 'A pull request may have the blocked label only when the issue it closes has it '
                         '(tangentswarm #590).',
     'blocked-no-link': 'An issue may have the blocked label only when it has an open "Blocked by" link to '
-                       'another issue (tangentswarm #590), or when its comment names an open pull request that '
-                       'no link can name (tangentswarm #1047).',
+                       'another issue (tangentswarm #590), when its comment names an open pull request that '
+                       'no link can name (tangentswarm #1047), or when a comment line "Blocked by: the condition" '
+                       'names a condition that is not a GitHub issue or pull request (tangentswarm #1048).',
 }
 UNITS = 'units'  # the failed/unread key of the unit read (the boards use their project number)
 MENUS = 'exit-menu'  # the failed/unread key of the tmux read of the /exit menus (#366)

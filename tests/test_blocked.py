@@ -63,6 +63,7 @@ class Hub:
         return {'__typename': it['kind'], 'state': it['state'], 'headRefOid': 'h' * 40,
                 'labels': {'nodes': [{'name': x} for x in it['labels']]},
                 'comments': {'nodes': list(it['comments'])},
+                'timelineItems': {'nodes': [{'createdAt': at, 'label': {'name': x}} for x, at in it.get('unlabeled', ())]},
                 'closingIssuesReferences': {'nodes': [
                     {'number': cn, 'repository': {'nameWithOwner': cr},
                      'state': self.items.get((cr, cn), {}).get('state', 'OPEN'),
