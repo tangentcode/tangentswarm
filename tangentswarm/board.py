@@ -1252,9 +1252,11 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
         make_draft(n, repo or _only_repo(b), sh)
 
 
+PR_CARD_FIELDS = """state isDraft headRefOid projectItems(first:20){nodes{id project{id}
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}"""
 PR_CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  pullRequest(number:$n){state isDraft headRefOid projectItems(first:20){nodes{id project{id}
-    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}"""
+  pullRequest(number:$n){%s}}}""" % PR_CARD_FIELDS
+PR_CARDS = 20  # PRs in one aliased query of pr_cards
 
 
 def pr_card(gql, repo, n, b=None):
@@ -1274,17 +1276,56 @@ def pr_card(gql, repo, n, b=None):
     from . import tracking
     if tracking.read_alone(gql, b, repo, n):
         return None
+    got = _pr_facts(pr, b)
+    if not got['item']:
+        from . import boards
+        if boards.cross_owner(b, repo):
+            got['item'], got['col'] = boards.content_item(gql, b, repo, n)
+    return got
+
+
+def _pr_facts(pr, b):
+    """The pr_card answer of PR node pr (PR_CARD_FIELDS), with its card from its own projectItems."""
     item, col = None, None
     for it in (pr.get('projectItems') or {}).get('nodes') or []:
         if ((it.get('project') or {}).get('id')) == b.id:
             item, col = it['id'], column(it.get('fieldValueByName'))
             break
-    if not item:
-        from . import boards
-        if boards.cross_owner(b, repo):
-            item, col = boards.content_item(gql, b, repo, n)
     return dict(state=pr.get('state'), draft=bool(pr.get('isDraft')), head=pr.get('headRefOid') or '',
                 item=item, col=col)
+
+
+def pr_cards(gql, refs, fields=''):
+    """tangentswarm #1056: pr_card of several PRs, read now: {(repo, n): (card, node)} for refs
+    [(repo, n)]. node: the PR's GraphQL node, with the extra fields. The PRs of all repos are
+    aliases of one query (PR_CARDS a query). The cards that GitHub leaves out of projectItems (a
+    repo of another owner) come from ONE lookup for each board and repo (boards.content_maps).
+    It decides what needs work: read the one card again (pr_card) right before an action. A
+    read that fails, or an answer that is not whole, raises: nothing is kept."""
+    from . import boards, tracking
+    refs, out, later = list(dict.fromkeys((r, int(n)) for r, n in refs)), {}, []
+    for i in range(0, len(refs), PR_CARDS):
+        part = refs[i:i + PR_CARDS]
+        q = ' '.join('c%d: repository(owner:%s,name:%s){pullRequest(number:%d){%s %s}}'
+                     % (k, *(json.dumps(x) for x in repo.split('/', 1)), n, PR_CARD_FIELDS, fields)
+                     for k, (repo, n) in enumerate(part))
+        d = gql(f'query{{{q}}}') or {}
+        for k, (repo, n) in enumerate(part):
+            if f'c{k}' not in d:
+                raise LookupError(f'{repo}#{n}: no answer for it in the batched card read')
+            pr, b = (d[f'c{k}'] or {}).get('pullRequest'), for_repo(repo) or DEFAULT
+            if not pr or tracking.read_alone(gql, b, repo, n):
+                out[repo, n] = None, pr
+                continue
+            out[repo, n] = _pr_facts(pr, b), pr
+            if not out[repo, n][0]['item'] and boards.cross_owner(b, repo):
+                later.append((b, repo, n))
+    if later:
+        found = boards.content_maps(gql, [(b, repo) for b, repo, _ in later])
+        for b, repo, n in later:
+            card = out[repo, n][0]
+            card['item'], card['col'] = found[b.id, repo.lower()].get(n, (None, None))
+    return out
 
 
 def _only_repo(b):
@@ -1397,11 +1438,23 @@ def _move(g, item, col, sh=None, b=None):
             raise
         boards.moved(b, item, col, since)  # tangentswarm #902: the snapshot shows the move, no board read
         return
+    from . import boardcache, boards
+    since = boards.generation(DEFAULT)
+    try:
+        _move_default(g, item, col, sh)
+    except BaseException:
+        boards.invalidate(DEFAULT)  # tangentswarm #1056: as above, for the snapshot of the Ready sweep
+        raise
+    boardcache.moved(item, col)  # tangentswarm #116: the cache shows the move, no board read
+    boards.moved(DEFAULT, item, col, since)  # tangentswarm #1056: and so does the Ready sweep's snapshot
+
+
+def _move_default(g, item, col, sh=None):
+    """The GitHub write of a move on the platform board."""
     from . import boardcache
     if 'move' in g and col in (g.get('OPT') or HR_GATE_COLS):
         with boardcache.hold():  # hr-gate's move() calls invalidate(): we patch the cache instead
             g['move'](item, col)
-        boardcache.moved(item, col)  # tangentswarm #116: the cache shows the move, no board read
         return
     argv = ['gh', 'project', 'item-edit', '--id', item, '--project-id', g['project_id'](),
             '--field-id', g['STATUS_FIELD'], '--single-select-option-id', OPTION[col]]
@@ -1415,4 +1468,3 @@ def _move(g, item, col, sh=None, b=None):
             g['cache_drop'](name)
     if g.get('cache_drop_prefix'):
         g['cache_drop_prefix']('pr:')
-    boardcache.moved(item, col)  # tangentswarm #116: the cache shows the move, no board read

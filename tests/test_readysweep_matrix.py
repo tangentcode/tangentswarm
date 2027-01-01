@@ -687,3 +687,123 @@ def _later_pr(body, login='tangentstorm'):
 ])
 def test_a_sweep_note_never_counts_as_a_human_request(body, login):
     assert gatechecks.later_requests(_later_pr(body, login)) == []
+
+
+# -- one board read for the cascade, the board passes and the Ready sweep (tangentswarm #1056) --
+
+class Board4:
+    """GitHub's Project 4 for both readers; each call is a board read. Each program has its own."""
+
+    def __init__(self, *rows):
+        self.rows, self.reads, self.fail = list(rows), 0, False
+
+    def nodes(self):
+        return [{'id': f'I{n}', 'updatedAt': '2027-01-01T00:00:00Z', 'isArchived': False,
+                 'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]},
+                 'content': {'__typename': 'PullRequest', 'number': n, 'state': 'OPEN', 'isDraft': False, 'title': 't',
+                             'headRefName': f'b{n}', 'headRefOid': S, 'mergeable': 'MERGEABLE',
+                             'updatedAt': '2027-01-01T00:00:00Z', 'repository': {'nameWithOwner': PTW},
+                             'labels': {'nodes': []}, 'closingIssuesReferences': {'nodes': []}}} for n, col in self.rows]
+
+    def __call__(self, q, **v):
+        from tangentswarm import boards
+        self.reads += 1
+        if self.fail:
+            raise RuntimeError('GitHub is down')
+        if q == boards.ITEMS_Q:
+            return {'organization': {'projectV2': {'items': {'pageInfo': {'hasNextPage': False}, 'nodes': self.nodes()}}}}
+        from boardfake import answer
+        return answer(self.nodes())
+
+
+def cascade(gql):
+    from tangentswarm import promoted
+    return [p['number'] for p in promoted.read_columns(gql).get(board.READY, [])]
+
+
+def swept(gql, **kw):
+    return [p['number'] for p in readysweep.Sweep(board.DEFAULT, gql=gql).ready(**kw)]
+
+
+@pytest.mark.parametrize('rows, want', [([], []), ([(7, board.READY)], [7]),
+                                        ([(7, board.READY), (8, board.AUTO_REVIEW), (9, board.READY)], [7, 9])])
+def test_the_sweep_uses_the_board_read_of_the_cascade(rows, want):
+    one, other = Board4(*rows), Board4()
+    assert cascade(one) == want and one.reads == 1
+    assert swept(other) == want and other.reads == 0
+
+
+def test_the_cascade_uses_the_fresh_read_of_the_sweep_after_a_merge():
+    one, other = Board4((7, board.READY), (8, board.READY)), Board4()
+    cascade(one)
+    one.rows = [(8, board.READY)]
+    assert swept(one, fresh=True) == [8] and one.reads == 2
+    assert cascade(other) == [8] and other.reads == 0
+
+
+@pytest.mark.parametrize('how', ['own move', 'event', 'label'])
+def test_a_move_or_a_label_changes_the_data_of_both_readers(how):
+    from tangentswarm import boardcache, boards
+    gql = Board4((7, board.READY), (8, board.READY))
+    cascade(gql), swept(gql)
+    if how == 'own move':
+        board.move_card({'move': lambda item, col: None, 'OPT': {board.HUMAN_REVIEW: 'x'}}, 'I7', board.HUMAN_REVIEW, n=7, repo=PTW)
+    elif how == 'event':
+        ev = ('projects_v2_item', {'action': 'edited', 'projects_v2_item': {
+            'node_id': 'I7', 'project_node_id': board.DEFAULT.id, 'content_type': 'PullRequest',
+            'updated_at': '2027-01-01T00:01:00Z'}, 'changes': {'field_value': {
+                'field_node_id': board.DEFAULT.status_field, 'field_name': 'Status',
+                'from': {'id': board.OPTION[board.READY], 'name': board.READY},
+                'to': {'id': board.OPTION[board.HUMAN_REVIEW], 'name': board.HUMAN_REVIEW}}}})
+    else:
+        ev = ('pull_request', {'action': 'labeled', 'repository': {'full_name': PTW}, 'pull_request': {
+            'number': 7, 'updated_at': '2027-01-01T00:01:00Z', 'labels': [{'name': 'fast-track'}]}})
+    if how != 'own move':
+        boardcache.apply_event(*ev)
+        boards.note_event(*ev)
+    if how == 'label':
+        from tangentswarm import promoted
+        for cols in (promoted.read_columns(gql), boards.snapshot(gql, board.DEFAULT)):
+            assert [p['labels'] for p in cols[board.READY] if p['number'] == 7] == [['fast-track']]
+    else:
+        assert cascade(gql) == swept(gql) == [8]
+    assert gql.reads == 1
+
+
+def test_a_failed_move_makes_the_sweep_read_the_board_again():
+    gql = Board4((7, board.READY))
+    cascade(gql), swept(gql)
+
+    def broken(item, col):
+        raise RuntimeError('a timeout after the write')
+    with pytest.raises(RuntimeError):
+        board.move_card({'move': broken, 'OPT': {board.HUMAN_REVIEW: 'x'}}, 'I7', board.HUMAN_REVIEW, n=7, repo=PTW)
+    gql.rows = [(7, board.HUMAN_REVIEW)]
+    assert swept(gql) == [] and cascade(gql) == [] and gql.reads == 2
+
+
+def test_an_event_during_the_shared_read_is_not_lost():
+    from tangentswarm import boardcache, boards
+    gql = Board4((7, board.READY))
+    real = gql.nodes
+
+    def nodes():   # the answer is from before the merge; its event comes before the answer is kept
+        got = real()
+        ev = ('pull_request', {'action': 'closed', 'repository': {'full_name': PTW},
+                               'pull_request': {'number': 7, 'updated_at': '2027-01-01T00:01:00Z'}})
+        boardcache.apply_event(*ev)
+        boards.note_event(*ev)
+        return got
+    gql.nodes = nodes
+    cascade(gql)
+    other = Board4()
+    assert swept(other) == cascade(other) == [] and other.reads == 0
+
+
+def test_a_failed_board_read_is_not_kept():
+    gql = Board4((7, board.READY))
+    gql.fail = True
+    with pytest.raises(RuntimeError):
+        cascade(gql)
+    gql.fail = False
+    assert swept(gql) == cascade(gql) == [7]

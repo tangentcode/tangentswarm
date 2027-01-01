@@ -40,11 +40,13 @@ ITEM_Q = "query($id:ID!){node(id:$id){...on ProjectV2Item{" + ITEM_FIELDS + "}}}
 # the tangentcode Project 8: the PR is on the board, its projectItems is empty). The server
 # filters the items by repo (about 1 point a page); the reader checks repo and number itself.
 CONTENT_PAGE = 100
-CONTENT_ITEMS_Q = ("""query($id:ID!,$search:String!,$c:String){node(id:$id){...on ProjectV2{
- items(first:%d, after:$c, query:$search){pageInfo{hasNextPage endCursor} nodes{id isArchived
+CONTENT_FIELDS = """pageInfo{hasNextPage endCursor} nodes{id isArchived
   %s
   content{__typename ...on Issue{number repository{nameWithOwner}}
-   ...on PullRequest{number repository{nameWithOwner}}}}}}}}""" % (CONTENT_PAGE, STATUS_FIELD))
+   ...on PullRequest{number repository{nameWithOwner}}}}""" % STATUS_FIELD
+CONTENT_ITEMS_Q = ("""query($id:ID!,$search:String!,$c:String){node(id:$id){...on ProjectV2{
+ items(first:%d, after:$c, query:$search){%s}}}}""" % (CONTENT_PAGE, CONTENT_FIELDS))
+CONTENT_REPOS = 10  # repos in one aliased query of content_maps
 
 
 def cross_owner(b, repo):
@@ -76,6 +78,37 @@ def content_item(gql, b, repo, n):
         cursor = page['endCursor']
 
 
+def content_maps(gql, pairs):
+    """tangentswarm #1056: {(board id, repo in lower case): {n: (item id, column)}} of pairs
+    [(board, repo)]: content_item for every card of a repo, from one lookup. The first pages of
+    all repos are aliases of one query; the next pages are read one by one. (None, None): an
+    archived card. A read that fails, or an answer that is not whole, raises."""
+    want = list({(b.id, repo.lower()): repo for b, repo in pairs}.items())
+    out = {}
+    for i in range(0, len(want), CONTENT_REPOS):
+        part = want[i:i + CONTENT_REPOS]
+        q = ' '.join('r%d: node(id:%s){...on ProjectV2{items(first:%d, query:%s){%s}}}'
+                     % (k, json.dumps(pid), CONTENT_PAGE, json.dumps(f'repo:{repo}'), CONTENT_FIELDS)
+                     for k, ((pid, _), repo) in enumerate(part))
+        d = gql(f'query{{{q}}}') or {}
+        for k, ((pid, low), repo) in enumerate(part):
+            items, found = (d.get(f'r{k}') or {}).get('items'), {}
+            while True:
+                if not isinstance(items, dict) or not isinstance(items.get('nodes'), list):
+                    raise LookupError(f'{repo}: no answer for its cards in the board lookup')
+                for it in items['nodes']:
+                    c = (it or {}).get('content') or {}
+                    if c.get('number') and ((c.get('repository') or {}).get('nameWithOwner') or '').lower() == low:
+                        found.setdefault(c['number'], (None, None) if it.get('isArchived') else
+                                         (it['id'], board.column(it.get('fieldValueByName'))))
+                if not _cut(items) or not items['pageInfo'].get('endCursor'):
+                    break
+                d2 = gql(CONTENT_ITEMS_Q, id=pid, search=f'repo:{repo}', c=items['pageInfo']['endCursor'])
+                items = ((d2 or {}).get('node') or {}).get('items')
+            out[pid, low] = found
+    return out
+
+
 def _card(it, b):
     """(column key, card dict) of board item it, or None when it is not an open PR of b's repos.
     An archived item is no card: it is not on the board, but a read of the item still gives it."""
@@ -93,6 +126,7 @@ def _card(it, b):
         number=c['number'], repo=repo, head=c['headRefOid'], branch=c.get('headRefName'), item=it['id'], draft=c['isDraft'],
         mergeable=c.get('mergeable'), closes=[i['number'] for i in cl], due=due, milestone=ms,
         labels=names, ft=board.is_fast_track(names),  # this repo's own labels (Codex on PR #47)
+        moved=(it.get('st') or {}).get('col') or it.get('updatedAt'),  # tangentswarm #1056: GitHub's time
         **route_fields(c))  # tangentswarm #242: the route sees every closing issue, in any repo
 
 
@@ -347,10 +381,42 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
         if got is not None:
             return _own(got, b, gql)
         d = _read_snap(path)
+    if org is None and board.same_project(b, board.DEFAULT):
+        got = _shared_read(gql, b, whole, path, now)
+        if got is not None:
+            return _own(got, b, gql)
+        d = _read_snap(path)
     gen, t0 = _gen(d), now()
     got = read()
+    packed = _keep(path, whole, got, gen, t0)
+    return _own(_unpack(packed), b, gql)  # the same keys and types as a kept answer
+
+
+def _shared_read(gql, b, whole, path, now):
+    """tangentswarm #1056: the platform board, read now through boardcache, so that the cascade
+    uses this read too (keep_read fills the file here). None when the file did not take the
+    answer: the caller reads the board itself. A rate limit is raised."""
+    from . import boardcache, gqlmeter
+    if boardcache._load(boardcache.PATH) is None:
+        return None  # nobody uses that cache here
+    t0 = now()
+    try:
+        boardcache.snapshot(gql, max_age=0, now=now)
+    except Exception as e:
+        if gqlmeter.limited(e):
+            raise
+        return None
+    d = _read_snap(path)
+    at, kept = d.get('at'), _unpack(d.get('cols'))
+    if not isinstance(at, (int, float)) or at < t0 or kept is None or d.get('repos') != sorted(whole.repos):
+        return None
+    return _follow(gql, b, whole, path, d, kept)
+
+
+def _keep(path, whole, got, gen, t0):
+    """Keep got (an open_prs answer) in the file of board whole for the next reader. gen: the
+    generation of the file before the read; t0: when the read began. Returns the packed cols."""
     packed, recs = json.loads(json.dumps([_pack(got), getattr(got, 'recs', None)]))
-    cols = _unpack(packed)  # the same keys and types as a kept answer
     try:
         with _locked(path):
             cur = _read_snap(path)
@@ -361,7 +427,23 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
                                    'repos': sorted(whole.repos), 'journal': cur.get('journal') or []})
     except OSError:
         pass
-    return _own(cols, b, gql)
+    return packed
+
+
+def keep_read(b, nodes, gen, t0):
+    """tangentswarm #1056: boardcache read the whole board b (nodes: its open PR items). Keep the
+    answer here too, so the Ready sweep and the board passes do not read the same board again in
+    their own process. gen: generation(b) from before the read: later operations are folded in.
+    Never raises: the next reader of this file then reads the board."""
+    if SNAP_TTL <= 0:
+        return
+    try:
+        whole = _whole(b)
+        if any('mergeable' not in it['content'] or 'updatedAt' not in it for it in nodes if _card(it, whole)):
+            return  # not the fields of a card here
+        _keep(snap_path(b), whole, _cols({it['id']: it for it in nodes if _card(it, whole)}, whole), gen, t0)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        pass
 
 
 def since(d, gen):
