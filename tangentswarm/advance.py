@@ -1944,8 +1944,11 @@ def lagging(g, d, now=time.time, priority=_PRIORITY):
     in the background and never hold the card. With no priority site among the sites, every
     site counts (platform #493). "Deployed" is the .deploy-sha EQUAL to the pull's work
     commit: file reads only. After DEPLOY_FALLBACK s it falls back to "the .deploy-sha
-    contains the head" (git), for a site that already serves a newer work commit."""
-    sites = g['served_all']()
+    contains the head" (git), for a site that already serves a newer work commit.
+    tangentswarm #1055: a frozen site is skipped; a PR whose priority site is frozen waits for
+    every active site (gatechecks.active_sites)."""
+    from . import gatechecks
+    sites = gatechecks.active_sites(g['served_all'](), lambda x: x[:2])
     if priority is _PRIORITY:
         priority = priority_host(d.get('pr'), g.get('gql') if hasattr(g, 'get') else None)
     first = [x for x in sites if priority and x[1] == priority]

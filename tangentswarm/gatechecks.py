@@ -41,6 +41,10 @@ default is PTW -> ptw), else [staging] priority_default (default ptw). Condition
 column move wait only for that site. The other sites roll out in the background: their lag
 is named in the reason, but it never fails the check.
 
+tangentswarm #1055: a site in [staging] frozen_sites stays up at an old build on purpose. No lag
+check waits for it. A PR whose priority site is frozen waits for every active site, and the
+reason names the config conflict (active_sites, check_served_sites).
+
 tangentswarm #130 (Michal 2026-11-17 12:21 PM ET): a PR body never says where the PR stands.
 Platform #528 sat in Human Review while its body said "Not on staging yet: work... serves
 a60245158, which does not have this branch." Merged or not into work, on staging or not, and
@@ -458,6 +462,28 @@ def priority_host(milestones=(), cfg=None):
     return (cfg.get('sites') or {}).get(priority_site(milestones, cfg))
 
 
+def frozen_sites(cfg=None):
+    """The site keys in [staging] frozen_sites, and their hosts, as one set (tangentswarm #1055).
+    Read at call time, so a site that is unfrozen is checked again. A value that is not a list
+    of names freezes nothing: a typo never turns a lag check off."""
+    if cfg is None:
+        from . import config
+        cfg = config.get('staging', default={}) or {}
+    keys = cfg.get('frozen_sites')
+    if not isinstance(keys, (list, tuple)) or not all(isinstance(k, str) for k in keys):
+        return set()
+    hosts = cfg.get('sites') or {}
+    return set(keys) | {hosts[k] for k in keys if k in hosts}
+
+
+def active_sites(sites, names, frozen=None):
+    """The sites that are not frozen (tangentswarm #1055). names(site): its key and/or host. When
+    every site is frozen, all of them come back: nothing then shows that a PR is deployed, so
+    a gate must not pass for lack of a site to check."""
+    frozen = frozen_sites() if frozen is None else frozen
+    return [s for s in sites if not frozen.intersection(names(s))] or list(sites)
+
+
 _DEFAULT = object()
 
 
@@ -469,6 +495,8 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
     picked). The other sites roll out in the background: a lag there is named after
     "rolling out", never a failure. When the priority host is not among `sites` (or the
     config names none), EVERY site must serve it (platform #493, the rule before #116).
+    tangentswarm #1055: a frozen site is skipped (active_sites). When the priority site is
+    frozen, every active site must serve the head, and the reason names the conflict.
     A re-gate (not entering) stays lenient, and names the sites that lag."""
     if not any(SERVED_RE.search(p) for p in paths):
         return True, 'n/a (no served files: web/, api/, app/)'
@@ -481,6 +509,13 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
             priority = priority_host()
         except Exception:
             priority = None
+    frozen = frozen_sites()
+    conflict = (f"; config conflict: the priority site {priority} is in [staging] frozen_sites"
+                if priority in frozen else '')
+    active = active_sites(sites, lambda s: (s[0],), frozen)
+    if not conflict and any(s[0] in frozen for s in active):
+        conflict = '; config conflict: every site to check is in [staging] frozen_sites'
+    sites = active
     lag = 'lenient re-gate: '
     res = [(host, *check_served(paths, entering, sha, has_head, err, tips, contains)) for host, sha, err in sites]
     first = [r for r in res if r[0] == priority] if priority else []
@@ -491,12 +526,12 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
     roll = f"; rolling out (not blocking): {', '.join(behind)}" if behind else ''
     if bad:
         why = (f"the priority site does not serve it: {bad[0]}" if first else
-               f"{len(bad)} of {len(res)} staging sites do not serve it: " + '; '.join(bad)) + roll
+               f"{len(bad)} of {len(res)} staging sites do not serve it: " + '; '.join(bad)) + roll + conflict
         return (False, why) if entering else (True, lag + why)
     if first:
         h, _, w = first[0]
-        return True, f"the priority site serves it: {h}: {w}" + roll
-    return True, f"all {len(res)} staging sites serve it: " + '; '.join(f"{h}: {w}" for h, _, w in res)
+        return True, f"the priority site serves it: {h}: {w}" + roll + conflict
+    return True, f"all {len(res)} staging sites serve it: " + '; '.join(f"{h}: {w}" for h, _, w in res) + conflict
 
 
 # Condition 4. tangentswarm #154 (Michal 2026-12-01): condition 4 runs the MinBot check

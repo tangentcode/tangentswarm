@@ -177,6 +177,11 @@ priority_milestones = ["ptw 15"]
 [staging]
 # The staging sites that must serve a PR's head (key = host).
 sites = { work = "work.example.test", minavo = "minavo.example.test" }
+# frozen_sites: optional. The keys of sites that stay up at an old build on purpose (no deploy).
+# No deploy-lag check waits for them or alerts about them. Keep the site in sites. A PR whose
+# priority site is frozen waits for every other site, and hr-gate names the conflict. Do not
+# freeze deploy_site: the Merging place waits for its deploy. Remove the key to check it again.
+# frozen_sites = ["minavo"]
 # priority: a word in a milestone title -> the site its PRs wait for first. priority_default: the
 # site of every other PR (not set: the PR waits for every site).
 priority = { PTW = "ptw" }

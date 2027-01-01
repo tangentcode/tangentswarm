@@ -146,6 +146,46 @@ def test_every_staging_site_must_serve_the_head():
     assert ok and why.startswith('all 2 staging sites serve it: work.example.test: static .deploy-sha 4fe539ad')
 
 
+STAGING_CFG = '[staging]\nsites = { ceo = "ceo.example", ptw = "ptw.example", work = "work.example" }\n'
+OLD_CEO = [('ceo.example', 'old', None), ('ptw.example', 'new', None), ('work.example', 'new', None)]
+
+
+def test_the_gate_skips_a_frozen_site_and_waits_for_the_active_ones(cfg):
+    """tangentswarm #1055."""
+    web, has = ['web/a.ts'], lambda s: s == 'new'
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo"]\n')
+    ok, why = G.check_served_sites(web, True, OLD_CEO, has)
+    assert ok and why.startswith('all 2 staging sites serve it') and 'ceo' not in why
+    ok, why = G.check_served_sites(web, True, OLD_CEO[:2] + [('work.example', 'old', None)], has)
+    assert not ok and why.startswith('1 of 2 staging sites do not serve it: work.example') and 'ceo' not in why
+    cfg(STAGING_CFG)  # no setting, or unfrozen again
+    ok, why = G.check_served_sites(web, True, OLD_CEO, has)
+    assert not ok and why.startswith('1 of 3 staging sites do not serve it: ceo.example') and 'conflict' not in why
+
+
+def test_a_frozen_priority_site_is_reported_and_the_active_sites_decide(cfg):
+    web, has = ['web/a.ts'], lambda s: s == 'new'
+    cfg(STAGING_CFG + 'priority_default = "ceo"\nfrozen_sites = ["ceo"]\n')
+    said = 'config conflict: the priority site ceo.example is in [staging] frozen_sites'
+    ok, why = G.check_served_sites(web, True, OLD_CEO, has)
+    assert ok and why.startswith('all 2 staging sites serve it') and why.endswith(said)
+    ok, why = G.check_served_sites(web, True, OLD_CEO[:2] + [('work.example', 'old', None)], has)
+    assert not ok and 'work.example' in why and why.endswith(said)
+
+
+def test_the_gate_never_passes_because_every_site_is_frozen(cfg):
+    cfg(STAGING_CFG + 'frozen_sites = ["ceo", "ptw", "work"]\n')
+    ok, why = G.check_served_sites(['web/a.ts'], True, OLD_CEO, lambda s: s == 'new')
+    assert not ok and 'ceo.example' in why and 'every site to check is in [staging] frozen_sites' in why
+
+
+@pytest.mark.parametrize('line', ['', 'frozen_sites = []', 'frozen_sites = "ceo"', 'frozen_sites = [1]',
+                                  'frozen_sites = { ceo = true }', 'frozen_sites = true'])
+def test_a_missing_or_wrong_frozen_setting_freezes_nothing(cfg, line):
+    cfg(STAGING_CFG + line + '\n')
+    assert G.frozen_sites() == set()
+
+
 def test_every_site_accepts_the_vn_tip_and_an_unreadable_site_fails_entry():
     web = ['web/ptw/cursor.ts']
     sites = [('a', 'aaaaaaaa', None), ('b', 'bbbbbbbb', None)]

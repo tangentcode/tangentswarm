@@ -1329,7 +1329,9 @@ class Flow:
         if not any(gatechecks.SERVED_RE.search(f.get('path') or '') for f in files):
             return ''
         lag = advance.lagging(self.g, d, now=self.now)
-        return '; '.join(f"{h} ({(x or '-')[:8]})" for _, h, x, _ in lag)
+        frozen = gatechecks.frozen_sites()  # tangentswarm #1055: only when every site is frozen
+        return '; '.join(f"{h} ({(x or '-')[:8]}{', frozen in the config' if frozen & {k, h} else ''})"
+                         for k, h, x, _ in lag)
 
     def status_hold(self, n, full, head):
         """tangentswarm #130 (option A, Michal via MethBot on PR #133): a body that says where
