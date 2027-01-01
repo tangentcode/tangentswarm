@@ -165,3 +165,19 @@ def test_a_history_with_too_many_pages_is_not_a_finding(monkeypatch):
     assert found(h, gql=paged(h, [])) == []
     monkeypatch.setattr(B, 'HISTORY_PAGES', 2)
     assert found(h, gql=paged(h, [])) == FINDING
+
+
+# -- with tangentswarm #1047: the plain-text form "Blocked by #9" holds an issue on a PR ------------
+
+TEXT = 'Blocked by #9, the proposal.'
+
+
+@pytest.mark.parametrize('state, comments, want', [
+    ('OPEN', (TRIAGE, TEXT), []),          # the open PR holds it
+    ('CLOSED', (TRIAGE, TEXT), FINDING),   # the latest hold counts: the older condition does not hide it
+    ('CLOSED', (f'{TRIAGE}\n{TEXT}',), FINDING),
+    ('CLOSED', (TEXT, TRIAGE), []),        # the condition is the latest hold
+    ('OPEN', (TEXT, TRIAGE), []),
+])
+def test_the_latest_hold_counts_when_the_other_one_is_on_a_pull_request(state, comments, want):
+    assert found(world(*comments).add(PTW, 9, state=state)) == want

@@ -201,9 +201,9 @@ def named_in(body, repo=None):
 def condition_in(body):
     """tangentswarm #1048: the condition that the `Blocked by:` lines of body name when it is not a
     GitHub item, else ''. Each such line must name a condition: a line with an issue or PR
-    reference is a hold on that item, and it needs the native link."""
+    reference is a hold on that item (a native link, or the forms of tangentswarm #1047)."""
     said = [m.group(1).strip(' \t\r>*_`-.:?') for m in BLOCKED_BY_LINE_RE.finditer(body or '')]
-    if any(s.lower() in NO_CONDITION or ITEM_TEXT_RE.search(s) for s in said):
+    if TEXT_HOLD_RE.search(body or '') or any(s.lower() in NO_CONDITION or ITEM_TEXT_RE.search(s) for s in said):
         return ''
     return '; '.join(said)
 
@@ -230,14 +230,15 @@ def history(gql, query, field, repo, n):
 
 def read_condition(gql, repo, n):
     """tangentswarm #1048: the condition that holds the issue repo#n, read now, or ''. Only the latest
-    comment with a `Blocked by:` line counts, and not when the hold it made is over: a lift comment came
-    after it, or the label came off after it (a new label needs a new comment)."""
+    comment that makes a hold counts (a `Blocked by:` line, or the plain-text form of tangentswarm
+    #1047), and not when that hold is over: a lift comment came after it, or the
+    label came off after it (a new label needs a new comment)."""
     said, at = '', ''
     for c in history(gql, CONDITION_Q, 'comments', repo, n):
         body = c.get('body') or ''
         if LIFT_MARK in body:
             return ''
-        if BLOCKED_BY_LINE_RE.search(body):
+        if BLOCKED_BY_LINE_RE.search(body) or named_in(body, repo):  # "Blocked by #9" has no colon (#1047)
             said, at = condition_in(body), c.get('createdAt') or ''
             break
     if not said:
