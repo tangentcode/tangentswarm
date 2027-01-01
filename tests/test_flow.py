@@ -395,6 +395,51 @@ def test_a_ui_or_unknown_fs_file_still_needs_screenshots_938(path):
     assert ns([path]) and ns(PR_1380_PATHS + [path])
 
 
+# platform #1585 (tangentswarm #1063): a compile warning, with no change on screen.
+PR_1585_PATHS = ['api/ts/README.md', 'api/ts/test/anim-warnings.test.mjs', 'web/tc/scene-compile.mts']
+
+
+def test_pr_1585_needs_no_screenshots_1063():
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    assert not ns(PR_1585_PATHS)
+    assert 'no image' not in (body_problem(PR_1585_PATHS, 'body with no image') or '')
+
+
+@pytest.mark.parametrize('path', ['web/tc/scene-compile.css', 'web/tc/scene-compile.tsx', 'web/tc/compile.mts',
+                                  'web/tc/scene-compile-view.mts', 'web/tc/AnimCompiler.mts', 'web/index.html'])
+def test_a_ui_file_next_to_a_compile_module_still_needs_screenshots_1063(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert ns([path]) and ns(PR_1585_PATHS + [path])
+
+
+def test_the_no_ui_globs_are_per_repo_1063(cfg):
+    """A repo's list replaces the default for that repo only. No repo means the main repo."""
+    from tangentswarm import localcfg
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    main, build, comp = localcfg.MAIN_REPO, ['web/js/build-sha.mts'], ['web/tc/scene-compile.mts']
+    cfg(f'[screenshots]\nno_ui = {{ "{main.upper()}" = ["web/js/build-*.mts"], "o/off" = [] }}\n')
+    assert not ns(build) and not ns(build, repo=main) and ns(comp)
+    assert ns(build, repo='o/other') and not ns(comp, repo='o/other')
+    assert ns(comp, repo='o/off')
+    assert 'no image' in body_problem(build, 'x', repo='o/other')
+    assert 'no image' not in (body_problem(build, 'x', repo=main) or '')
+
+
+def test_a_wide_glob_never_waives_styles_or_markup_1063(cfg):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    cfg('[screenshots]\nno_ui = { "o/r" = ["web/*"] }\n')
+    assert not ns(['web/js/a/b.mts'], repo='o/r')
+    for path in ('web/a.css', 'web/a.html', 'web/a.htm', 'web/a.tsx', 'web/a.jsx', 'web/a.svg'):
+        assert ns([path], repo='o/r'), path
+
+
+@pytest.mark.parametrize('value', ['"*"', '["*"]', '{ "o/r" = "*" }', '{ "o/r" = ["*", 1] }'])
+def test_a_no_ui_value_of_the_wrong_shape_waives_nothing_1063(cfg, value):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    cfg(f'[screenshots]\nno_ui = {value}\n')
+    assert ns(['web/js/app.mts'], repo='o/r') and ns(['web/tc/scene-compile.mts'], repo='o/r')
+
+
 def test_body_problem_waives_a_pr_with_no_visible_ui_834():
     from tangentswarm.gatechecks import body_problem
     assert 'no image' not in (body_problem(NO_UI_PATHS, 'body with no image') or '')

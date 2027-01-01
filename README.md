@@ -1113,7 +1113,14 @@ Only files under `web/` and UI source files under `app/` can count. Of those, th
 - protocol, server client and cache modules (`*-protocol.mts`, `*-api.mts`, `*-cache.mts`);
 - the file system client modules of `web/js/fs/` with no DOM and no rendering (`WebDavFs.mts`,
   `direct-upload.mts`, ...), each named in `gatechecks.NO_UI_FS_PATHS` (tangentswarm #938). The
-  folder also holds UI, so any other file there counts.
+  folder also holds UI, so any other file there counts;
+- compile modules (`*-compile.mts`, for example `web/tc/scene-compile.mts`), or the files that the
+  config names for the repo (tangentswarm #1063, below).
+
+`[screenshots] no_ui` in `config.toml` maps `owner/repo` to a list of path globs (`*` also matches
+`/`). The list replaces the default `["*-compile.mts"]` for that repo, so keep that glob in it. An
+empty list turns the default off, and a value of the wrong shape waives nothing. No glob waives a
+`.css`, `.html`, `.tsx`, `.jsx` or `.svg` file.
 
 Every other file there counts, and one such file is enough to need screenshots. The PR body never
 waives 7a. A comment does (tangentswarm #938): when Michal or the board's owner bot says on the PR,

@@ -54,6 +54,7 @@ check_status() holds the PR, the swarm tells the worker to remove them, and an i
 opened. The swarm never edits a PR body (Michal via MethBot on PR #133, option A).
 """
 import re
+from fnmatch import fnmatchcase
 
 from . import localcfg
 
@@ -197,10 +198,36 @@ NO_UI_FS_PATHS = frozenset(f'web/js/fs/{name}.mts' for name in (
     'draft-file', 'mn-live', 'outline-file-ops', 'outline-format', 'remote-fs', 'save-as'))
 
 
-def is_no_ui(path):
+# tangentswarm #1063 (platform #1585): the no-UI files of one repo, as path globs ("*" also
+# matches "/"). [screenshots] no_ui in the config maps owner/repo -> its list, which replaces
+# this default. Compile modules turn an outline into data and draw nothing themselves.
+NO_UI_DEFAULT = ('*-compile.mts',)
+# Styles, pages, component markup and drawings: no glob waives them, so a wide glob is safe.
+ALWAYS_UI_RE = re.compile(r'\.(css|html?|[jt]sx|svg)$', re.I)
+
+
+def no_ui_globs(repo=None):
+    """The no-UI path globs of repo (default: the main repo, the one hr-gate checks). Read at
+    call time. A wrong shape gives no globs: a typo never waives a screenshot."""
+    from . import config
+    repo = (repo or localcfg.MAIN_REPO).lower()
+    table = config.get('screenshots', 'no_ui', default={})
+    if not isinstance(table, dict):
+        return ()
+    for name, globs in table.items():
+        if name.lower() == repo:
+            ok = isinstance(globs, list) and all(isinstance(g, str) for g in globs)
+            return tuple(globs) if ok else ()
+    return NO_UI_DEFAULT
+
+
+def is_no_ui(path, globs=NO_UI_DEFAULT):
     """True when the path alone shows that a file under web/ or app/ has no visible UI
     (tangentswarm #834): a test-only file, a doc, script or build file, a data file, a
-    protocol, server client or cache module, or a named file system client (NO_UI_FS_PATHS)."""
+    protocol, server client or cache module, a named file system client (NO_UI_FS_PATHS), or
+    a file that one of the repo's globs (no_ui_globs) matches."""
+    if not ALWAYS_UI_RE.search(path) and any(fnmatchcase(path, g) for g in globs):
+        return True
     if is_test_only(path) or path in NO_UI_FS_PATHS or NO_UI_EXT_RE.search(path) or NO_UI_MODULE_RE.search(path):
         return True
     return bool(DATA_RE.search(path) and not UI_DATA_RE.search(path))
@@ -214,14 +241,14 @@ def template_problem(body):
     return prbody.problem(body)
 
 
-def body_problem(paths, body):
+def body_problem(paths, body, repo=None):
     """Why the PR body no longer meets the body conditions (7a: an image when the PR needs
     screenshots; 7b: the PR body template), or None. Cheap (no image probe): the promotion
     fast path runs it, because a body edit after the gate pass could remove the evidence
     (Codex on PR #26). The brief section never counts."""
     from .brief import strip_brief
     body = strip_brief(body)
-    if needs_screenshots(paths, body) and not image_urls(body):
+    if needs_screenshots(paths, body, repo) and not image_urls(body):
         return 'no image in body (edited after the gate pass)'
     why = template_problem(body)
     if why:
@@ -342,7 +369,7 @@ def check_status(n, body, repo, head='', dry=False, incident=None):
     return False, why
 
 
-def needs_screenshots(paths, body=''):
+def needs_screenshots(paths, body='', repo=None):
     """True when condition 7a applies: the PR changes a visible UI file: a file under web/,
     or a UI source file (UI_EXT_RE) under app/. A file in any other folder never counts,
     also a backend .mts file (tangentswarm #810, platform #1205: auth/store/*.mts). body
@@ -350,8 +377,10 @@ def needs_screenshots(paths, body=''):
     without one there is nothing to exempt (Michal 2026-11-15, #519). Files with no visible
     UI (is_no_ui: test-only files, docs, data, protocol modules, also under web/) never count
     (tangentswarm #794, #834), so a PR with only such files is waived with no override. One
-    file that can be visible UI is enough to need screenshots."""
-    return any(p.startswith(UI_PREFIXES) and not is_no_ui(p)
+    file that can be visible UI is enough to need screenshots. repo: owner/repo of the PR, for
+    its no-UI globs (no_ui_globs, tangentswarm #1063); hr-gate passes none: the main repo."""
+    globs = no_ui_globs(repo)
+    return any(p.startswith(UI_PREFIXES) and not is_no_ui(p, globs)
                and (p.startswith('web/') or UI_EXT_RE.search(p)) for p in paths)
 
 

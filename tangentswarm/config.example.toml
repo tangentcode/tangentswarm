@@ -193,6 +193,13 @@ deploy_unit = "deploy-hook-reconcile.service"
 deploy_site = "ptw"
 # deploy_sha = "/srv/work.example.test/.deploy-sha"
 
+[screenshots]
+# no_ui: optional (tangentswarm #1063). owner/repo -> path globs of files under web/ and app/ that
+# show nothing on screen: a PR with only such files needs no screenshots. "*" also matches "/".
+# The list replaces the default ["*-compile.mts"] of that repo. No glob waives a .css, .html,
+# .tsx, .jsx or .svg file.
+# no_ui = { "tangentcode/platform" = ["*-compile.mts", "web/js/build-*.mts"] }
+
 [staging_tests]
 # PR #677: where the Linux tests of a staged repo run before Merging and the Ready merge.
 # mode: "github" (the default: dispatch the GitHub workflows) or "local" (run the repo's
