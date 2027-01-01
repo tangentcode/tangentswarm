@@ -8,9 +8,10 @@ import pytest
 
 import cloudfake as G
 from tangentswarm import board, cloudworkers as C, parking, slots, swarm_parking
-from test_cloudworkers import DONE, H1, KEY, METH, PR, S1, STARTED, T1, TS, Host, bins, claude, codex, say  # noqa: F401
+from test_cloudworkers import DONE, H1, KEY, METH, PR, S1, STARTED, T1, TS, Host, claude, codex, say
 from test_parking import FakeHost, FakeOps, FakeSP, park_row, worktree
 
+pytestmark = pytest.mark.usefixtures('cloud_bins')
 CLOUD, NONE = {'nodes': [{'name': 'cloud'}]}, {'nodes': [{'name': 'bug'}]}
 
 

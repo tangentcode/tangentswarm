@@ -93,6 +93,15 @@ def codex_reads(monkeypatch):
 
 
 @pytest.fixture
+def cloud_bins(tmp_path, monkeypatch):
+    """The vendor CLIs of cloudworkers as fixed paths, and its state in tmp_path. Shared by test_cloudworkers and
+    test_cloud_takeover, which turn it on with pytestmark = pytest.mark.usefixtures('cloud_bins')."""
+    from tangentswarm import alerts, cloudworkers
+    monkeypatch.setattr(cloudworkers, 'binary', lambda agent: '/bin/' + agent)
+    monkeypatch.setattr(alerts, 'STATE', tmp_path / 'watch' / 'state.json')
+
+
+@pytest.fixture
 def brief_path(tmp_path):
     """tangentswarm #818: brief_line takes only an existing brief file. A real one, for tests
     that only need a valid brief path."""
