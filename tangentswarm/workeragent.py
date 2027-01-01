@@ -76,12 +76,17 @@ def from_labels(labels):
     return agent
 
 
+def is_cloud(labels):
+    """True when one of the labels is the `cloud` label: the work runs in a cloud."""
+    return any(_name(x).strip().lower() == CLOUD_LABEL for x in labels or ())
+
+
 def route(labels, field=None):
     """(agent, cloud) that a card asks for (tangentswarm #1030, methodology #456): the Agent field when
     it is set, else the agent:<name> label, else Claude; cloud is the `cloud` label. Raises
     UnsupportedAgent for a name the swarm does not know."""
     labels = list(labels or ())
-    cloud = any(_name(x).strip().lower() == CLOUD_LABEL for x in labels)
+    cloud = is_cloud(labels)
     f = str(field or '').strip().lower()
     if f and f not in AGENTS:
         raise UnsupportedAgent(f"the {AGENT_FIELD} field is {field!r}, which names no agent the swarm knows; "

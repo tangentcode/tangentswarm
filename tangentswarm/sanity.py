@@ -34,7 +34,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          that the idle sweep records as waiting for a worker slot or whose
                          launch it queued, until the wait passes SWARM_SWEEP_WAIT_MAX_HOURS, #610;
                          nor a PR whose own launch (a rework start) waits in the tslaunch held
-                         queue or the spool, within that limit, #688)
+                         queue or the spool, within that limit, #688; nor a PR that has the
+                         `cloud` label, or that closes an issue with it: a cloud run has no
+                         Claude, worktree or parked session on this host, #1046)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -164,14 +166,16 @@ def _labels(node):
 
 def cards_from_snap(snap, board_no=None):
     """Project 4 cards from the boardcache snapshot: [{kind, repo, n, col, draft, branch,
-    labels, closes: [(n, labels)]}] for the open PRs and issues."""
-    from . import boardcache, noissue
+    labels, closes: [(n, labels)], route_labels}] for the open PRs and issues. route_labels (PRs):
+    the labels of the PR and of every issue it closes, in any repo (boards.route_fields)."""
+    from . import boardcache, boards, noissue
     board_no = board.DEFAULT.number if board_no is None else board_no
     out = []
     for it, c in boardcache.open_prs(snap):
         out.append(dict(board=board_no, kind='pr', repo=boardcache.REPO, n=c['number'], col=boardcache.col(it),
                         draft=bool(c.get('isDraft')), branch=c.get('headRefName'), labels=_labels(c),
                         closes=[(i['number'], _labels(i)) for i in boardcache.closes(c)],
+                        route_labels=set(boards.route_fields(c)['review_labels']),
                         no_issue=noissue.exempt(c)))  # tangentswarm #576: a Dependabot PR
     for it, c in boardcache.open_issues(snap):
         out.append(dict(board=board_no, kind='issue', repo=boardcache.REPO, n=c['number'], col=boardcache.col(it),
@@ -184,7 +188,8 @@ def cards_from_board(gql, b):
     tangentswarm #558; PRs only, no issue cards)."""
     from . import boards
     return [dict(board=b.number, kind='pr', repo=p['repo'], n=p['number'], col=col, draft=bool(p['draft']),
-                 branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None)
+                 branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None,
+                 route_labels=set(p.get('review_labels') or ()))
             for col, rows in boards.snapshot(gql, b).items() for p in rows]
 
 
@@ -460,6 +465,12 @@ def _repo_name(repo):
     return repo.rsplit('/', 1)[-1].lower() if repo else None
 
 
+def _cloud(card):
+    """True when the PR card, or an issue it closes, has the `cloud` label (tangentswarm #1046)."""
+    from . import workeragent
+    return workeragent.is_cloud(set(card.get('labels') or ()) | set(card.get('route_labels') or ()))
+
+
 def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
     out = []
     by_root = {}
@@ -491,6 +502,8 @@ def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
         if (c['repo'], c['n']) in left_ni:  # #286: it just left Needs Input; its resume can take a while
             continue
         if held and c['repo'] in HOLD_REPOS:  # #286: the start hold keeps its Claude from starting
+            continue
+        if _cloud(c):  # #1046: its worker runs in a cloud, also one that the swarm did not start
             continue
         keys = {c['branch'], branch_slug(c['branch'])}
         if not any((_repo_name(c['repo']), k) in live or (None, k) in live for k in keys):

@@ -1152,3 +1152,49 @@ def test_a_requeued_held_launch_keeps_its_first_hold_time_for_the_wait_limit(mon
     for f in list(spool.SPOOL.glob('*.req.json')):  # running now: the same start time
         f.rename(f.with_name(f.name.replace('.req.json', '.run.json')))
     assert tslaunch.pr_launches(now) == set() and tslaunch.pr_launches(now - 1) == {(P, 1)}
+
+
+# -- cloud workers: the `cloud` label (tangentswarm #1046) ------------------------------------
+
+def no_live(found):
+    return sorted((f['repo'], f['n']) for f in found if f['rule'] == 'no-live-claude')
+
+
+def test_a_pr_with_the_cloud_label_or_of_a_cloud_issue_needs_no_local_claude():
+    """tangentswarm #1046 on Project 4: a cloud run has no Claude on this host. The label counts on the
+    PR, on an issue it closes, and on an issue of another repo; a PR with other labels is still a finding."""
+    other = node(83, board.IN_PROGRESS, draft=True, closes=[(8, ['Cloud'])])
+    other['content']['closingIssuesReferences']['nodes'][0]['repository'] = {'nameWithOwner': TS}
+    snap = {'prs': [node(80, board.IN_PROGRESS, draft=True, closes=[(5, ['bug'])]),
+                    node(81, board.IN_PROGRESS, draft=True, labels=['cloud'], closes=[(6, ())]),
+                    node(82, board.IN_PROGRESS, draft=True, closes=[(7, ['bug', 'cloud'])]),
+                    other,
+                    node(84, board.IN_PROGRESS, draft=True, labels=['cloudy'])],
+            'issues': [], 'at': T0}
+    assert no_live(sanity.check(sanity.cards_from_snap(snap), [])) == [(P, 80), (P, 84)]
+
+
+def test_a_cloud_pr_of_another_board_needs_no_local_claude(monkeypatch):
+    """tangentswarm #1046 (methodology #466): tangentproofs/laptop PRs whose issues have the `cloud` label.
+    The cards come from the board reader, so the labels of the closing issue reach the rule."""
+    b6 = board.BOARDS[1]
+    repo = sorted(b6.repos)[0]
+
+    def item(n, labels=(), issue_labels=()):
+        it = node(n, board.IN_PROGRESS, draft=True, labels=labels, closes=[(n + 100, issue_labels)])
+        it['content']['repository'] = {'nameWithOwner': repo}
+        for i in it['content']['closingIssuesReferences']['nodes']:
+            i['repository'] = {'nameWithOwner': repo}
+        return it
+    rows = [boards._card(it, b6)[1] for it in (item(98, issue_labels=['cloud']), item(99, labels=['cloud']), item(100))]
+    monkeypatch.setattr(boards, 'snapshot', lambda gql, b: {board.IN_PROGRESS: rows})
+    assert no_live(sanity.check(sanity.cards_from_board(None, b6), [])) == [(repo, 100)]
+
+
+def test_the_cloud_label_hides_no_other_rule():
+    """tangentswarm #1046: only no-live-claude has the exception, and the label is read in each pass."""
+    c = pr(10, board.IN_PROGRESS, draft=False, closes=None)
+    c['route_labels'] = {'cloud'}
+    assert rules(sanity.check([c], [])) == [('not-draft', 10)]
+    c['route_labels'] = set()  # the label was taken off: a local worker is expected again
+    assert rules(sanity.check([c], [])) == [('no-live-claude', 10), ('not-draft', 10)]
