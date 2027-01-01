@@ -24,11 +24,12 @@ class PRHub(Hub):
         super().__init__()
         self.broken = {}
 
-    def node(self, repo, n):
-        out = super().node(repo, n)
+    def node(self, repo, n, **kw):
+        out = super().node(repo, n, **kw)
         if out:
             out['latestOpinionatedReviews'] = {'nodes': [
-                {'state': s, 'commit': {'oid': o}} for s, o in self.items[(repo, n)].get('reviews', ())]}
+                {'state': s, 'commit': {'oid': o}, 'submittedAt': (at or ['z'])[0]}
+                for s, o, *at in self.items[(repo, n)].get('reviews', ())]}
         return out
 
     def gql(self, query, **v):
@@ -58,7 +59,7 @@ def check(h, **kw):
     def wake(repo, n, blockers, head, key):
         def move(repo, n, kind, card, to, frm):
             h.items[(repo, n)]['col'] = to
-        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=move)
+        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=move, sh=h.sh)
     return B.check(TS, ISSUE, gql=h.gql, sh=h.sh, wake=wake, **kw)
 
 
@@ -107,12 +108,12 @@ def test_the_text_form(body, want):
     assert B.hold_state([{'body': body}], TS)[0] == want
 
 
-def test_the_latest_hold_comment_counts():
+def test_every_hold_comment_counts():  # tangentswarm #1052: a later one adds its blockers
     def said(*bodies):
         return B.hold_state([{'body': b} for b in bodies], TS)[0]
-    assert said('Blocked by #9', 'Blocked by #8', 'Thanks.') == [(TS, 8)]
-    assert said('Blocked by #9', f'Blocked by: {TS}#7') == [(TS, 7)]
-    assert said(f'Blocked by: {TS}#7', 'Blocked by #9') == [(TS, 9)]
+    assert said('Blocked by #9', 'Blocked by #8', 'Thanks.') == [(TS, 9), (TS, 8)]
+    assert said('Blocked by #9', f'Blocked by: {TS}#7') == [(TS, 9), (TS, 7)]
+    assert said(f'Blocked by: {TS}#7', 'Blocked by #9') == [(TS, 7), (TS, 9)]
     assert B.hold_state([{'body': TEXT}]) == ([], None, False)  # with no repo (a PR item): no text form
 
 
@@ -268,19 +269,21 @@ def both(*bodies, closes=()):
 
 @pytest.mark.parametrize('bodies', [(f'Blocked by: {TS}#8', f'Blocked by #{PR}'), ('Blocked by #8', LINE),
                                     ('Blocked by #8', f'Blocked by #{PR}'), (f'Blocked by: {TS}#8', LINE)])
-def test_a_later_hold_comment_replaces_the_older_one(bodies):
+def test_a_later_hold_comment_adds_to_the_older_one(bodies):  # tangentswarm #1052
     h = both(*bodies)
     h.items[(TS, 8)]['state'] = 'MERGED'  # the older one ended: this lifts nothing
     assert check(h)['state'] == 'held' and held(h) and rows(h) == []
     h = both(*bodies)
-    h.items[(TS, PR)]['state'] = 'MERGED'  # #8 is open, and does not hold the issue any more
+    h.items[(TS, PR)]['state'] = 'MERGED'  # #8 is open, and still holds the issue
+    assert check(h)['state'] == 'held' and held(h)
+    h.items[(TS, 8)]['state'] = 'MERGED'
     assert check(h)['state'] == 'lifted' and lifted(h)
 
 
-def test_no_link_is_made_from_a_machine_line_that_a_text_hold_replaced():
+def test_a_later_text_hold_keeps_the_link_of_an_older_machine_line():  # tangentswarm #1052
     h = both(f'Blocked by: {TS}#{PARENT}', f'Blocked by #{PR}')
-    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'skip'
-    assert check(h)['state'] == 'held' and h.deps == {}
+    assert B.link_comment(TS, ISSUE, gql=h.gql, sh=h.sh)['state'] == 'linked'
+    assert check(h)['state'] == 'held' and h.deps == {ME: [(TS, PARENT)]}
 
 
 def test_one_comment_with_both_forms_links_only_the_machine_line():
@@ -351,3 +354,57 @@ def test_two_passes_at_once_lift_once():
     [t.start() for t in ts]
     [t.join(30) for t in ts]
     assert lifted(h) and len([b for b in h.bodies(*ME) if B.LIFT_MARK in b]) == 1
+
+
+# -- Codex on PR #1057: a blocker can end by an approval, which has no closedAt ------------------------
+
+def pr_of_the_issue():
+    """PR #20 closes the issue, whose comment waits on PR #9. It has an old native blocker that closed, and
+    the label with its event."""
+    h = world().add(TS, 20, closes=[ME]).add(TS, 7, kind='Issue').block((TS, 20), (TS, 7))
+    h.close(TS, 7)
+    B._label(h.sh, TS, 20)
+    return h
+
+
+def check20(h):
+    return B.check(TS, 20, gql=h.gql, sh=h.sh, wake=lambda *a: 'woke')['state']
+
+
+def test_a_pr_lifts_when_the_blocker_in_its_issues_comment_is_approved():
+    h = pr_of_the_issue()
+    assert check20(h) == 'held'
+    review(h, ('APPROVED', HEAD, h.stamp()))
+    assert check20(h) == 'lifted' and h.items[(TS, 20)]['labels'] == []
+
+
+def test_a_pr_lifts_when_that_approval_came_before_its_label():
+    """The comment on the issue still says why the PR waits, so the label is not unexplained."""
+    h = world().add(TS, 20, closes=[ME])
+    review(h, ('APPROVED', HEAD, h.stamp()))
+    B._label(h.sh, TS, 20)
+    assert check20(h) == 'lifted'
+
+
+@pytest.mark.parametrize('end', ['approved', 'closed'])
+def test_a_label_put_back_after_that_lift_waits_for_something_new(end):
+    """The comment on the issue is from before the lift of the PR. It does not explain the new label."""
+    h = pr_of_the_issue()
+    if end == 'approved':
+        review(h, ('APPROVED', HEAD, h.stamp()))
+    else:
+        h.close(TS, PR, 'MERGED')
+    assert check20(h) == 'lifted'
+    B._label(h.sh, TS, 20)
+    assert check20(h) == 'held' and h.items[(TS, 20)]['labels'] == ['blocked']
+    if end == 'approved':  # approved again, now after the label
+        review(h, ('APPROVED', HEAD, h.stamp()))
+    else:
+        h.comment(TS, ISSUE, f'Blocked by #{PR}')  # named again since
+    assert check20(h) == 'lifted'
+
+
+def test_an_approval_of_an_old_head_is_no_end():
+    h = pr_of_the_issue()
+    review(h, ('APPROVED', 'a' * 40, h.stamp()))
+    assert check20(h) == 'held'

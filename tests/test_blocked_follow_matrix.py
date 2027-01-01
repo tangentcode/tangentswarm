@@ -181,7 +181,7 @@ def test_removing_the_issue_label_returns_the_pr_to_the_normal_flow(mover):
     resumed = []
 
     def wake(repo, n, blockers, head, key):
-        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=m,
+        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=m, sh=h.sh,
                            resume=lambda *a: resumed.append(a[:2]) or 'resumed')
     rs = B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=wake)
     it = h.items[(TS, 120)]
@@ -485,3 +485,112 @@ def test_a_pr_labeled_in_blocked_is_lifted_with_its_issue(mover):
     h.items[(TS, 928)]['labels'] = []
     rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
     assert [r['state'] for r in rs] == ['unfollowed'] and h.items[(TS, 120)]['labels'] == []
+
+
+# -- tangentswarm #1052: the follow lift uses the same full set of blockers as the check ------------------
+
+def _by(how, h):
+    line = B.hold_body([(PTW, 203)], 'order')
+    if how == 'own native':
+        h.block((TS, 120), (PTW, 203))
+    elif how == 'issue native':
+        h.block((TS, 928), (PTW, 203))
+    elif how == 'own comment':  # older than the follow comment, so the follow hold is still the latest
+        h.items[(TS, 120)]['comments'].insert(0, {'id': 'C0', 'body': line, 'createdAt': '0'})
+    else:
+        h.comment(TS, 928, line)
+
+
+@pytest.mark.parametrize('how', ['own native', 'own comment', 'issue native', 'issue comment'])
+@pytest.mark.parametrize('when', ['before', _lift_comment, _delete])
+def test_the_follow_keeps_a_pr_that_still_has_an_open_blocker(how, when, mover):
+    h = held_world(mover)
+    h.add(PTW, 203, kind='Issue')
+    h.items[(TS, 928)]['labels'] = []
+    sh = h.sh
+    if when == 'before':
+        _by(how, h)
+    else:
+        sh = _on(h, when, lambda: _by(how, h))
+    w = Waker(h)
+    B.follow(gql=h.gql, sh=sh, repos=[TS], wake=w)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    it = h.items[(TS, 120)]
+    assert w.calls == [] and 'blocked' in it['labels'] and it['col'] == board.BLOCKED
+    h.close(PTW, 203)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(w.calls) == 1 and it['labels'] == [] and it['col'] == board.IN_PROGRESS
+
+
+def test_a_failed_read_keeps_the_follow_hold(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    h.dep_fail.add((TS, 928))
+    w = Waker(h)
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert [r['state'] for r in rs] == ['error'] and w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
+
+
+# -- Codex on PR #1057: a follow lift ends the PR's own blockers that it checked ---------------------------
+
+def own_then_follow(mover):
+    """A PR with an own hold on #203, then the follow hold of its issue."""
+    h = world(comments=[B.hold_body([(PTW, 203)], 'order')]).add(PTW, 203, kind='Issue').add(PTW, 204, kind='Issue')
+    mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker(h))
+    assert len(follows(h)) == 1
+    h.close(PTW, 203)
+    h.items[(TS, 928)]['labels'] = []
+    return h
+
+
+def later_hold(h):
+    """#203 is open again, and the PR gets a new hold on #204 only. Returns the state once #204 closed."""
+    h.items[(PTW, 203)]['state'] = 'OPEN'
+    h.comment(TS, 120, B.hold_body([(PTW, 204)], 'new order'))
+    B._label(h.sh, TS, 120)
+    assert B.check(TS, 120, gql=h.gql, sh=h.sh, wake=Waker(h))['state'] == 'held'
+    h.close(PTW, 204)
+    return B.check(TS, 120, gql=h.gql, sh=h.sh, wake=Waker(h))['state']
+
+
+def unfollow(h, sh=None):
+    return B.unfollow_pr(TS, 120, gql=h.gql, sh=sh or h.sh, wake=Waker(h))['state']
+
+
+def test_a_follow_lift_ends_the_own_blockers_of_the_pr(mover):
+    h = own_then_follow(mover)
+    assert unfollow(h) == 'unfollowed' and f'{PTW}#203 is closed' in h.bodies(TS, 120)[-1]
+    assert later_hold(h) == 'lifted'
+
+
+def test_a_failed_removal_of_a_follow_lift_ends_no_blocker(mover):
+    h = own_then_follow(mover)
+    real = h.sh
+
+    def sh(argv):
+        if _delete(argv):
+            raise RuntimeError('502')
+        return real(argv)
+    assert unfollow(h, sh) == 'error'
+    h.items[(PTW, 203)]['state'] = 'OPEN'
+    assert unfollow(h) == 'skip' and 'blocked' in h.items[(TS, 120)]['labels']
+    h.close(PTW, 203)
+    assert unfollow(h) == 'unfollowed' and sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
+
+
+def test_an_older_follow_lift_comment_that_names_no_blocker_is_said_again(mover):
+    h = own_then_follow(mover)
+    fid = B.follow_state(h.items[(TS, 120)]['comments'])[0]['id']
+    h.comment(TS, 120, B.follow_lift_body(fid))  # the removal after it failed
+    assert unfollow(h) == 'unfollowed' and sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 2
+    assert later_hold(h) == 'lifted'
+
+
+@pytest.mark.parametrize('line', ['Blocked by: #204', 'Blocked by: the vendor account'])
+def test_each_form_of_an_own_hold_ends_the_follow_hold(line, mover):
+    """read_hold counts these lines on a PR, so the follow must not lift over them."""
+    h = own_then_follow(mover)
+    h.comment(TS, 120, line)
+    assert B.follow_state(h.items[(TS, 120)]['comments']) == (None, False)
+    assert unfollow(h) == 'skip' and 'blocked' in h.items[(TS, 120)]['labels']

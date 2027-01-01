@@ -19,6 +19,7 @@ class Hub:
         self.cid, self.deps, self.reads, self.dep_fail = 0, {}, [], set()
         self.prs_fail, self.link_drop = set(), False
         self.page, self.pages = 0, []
+        self.talk_page, self.tick, self.frozen = 0, 0, ''  # talk_page: the page size of the comments and label changes (0: one page)
 
     def add(self, repo, n, state='OPEN', labels=(), comments=(), kind='PullRequest', col=None, closes=()):
         self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': [], 'kind': kind,
@@ -50,9 +51,28 @@ class Hub:
 
     def comment(self, repo, n, body):
         self.cid += 1
-        self.items[(repo, n)]['comments'].append({'id': f'C{self.cid}', 'body': body, 'createdAt': str(self.cid)})
+        self.items[(repo, n)]['comments'].append({'id': f'C{self.cid}', 'body': body, 'createdAt': self.stamp()})
 
-    def node(self, repo, n):
+    def stamp(self):
+        """A time that sorts after every one before it."""
+        self.tick += 1
+        return self.frozen or f'{self.tick:06}'
+
+    def event(self, repo, n, kind, label=B.LABEL):
+        self.items[(repo, n)].setdefault('events', []).append(
+            {'__typename': f'{kind}Event', 'createdAt': self.stamp(), 'id': f'E{self.tick}', 'label': {'name': label}})
+
+    def close(self, repo, n, state='CLOSED'):
+        self.items[(repo, n)].update(state=state, closed=self.stamp())
+
+    def _page(self, nodes, before=None):
+        if not self.talk_page:
+            return {'nodes': nodes}
+        end = len(nodes) if before is None else int(before)
+        start = max(0, end - self.talk_page)
+        return {'nodes': nodes[start:end], 'pageInfo': {'hasPreviousPage': start > 0, 'startCursor': str(start)}}
+
+    def node(self, repo, n, before=None, ons=True):
         it = self.items.get((repo, n))
         if it is None:
             return None
@@ -62,8 +82,11 @@ class Hub:
             if it['col'] and b else []
         return {'__typename': it['kind'], 'state': it['state'], 'headRefOid': 'h' * 40,
                 'labels': {'nodes': [{'name': x} for x in it['labels']]},
-                'comments': {'nodes': list(it['comments'])},
-                'timelineItems': {'nodes': [{'createdAt': at, 'label': {'name': x}} for x, at in it.get('unlabeled', ())]},
+                'closedAt': it.get('closed', 'z') if it['state'] != 'OPEN' else None,  # no time given: just now
+                'comments': self._page(list(it['comments']), before),
+                'timelineItems': self._page([{'createdAt': at, 'label': {'name': x}} for x, at in it.get('unlabeled', ())]
+                                            + [e for e in it.get('events', ()) if ons or e['__typename'] != 'LabeledEvent'],
+                                            before),
                 'closingIssuesReferences': {'nodes': [
                     {'number': cn, 'repository': {'nameWithOwner': cr},
                      'state': self.items.get((cr, cn), {}).get('state', 'OPEN'),
@@ -115,7 +138,8 @@ class Hub:
         hook = self.before.pop((repo, v['n']), None)
         if hook:  # a change between two reads (interleaving tests)
             hook()
-        return {'repository': {'issueOrPullRequest': self.node(repo, v['n'])}}
+        return {'repository': {'issueOrPullRequest': self.node(
+            repo, v['n'], before=v.get('before'), ons='LABELED_EVENT,' in q)}}
 
     def sh(self, argv):
         if argv[2] == '--paginate' and '/dependencies/' in argv[-1]:
@@ -141,9 +165,12 @@ class Hub:
         elif argv[3] == 'POST' and parts[5] == 'comments':
             self.comment(repo, n, argv[6][len('body='):])
         elif argv[3] == 'POST' and parts[5] == 'labels':
+            if argv[6].split('=', 1)[1] not in it['labels']:
+                self.event(repo, n, 'Labeled', argv[6].split('=', 1)[1])
             it['labels'].append(argv[6].split('=', 1)[1])
         elif argv[3] == 'DELETE':
             it['labels'].remove(parts[6])
+            self.event(repo, n, 'Unlabeled', parts[6])
         return ''
 
     def rest_id(self, repo, n):
@@ -179,10 +206,12 @@ def test_blocked_by_lines_are_read_repo_qualified_without_repeats():
     assert B.blockers_in('blocked by #203') == []  # a bare number names no repo
 
 
-def test_the_latest_hold_comment_names_the_blockers_and_a_later_lift_marks_it_lifted():
+def test_each_hold_comment_adds_blockers_and_a_later_lift_marks_it_lifted():
     c = [{'body': held(f'{TS}#1')}, {'body': held(f'{TS}#2')}]
-    assert B.hold_state(c)[0] == [(TS, 2)] and B.hold_state(c)[2] is False
-    lift = {'body': B.lift_body([(TS, 2)], {(TS, 2): 'MERGED'})}
+    assert B.hold_state(c)[0] == [(TS, 1), (TS, 2)] and B.hold_state(c)[2] is False
+    part = {'body': B.lift_body([(TS, 2)], {(TS, 2): 'MERGED'})}  # #1052: a lift that does not name #1
+    assert B.hold_state(c + [part])[2] is False
+    lift = {'body': B.lift_body([(TS, 1), (TS, 2)], {(TS, 1): 'CLOSED', (TS, 2): 'MERGED'})}
     assert B.hold_state(c + [lift])[2] is True
     assert B.hold_state(c + [lift, {'body': held(f'{TS}#3')}])[:3:2] == ([(TS, 3)], False)  # a new hold after a lift
 
@@ -343,7 +372,7 @@ def test_a_label_with_no_blocked_by_comment_is_left_alone():
     assert B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=Waker())['state'] == 'held' and h.calls == []
 
 
-def test_a_newer_hold_comment_replaces_the_older_blocker():
+def test_a_newer_hold_comment_adds_its_blocker():
     h = Hub().add(TS, 1, state='MERGED').add(TS, 2).add(PTW, 748, labels=['blocked'],
                                                          comments=[held(f'{TS}#1'), held(f'{TS}#2')])
     assert B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=Waker())['state'] == 'held'
@@ -811,7 +840,7 @@ class Mover:
 
 
 def _step(h, repo, n, mover, owner):
-    return B.next_step(repo, n, [(TS, 203)], None, f'k:{repo}#{n}', gql=h.gql, move=mover, owner=owner)
+    return B.next_step(repo, n, [(TS, 203)], None, f'k:{repo}#{n}', gql=h.gql, move=mover, owner=owner, sh=h.sh)
 
 
 # class 1: the column is read right before the move
@@ -876,8 +905,9 @@ def test_a_new_hold_before_the_next_step_keeps_the_issue_out_of_active():
          .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]))
     h.before[(PTW, 974)] = lambda: h.items[(PTW, 974)]['labels'].append('blocked')
     m, o = Mover(), Waker()
-    note = _step(h, PTW, 974, m, o)
-    assert m.calls == [] and 'stays in Backlog' in note
+    with pytest.raises(B.HeldAgain):  # tangentswarm #1052
+        _step(h, PTW, 974, m, o)
+    assert m.calls == [] and o.calls == []
 
 
 # class 1: the PR column is read fresh at the next step, not from the read of the lift
@@ -1212,3 +1242,325 @@ def test_the_sweep_checks_the_items_of_every_page():
     h.page = 2
     rs = B.sweep(gql=h.gql, sh=h.sh, repos=[PTW], wake=Waker())
     assert [(r['n'], r['state']) for r in rs] == [(n, 'lifted') for n in range(1, 6)]
+
+
+# -- tangentswarm #1052: every blocker is checked before the label comes off or the card moves ---------
+
+OTHER = 'tangentcode/eliahou'  # a repo of no board
+THREE = [(TS, 1), (PTW, 2), (OTHER, 3)]
+
+
+def _lift(h, n=748, repo=PTW, **kw):
+    """(check() with the real next step, the Mover): only the card move and the worker are fakes."""
+    m = kw.pop('move', None) or Mover()
+
+    def wake(r, k, blockers, head, key):
+        return B.next_step(r, k, blockers, head, key, gql=h.gql, sh=h.sh, move=m, owner=lambda *a: 'woke',
+                           resume=lambda *a: 'resumed')
+    return B.check(repo, n, gql=h.gql, sh=h.sh, wake=wake, **kw), m
+
+
+def _three(how):
+    """A PR in Blocked that waits on three blockers; #379 is the issue it closes. how: where they are named."""
+    h = Hub()
+    for r, n in THREE:
+        h.add(r, n, kind='Issue')
+    h.add(PTW, 379, kind='Issue').add(PTW, 748, labels=['blocked'], col=board.BLOCKED, closes=[(PTW, 379)])
+    first, rest = THREE[0], THREE[1:]
+    h.comment(PTW, 748, held(B.ref(first)))
+    on = (PTW, 748) if 'item' in how else (PTW, 379)
+    if 'native' in how:
+        h.block(on, *rest)
+    else:
+        for b in rest:
+            h.comment(*on, held(B.ref(b)))
+    return h
+
+
+@pytest.mark.parametrize('how', ['item native', 'item comment', 'issue native', 'issue comment'])
+@pytest.mark.parametrize('last', THREE)
+def test_three_blockers_must_all_close(how, last):
+    h = _three(how)
+    for b in [b for b in THREE if b != last]:
+        h.close(*b)
+        r, m = _lift(h)
+        assert r['state'] == 'held' and B.ref(last) in r['why'] and m.calls == []
+        assert h.items[(PTW, 748)]['labels'] == ['blocked'] and not any(B.LIFT_MARK in x for x in h.bodies(PTW, 748))
+    h.close(*last)
+    r, m = _lift(h)
+    assert r['state'] == 'lifted' and h.items[(PTW, 748)]['labels'] == []
+    assert [c[3:] for c in m.calls] == [(board.IN_PROGRESS, board.BLOCKED)]
+
+
+def test_every_blocker_that_is_left_is_named():
+    h = _three('issue comment')
+    h.close(*THREE[0])
+    why = _lift(h)[0]['why']
+    assert B.ref(THREE[1]) in why and B.ref(THREE[2]) in why and B.ref(THREE[0]) not in why
+
+
+@pytest.mark.parametrize('on', [(PTW, 748), (PTW, 379)])  # the PR, and the issue it closes
+def test_a_blocker_on_an_older_comment_page_holds(on):
+    h = (Hub().add(TS, 1, state='CLOSED').add(TS, 2).add(PTW, 379, kind='Issue')
+         .add(PTW, 748, labels=['blocked'], col=board.BLOCKED, closes=[(PTW, 379)]))
+    h.talk_page = 3
+    h.comment(*on, held(f'{TS}#2'))
+    for _ in range(7):
+        h.comment(*on, 'Still at work.')
+    h.comment(PTW, 748, held(f'{TS}#1'))
+    r, m = _lift(h)
+    assert r['state'] == 'held' and f'{TS}#2' in r['why'] and m.calls == []
+    h.close(TS, 2)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_a_history_that_cannot_be_read_to_its_end_keeps_the_hold(monkeypatch):
+    h = Hub().add(TS, 1, state='CLOSED').add(PTW, 748, labels=['blocked'], comments=['x'] * 9 + [held(f'{TS}#1')])
+    h.talk_page = 2
+    monkeypatch.setattr(B, 'HISTORY_PAGES', 2)
+    with pytest.raises(RuntimeError):
+        _lift(h)
+    assert h.items[(PTW, 748)]['labels'] == ['blocked'] and h.calls == []
+
+
+@pytest.mark.parametrize('fail', ['the issue', 'its links', 'its blocker'])
+def test_a_failed_read_of_the_linked_issue_keeps_the_hold(fail):
+    h = _three('issue comment')
+    for b in THREE:
+        h.close(*b)
+    if fail == 'its links':
+        h.dep_fail.add((PTW, 379))
+    else:
+        del h.items[(PTW, 379) if fail == 'the issue' else THREE[1]]
+    r, m = _lift(h)
+    assert r['state'] in ('held', 'error') and m.calls == [] and h.calls == []
+
+
+def _new(how):
+    def native(h):
+        h.block((PTW, 748), (TS, 9))
+
+    def comment(h):
+        h.comment(PTW, 748, held(f'{TS}#9'))
+
+    def issue_comment(h):
+        h.comment(PTW, 379, held(f'{TS}#9'))
+    return {'native': native, 'comment': comment, 'issue comment': issue_comment}[how]
+
+
+@pytest.mark.parametrize('how', ['native', 'comment', 'issue comment'])
+@pytest.mark.parametrize('k', range(1, 9))  # each read of the PR, from the first check to the card move
+def test_a_blocker_that_appears_during_the_lift_keeps_the_card_held(how, k):
+    h = Hub().add(TS, 1, state='CLOSED').add(TS, 9).add(PTW, 379, kind='Issue')
+    h.add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#1')], col=board.BLOCKED, closes=[(PTW, 379)])
+    real, seen = h.gql, []
+
+    def gql(q, **v):
+        if 'issueOrPullRequest(' in q and v['n'] == 748:
+            seen.append(1)
+            if len(seen) == k:
+                _new(how)(h)
+        return real(q, **v)
+    h.gql = gql
+    r, m = _lift(h)
+    if len(seen) < k or m.calls:  # it came after the last read before the move: work that goes on
+        assert r['state'] == 'lifted' and k > 5
+        return
+    assert r['state'] == 'held' and h.items[(PTW, 748)]['labels'] == ['blocked']
+    assert not B.wake_kept(PTW, 748)
+    h.gql = real
+    assert _lift(h)[0]['state'] == 'held'
+    h.close(TS, 9)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_a_kept_wake_does_not_move_a_card_that_got_a_new_blocker():
+    """The label is off, the move failed, and a native blocker was added before the retry."""
+    h = Hub().add(TS, 1, state='CLOSED').add(TS, 9).add(TS, 50, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+    h.block((TS, 50), (TS, 1))
+
+    def boom(*a):
+        raise RuntimeError('move boom')
+    with pytest.raises(RuntimeError):
+        _lift(h, 50, TS, move=boom)
+    assert h.items[(TS, 50)]['labels'] == [] and B.wake_kept(TS, 50)
+    h.block((TS, 50), (TS, 9))
+    m = Mover()
+    notes = B.retry_wakes(gql=h.gql, sh=h.sh, wake=lambda *a: B.next_step(*a, gql=h.gql, sh=h.sh, move=m))
+    assert m.calls == [] and f'{TS}#9' in notes[0] and h.items[(TS, 50)]['labels'] == ['blocked']
+    assert not B.wake_kept(TS, 50)
+    h.close(TS, 9)
+    r, m = _lift(h, 50, TS)
+    assert r['state'] == 'lifted' and len(m.calls) == 1
+
+
+def test_a_label_put_back_after_a_lift_is_not_lifted_by_the_old_blockers():
+    """platform #1334: #1576 merged and the hold was lifted. minbot put the label back, and wrote the
+    rest of the order only in words. The swarm took the label off again one minute later."""
+    h = Hub().add(PTW, 1576).add(PTW, 1497, kind='Issue').add(PTW, 1591).add(PTW, 1593).add(PTW, 379, kind='Issue')
+    h.add(PTW, 1334, labels=['blocked'], comments=[held(f'{PTW}#1576')], col=board.HUMAN_REVIEW, closes=[(PTW, 379)])
+    h.block((PTW, 379), (PTW, 1497))
+    h.close(PTW, 1576, 'MERGED')
+    h.close(PTW, 1497)
+    assert _lift(h, 1334)[0]['state'] == 'lifted'
+    h.comment(PTW, 1334, '`blocked` again: per the decided order, #1334 waits on #1591 and #1593.')
+    B._label(h.sh, PTW, 1334)
+    n = len(h.calls)
+    r, m = _lift(h, 1334)
+    assert r['state'] == 'held' and 'nothing since names a blocker' in r['why'] and len(h.calls) == n and m.calls == []
+    h.comment(PTW, 1334, f'Blocked by: {PTW}#1591\nBlocked by: {PTW}#1593')
+    assert _lift(h, 1334)[0]['state'] == 'held'
+    h.close(PTW, 1591, 'MERGED')
+    r = _lift(h, 1334)[0]
+    assert r['state'] == 'held' and f'{PTW}#1593' in r['why'] and '#1576' not in r['why']
+    h.close(PTW, 1593, 'MERGED')
+    assert _lift(h, 1334)[0]['state'] == 'lifted' and h.items[(PTW, 1334)]['labels'] == []
+
+
+def test_a_blocker_that_was_reopened_holds_and_lifts_again():
+    h = Hub().add(TS, 1, kind='Issue').add(TS, 50, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+    h.block((TS, 50), (TS, 1))
+    for _ in range(2):
+        h.close(TS, 1)
+        assert _lift(h, 50, TS)[0]['state'] == 'lifted'
+        h.items[(TS, 1)]['state'] = 'OPEN'
+        B._label(h.sh, TS, 50)
+        assert _lift(h, 50, TS)[0]['state'] == 'held'
+    assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 50)) == 2  # one for each lift
+
+
+def test_a_read_that_fails_after_the_removal_does_not_end_the_hold_for_ever():
+    """The label goes back on. That removal is the swarm's own, so the next pass can still lift."""
+    h = Hub().add(TS, 1, kind='Issue').add(TS, 50, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+    h.block((TS, 50), (TS, 1))
+    h.close(TS, 1)
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3] == 'DELETE':
+            h.dep_fail.add((TS, 50))
+        return out
+    h.sh = sh
+    r, m = _lift(h, 50, TS)
+    assert r['state'] == 'held' and h.items[(TS, 50)]['labels'] == ['blocked'] and m.calls == []
+    h.dep_fail.clear()
+    h.sh = real
+    r, m = _lift(h, 50, TS)
+    assert r['state'] == 'lifted' and len(m.calls) == 1 and sum(B.LIFT_MARK in b for b in h.bodies(TS, 50)) == 1
+    assert '#50' not in B.put_back_path().read_text()
+
+
+def test_blockers_of_a_hold_that_was_lifted_do_not_come_back():
+    h = Hub().add(TS, 1).add(TS, 2).add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#1')])
+    h.close(TS, 1)
+    assert _lift(h)[0]['state'] == 'lifted'
+    h.comment(PTW, 748, held(f'{TS}#2'))
+    B._label(h.sh, PTW, 748)
+    h.items[(TS, 1)]['state'] = 'OPEN'  # opened again later for some other reason
+    h.close(TS, 2)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_a_hand_removal_ends_the_hold_and_its_blockers_do_not_hold_a_later_one():
+    h = Hub().add(TS, 1).add(TS, 2).add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#1')])
+    h.items[(PTW, 748)]['labels'] = []
+    h.event(PTW, 748, 'Unlabeled')
+    h.comment(PTW, 748, held(f'{TS}#2'))
+    B._label(h.sh, PTW, 748)
+    h.close(TS, 2)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_an_older_lift_that_did_not_name_every_blocker_does_not_drop_the_rest():
+    """The comments of the swarm before #1052: the lift named only the blockers of the latest comment."""
+    h = Hub().add(TS, 1).add(TS, 2, state='CLOSED')
+    h.add(PTW, 748, comments=[held(f'{TS}#1'), held(f'{TS}#2'), B.lift_body([(TS, 2)], {(TS, 2): 'CLOSED'})])
+    h.event(PTW, 748, 'Unlabeled')
+    B._label(h.sh, PTW, 748)
+    r = _lift(h)[0]
+    assert r['state'] == 'held' and f'{TS}#1' in r['why']
+
+
+@pytest.mark.parametrize('line', ['Blocked by: access to the vendor account', 'Blocked by: #9', 'Blocked by: the review of PR #9'])
+@pytest.mark.parametrize('on', [(PTW, 748), (PTW, 379)])
+def test_a_line_that_the_lift_cannot_follow_is_not_dropped(line, on):
+    h = (Hub().add(TS, 1, state='CLOSED').add(PTW, 9).add(PTW, 379, kind='Issue')
+         .add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#1')], closes=[(PTW, 379)]))
+    h.comment(*on, line)
+    assert _lift(h)[0]['state'] == 'held' and h.items[(PTW, 748)]['labels'] == ['blocked']
+
+
+def test_the_cascade_and_the_sweep_keep_the_hold_for_the_same_blockers():
+    h = _three('issue comment').block((PTW, 748), THREE[0])
+    h.close(*THREE[0])
+    w = Waker(h)
+    assert [(r['n'], r['state']) for r in B.recheck([B.ref(THREE[0])], gql=h.gql, sh=h.sh, wake=w)] == [(748, 'held')]
+    assert all(r['state'] != 'lifted' for r in B.sweep(gql=h.gql, sh=h.sh, repos=[PTW], wake=w)) and w.calls == []
+    assert h.items[(PTW, 748)]['labels'] == ['blocked'] and h.items[(PTW, 748)]['col'] == board.BLOCKED
+
+
+def test_each_new_set_of_open_blockers_is_logged_once(monkeypatch):
+    logged = []
+    monkeypatch.setattr(B, '_held_said', {})
+    monkeypatch.setattr(B, '_log', lambda action, repo, n, notes: logged.append(notes) if action == 'held' else None)
+    h = _three('item comment')
+    for b in THREE[:1]:
+        _lift(h), _lift(h)
+        h.close(*b)
+        _lift(h), _lift(h)
+    assert len(logged) == 2 and B.ref(THREE[0]) in logged[0][0] and B.ref(THREE[0]) not in logged[1][0]
+    assert all(B.ref(b) in logged[1][0] for b in THREE[1:])
+
+
+# -- Codex on PR #1057: GitHub's times are whole seconds, so two events can have the same one -----------
+
+def _at(t, body):
+    return {'id': body, 'body': body, 'createdAt': t}
+
+
+ONE, TWO = held(f'{TS}#1'), held(f'{TS}#2')
+LIFT_ONE = B.lift_body([(TS, 1)], {(TS, 1): 'CLOSED'})
+VENDOR = 'Blocked by: the vendor'
+
+
+@pytest.mark.parametrize('comments, offs, want, unread', [
+    ([_at('1', ONE), _at('2', TWO)], ['2'], [(TS, 2)], []),                      # a hand removal, then a new hold
+    ([_at('1', ONE), _at('2', LIFT_ONE)], ['2'], [], []),                        # the lift comment, then its removal
+    ([_at('1', ONE), _at('2', LIFT_ONE), _at('2', TWO)], ['2'], [(TS, 2)], []),  # and a new hold in that second
+    ([_at('1', ONE), _at('2', LIFT_ONE), _at('2', ONE)], ['2'], [(TS, 1)], []),  # the same blocker named again
+    ([_at('1', ONE), _at('2', TWO)], ['2', '2'], [(TS, 2)], []),                 # two removals in that second
+    ([_at('1', ONE), _at('2', VENDOR)], ['2'], [], ['the vendor']),              # a line that names no item
+    ([_at('1', ONE), _at('2', TWO)], ['3'], [], []),                             # a later removal still ends both
+])
+def test_a_removal_in_the_same_second_never_erases_a_new_hold(comments, offs, want, unread):
+    h = B.read_hold(comments, PTW, offs=offs)
+    assert (h.names, h.unread) == (want, unread)
+
+
+def test_a_hold_made_in_the_second_of_a_removal_lifts_when_its_blocker_closes():
+    h = Hub().add(TS, 1).add(TS, 2).add(PTW, 748, labels=['blocked'], comments=[ONE])
+    h.frozen = h.stamp()
+    h.items[(PTW, 748)]['labels'] = []
+    h.event(PTW, 748, 'Unlabeled')
+    h.comment(PTW, 748, TWO)
+    B._label(h.sh, PTW, 748)
+    h.frozen = ''
+    r = _lift(h)[0]
+    assert r['state'] == 'held' and f'{TS}#2' in r['why'] and f'{TS}#1' not in r['why']
+    h.close(TS, 2)
+    assert _lift(h)[0]['state'] == 'lifted'
+
+
+def test_a_put_back_in_the_second_of_an_older_removal_is_recorded_alone():
+    """The swarm's own removal has the time of a removal by a person: only its own is left out."""
+    h = Hub().add(PTW, 748, labels=['blocked'])
+    h.frozen = '5'
+    h.event(PTW, 748, 'Unlabeled')
+    h.event(PTW, 748, 'Labeled')
+    before = B.read_item(h.gql, PTW, 748)
+    h.event(PTW, 748, 'Unlabeled')
+    B._put_back(PTW, 748, B.read_item(h.gql, PTW, 748), before)
+    h.event(PTW, 748, 'Labeled')
+    now = B.read_item(h.gql, PTW, 748)
+    assert B.label_changes(now) == (['5'], ['5']) and B._removals(now) == B._removals(before)

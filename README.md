@@ -1910,8 +1910,8 @@ swarm-blocked recheck OWNER/REPO#N           # check only what that item blocks 
 swarm-blocked labels                         # create or update the label on every swarm repo
 ```
 
-The comment has one `Blocked by: owner/repo#N` line per blocker; the latest comment with such
-a line names the current blockers. The label description points readers to that comment.
+The comment has one `Blocked by: owner/repo#N` line per blocker. A later comment adds its
+blockers to the hold; it does not replace an earlier one (tangentswarm #1052). The label description points readers to that comment.
 The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
@@ -1935,7 +1935,7 @@ The board card shows the label, as it shows every label of the PR.
   moves to Blocked by hand comes back to the flow before the sanity check reports its issue.
 - A hold made by hand gets its native link (tangentswarm #1039). When an item has the `blocked`
   label and a `Blocked by: owner/repo#N` comment, but no open native link, the swarm makes the
-  link from the latest such comment. swarm-webhook does this when the label is added and when the
+  link from the comments of the current hold. swarm-webhook does this when the label is added and when the
   comment is posted or edited, so either order works. The 5-minute sweep is the backstop. For a
   PR, the link goes on each issue that it closes. A blocker that is closed gets no link. With no
   such comment nothing is made, and the sanity check reports the item.
@@ -1949,8 +1949,8 @@ The board card shows the label, as it shows every label of the PR.
   Blocked to Backlog as after any lift. GitHub does not let an author approve their own pull
   request: in that case remove the label by hand, and the issue goes to Backlog too. When the pull
   request is closed without a merge, the text hold stays and the sanity check reports the issue.
-  The latest hold comment of an issue, in either form, replaces an older one. Each item that it
-  names must end, an issue too. A name that cannot be read or does not exist keeps the hold.
+  Every hold comment of an issue counts, in either form. Each item that they
+  name must end, an issue too. A name that cannot be read or does not exist keeps the hold.
 - A blocked item never sits in Backlog (tangentswarm #898). An issue or PR in Backlog with the
   `blocked` label, or with an open native blocker, goes to Blocked. An issue with an open
   blocker and no label gets the label first. For a PR, a hold or an open blocker of the issue it
@@ -1964,6 +1964,19 @@ The board card shows the label, as it shows every label of the PR.
 - A card that waits only on unlanded tickets goes to Blocked, with native blocked-by links and
   the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
   Blocked (tangentswarm #432).
+- The label comes off only when the full set of blockers has ended (tangentswarm #1052). The set is
+  every native link and every `Blocked by:` comment of the item and, for a PR, of each issue it
+  closes, in any repo and on every comment page. An open blocker, or one that cannot be read,
+  leaves the label and the card, and the log names each blocker that is left. The set is read
+  again right before the label removal and right before the card move. The sweep, the recheck after
+  a close, the lift of a PR with its issue, and the retry of a move that failed use the same set.
+  A blocker leaves the hold when a lift comment names it and the label then comes off, or when a
+  person takes the label off. A `Blocked by:` line that names no item holds until a person takes the
+  label off.
+- Record each order on the item that waits, as a native link or a `Blocked by: owner/repo#N` comment
+  (tangentswarm #1052). The swarm does not read an order that is written only in words. When the
+  label is put on after every recorded blocker closed, the swarm leaves it on and logs that nothing
+  names the blocker.
 - When every blocker (native and named) is closed or merged, the check posts one comment
   that the hold is lifted and takes the label off. Then, from a fresh read of the card: an
   issue in Blocked goes to Backlog, and an issue in Backlog stays there, so the pull picks it

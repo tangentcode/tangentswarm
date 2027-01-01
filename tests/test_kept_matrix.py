@@ -472,14 +472,14 @@ def test_the_column_sweep_sees_a_hold_written_after_its_read():
 @pytest.mark.parametrize('held', [False, True])
 def test_an_unblocked_issue_goes_to_active_while_it_is_held(held, monkeypatch):
     from tangentswarm import blocked, blockers
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: {'state': 'OPEN', '__typename': 'Issue'})
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: {'state': 'OPEN', '__typename': 'Issue'})
     monkeypatch.setattr(blocked, 'card_now', lambda *a: ('I', board.BLOCKED))
     monkeypatch.setattr(blocked, 'work_prs', lambda *a: [])
     monkeypatch.setattr(blockers, 'forget', lambda *a: None)
     if held:
         K.hold(PLAT, ISSUE, 'I', DUP, KEPT)
     moves = []
-    blocked.next_step(PLAT, ISSUE, '', None, 'k', gql=object(), move=lambda *a: moves.append(a[4]))
+    blocked.next_step(PLAT, ISSUE, '', None, 'k', gql=object(), sh=lambda a: '[]', move=lambda *a: moves.append(a[4]))
     assert moves == [ACTIVE if held else BACKLOG]
 
 

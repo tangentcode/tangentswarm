@@ -449,7 +449,7 @@ def test_a_label_removed_during_a_webhook_action_stops_its_move(vid, monkeypatch
 
 def test_a_kept_wake_of_an_opted_out_card_moves_and_resumes_nothing(vid, monkeypatch):
     it = {'__typename': 'PullRequest', 'state': 'OPEN', 'labels': names(OFF), 'headRefOid': HEAD}
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: it)
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: it)
     note = blocked.next_step(VID, 7, [], HEAD, 'k', gql=Labels({(VID, 7): OFF}), move=lambda *a: pytest.fail('a move'),
                              resume=lambda *a: pytest.fail('a resume'), owner=lambda *a: pytest.fail('a wake'))
     assert 'tracking-only' in note
@@ -631,7 +631,7 @@ def blocked_pr(col, b, labels=()):
 
 def test_a_label_removed_during_the_follow_comment_stops_the_blocked_label(vid, monkeypatch):
     labels, ran = Labels({(VID, 7): ON}), []
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
 
     def sh(argv):
         ran.append(argv)
@@ -643,18 +643,19 @@ def test_a_label_removed_during_the_follow_comment_stops_the_blocked_label(vid, 
 
 def test_a_label_removed_during_the_unblock_move_stops_the_resume(vid, monkeypatch):
     labels, moved = Labels({(VID, 7): ON}), []
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: blocked_pr(board.BLOCKED, vid, labels.own[(VID, 7)]))
 
     def move(*a):
         moved.append(a)
         labels.own[(VID, 7)] = OFF
-    note = blocked.next_step(VID, 7, [], HEAD, 'k', gql=labels, move=move, resume=lambda *a: pytest.fail('a resume'))
+    note = blocked.next_step(VID, 7, [], HEAD, 'k', gql=labels, sh=lambda a: '[]', move=move,
+                             resume=lambda *a: pytest.fail('a resume'))
     assert len(moved) == 1 and 'not resumed' in note
 
 
 def test_a_blocker_on_a_tracking_only_board_is_still_read(vid, monkeypatch):
     """The guard is for the item that the step acts on, never for the item that blocks it."""
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: {'__typename': 'Issue', 'state': 'CLOSED', 'labels': names(OFF)})
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: {'__typename': 'Issue', 'state': 'CLOSED', 'labels': names(OFF)})
     assert blocked.blocker_states(Labels({(VID, 5): OFF}), [(VID, 5)]) == {(VID, 5): 'CLOSED'}
 
 
@@ -859,7 +860,7 @@ def test_the_column_sweep_leaves_a_pr_card_that_is_not_opted_in(vid, tmp_path):
 @pytest.mark.parametrize('labels, state', [(('blocked',), 'no-hold'), (('blocked',) + ON, 'held')])
 def test_a_blocked_card_is_lifted_only_when_it_is_opted_in(vid, monkeypatch, labels, state):
     it = {'__typename': 'Issue', 'state': 'OPEN', 'labels': names(labels), 'comments': {'nodes': []}}
-    monkeypatch.setattr(blocked, 'read_item', lambda *a: it)
+    monkeypatch.setattr(blocked, 'read_item', lambda *a, **k: it)
     monkeypatch.setattr(blocked, 'native_states', lambda *a: {})
     assert blocked.check(VID, 5, gql=lambda *a, **k: {}, sh=lambda a: '')['state'] == state
 
