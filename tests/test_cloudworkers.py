@@ -10,6 +10,7 @@ from tangentswarm import alerts, board, cloudworkers as C, donelabels, p6cap, p6
     spool, sweep, tslaunch as L, workeragent as W
 from test_tslaunch import B6, METH, SLUG, TS, World
 
+pytestmark = pytest.mark.usefixtures('cloud_bins')
 T1 = '6b355999-2a70-83e9-b043-b88a849530e5'
 S1 = 'session_01AbC'
 H0, H1 = 'a' * 40, 'b' * 40
@@ -99,12 +100,6 @@ class Host:
     def tell_owner(self, repo, n, head, name, reason):
         self._may('owner')
         self.told.append((repo, n, reason))
-
-
-@pytest.fixture(autouse=True)
-def bins(monkeypatch, tmp_path):
-    monkeypatch.setattr(C, 'binary', lambda agent: '/bin/' + agent)
-    monkeypatch.setattr(alerts, 'STATE', tmp_path / 'watch' / 'state.json')
 
 
 def codex(h, repo=TS, **kw):

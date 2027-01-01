@@ -27,7 +27,7 @@ Each change of one worker also holds that worker's own lock (alerts.once_lock).
   HANDING    the end of a turn is being handed on (a question, or a done report)
   LOST       the stream of the run ended with no end of the turn: resumed after a wait
   FINISHED   idle; it takes a follow-up
-  QUIET      (claude) nothing happened for QUIET s; the owner bot was told; it takes a follow-up
+  QUIET      (claude, adopted) nothing happened for QUIET s; the owner bot was told; it takes a follow-up
   UNSURE     (claude) the create call gave no answer: maybe a session runs. Never started again
              by itself: a second worker on one branch is worse. `drop` ends it.
   FAILED     it takes nothing more; a new start makes a new worker
@@ -36,12 +36,21 @@ A person can start a cloud thread too (tangentswarm #1054). Then this file has n
 thread id is in a comment on the issue or the PR. cloud_worker() finds both kinds, and every check
 that expects a local worker asks it. send() gives such a thread a text: a record with hand=True
 lives only while the text is on its way. The swarm does not hand off that worker's PR, and a text
-that cannot be sent is logged and wakes nobody.
+that cannot be sent is logged and wakes nobody. `adopt` makes it a worker as the swarm's own ones.
 
     swarm-cloud-workers                      the cloud workers and their state
     swarm-cloud-workers poll                 one poll pass now
     swarm-cloud-workers tell REPO#PR TEXT    send a follow-up
     swarm-cloud-workers drop REPO#PR         forget the worker (its cloud run is not stopped)
+    swarm-cloud-workers adopt REPO#PR --agent codex|claude|gemini --thread ID
+                                             register a cloud run that was started by hand
+
+An adopted worker (tangentswarm #1062) has no stream on this host, so its PR is read, as for
+claude. The first follow-up to an adopted codex thread starts a stream, and from then on it is as
+a launched one. No command reaches a gemini session: its follow-ups go to the owner bot.
+
+The `cloud` label on a PR, or on an issue it closes, also stops each resume of a local session
+(blocks_wake), with or without a record here.
 """
 import argparse
 import json
@@ -64,6 +73,7 @@ RUN_MAX = int(os.environ.get('SWARM_CLOUD_RUN_MAX', '86400'))       # s one loca
 RETRY = int(os.environ.get('SWARM_CLOUD_RETRY', '600'))             # s before a lost run is resumed
 MAX_TRIES = int(os.environ.get('SWARM_CLOUD_TRIES', '5'))           # resumes of a lost run in a row
 LOOKUP_TTL = int(os.environ.get('SWARM_CLOUD_LOOKUP_TTL', '60'))    # s one GitHub answer of cloud_worker is used
+LABEL_TTL = int(os.environ.get('SWARM_CLOUD_LABEL_TTL', '600'))     # s a `cloud` label that was seen is not read again
 HANDING_TTL = int(os.environ.get('SWARM_CLOUD_HANDING_TTL', '1800'))  # s before a dead handoff runs again
 
 STARTING, RUNNING, HANDING, LOST = 'STARTING', 'RUNNING', 'HANDING', 'LOST'
@@ -170,13 +180,85 @@ def owns(repo, n):
 
 
 def blocks_wake(repo, branch, n=None):
-    """Why a parked local session of the branch must not be resumed, or None. n: its PR number, when it
-    is known: then a thread that a person started counts too (find)."""
-    r = next(iter(_of(TAKES + (UNSURE,), repo, branch)), None)
+    """Why a parked local session of the branch must not be resumed, or None: a cloud worker is
+    registered, the PR or an issue it closes has the `cloud` label (tangentswarm #1062), or a person
+    started a cloud thread for it (find). Labels that cannot be read block too (UNREAD): the next
+    try reads them again.
+
+    n is the PR number. Each caller gives the one it knows: a parked -vN copy is on another branch
+    than its PR. With no number, a copy is judged by its base branch too."""
+    from .swarm_parking import base_branch
+    n = int(str(n).lstrip('#')) if str(n or '').lstrip('#').isdigit() else None
+    r = next(iter(_of(TAKES + (UNSURE,), repo, branch) or (_of(TAKES + (UNSURE,), repo, n=n) if n else ())), None)
     if r:
         return f"{key(repo, r['pr'])} has a {r['agent']} cloud worker ({r['status']}): no local session is resumed"
-    w = find(repo, n) if str(n or '').isdigit() else None
+    try:
+        where = label_seen(repo, branch, n) or _read_label(repo, branch, n)
+    except Exception as e:
+        return f"{UNREAD} of {repo} branch {branch} ({type(e).__name__}: {str(e)[:160]}): no local session is resumed"
+    if where:
+        return f"{where} has the `{_cloud_label()}` label: no local session is resumed"
+    if n is None:
+        base = base_branch(branch)
+        return blocks_wake(repo, base) if base != branch else None
+    w = find(repo, n)
     return w and f"{key(repo, n)} has a cloud worker ({w['thread'] or w['why']}): no local session is resumed"
+
+
+# -- the `cloud` label (tangentswarm #1062) -----------------------------------------------------
+
+UNREAD = 'the cloud label was not read'
+_SEEN = {}  # {(repo, branch or PR number): (time, 'owner/repo#N')} of the labels that were seen
+_LABELLED = """number state labels(first:50){nodes{name}}
+ closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}"""
+_BY_BRANCH = "pullRequests(headRefName:$b,states:OPEN,first:10){nodes{%s}}" % _LABELLED
+LABEL_Q = "query($owner:String!,$name:String!,$b:String!){repository(owner:$owner,name:$name){%s}}" % _BY_BRANCH
+LABEL_N_Q = ("query($owner:String!,$name:String!,$b:String!,$n:Int!){repository(owner:$owner,name:$name){%s "
+             "issueOrPullRequest(number:$n){...on PullRequest{%s}}}}" % (_BY_BRANCH, _LABELLED))
+
+
+def _cloud_label():
+    from . import workeragent
+    return workeragent.CLOUD_LABEL
+
+
+def _gh(argv):
+    from . import tick
+    return (tick.sh(argv, check=True).stdout or '').strip()
+
+
+def label_seen(repo, branch, n=None):
+    """What has the `cloud` label, when it was seen less than LABEL_TTL s ago, or None. No GitHub
+    read, so a held wake that is tried each minute does not read its labels each minute. Only a
+    label that was seen is kept: "no label" is read again right before each resume."""
+    for k in (branch, n and int(n)):
+        at, where = _SEEN.get((repo, k)) or (0, None)
+        if where and 0 <= time.time() - at < LABEL_TTL:
+            return where
+    return None
+
+
+def _read_label(repo, branch, n=None):
+    """The open PR of the branch (or PR n: a parked -vN copy has another branch), or the issue it
+    closes, that has the `cloud` label now: 'owner/repo#N', or None. Raises when it was not read."""
+    from . import ghretry, workeragent
+    owner, name = repo.split('/', 1)
+    argv = ['gh', 'api', 'graphql', '-f', f'query={LABEL_N_Q if n else LABEL_Q}', '-f', f'owner={owner}',
+            '-f', f'name={name}', '-f', f'b={branch}'] + (['-F', f'n={n}'] if n else [])
+    d = json.loads(ghretry.retry(lambda: _gh(argv), backoff=()))
+    r = (d.get('data') or {}).get('repository')
+    if d.get('errors') or not isinstance(r, dict) or not isinstance(r.get('pullRequests'), dict):
+        raise RuntimeError(f"no PR labels in the answer: {str(d.get('errors'))[:160]}")
+    for p in [*(r['pullRequests'].get('nodes') or []), r.get('issueOrPullRequest') or {}]:
+        if p.get('state') != 'OPEN':
+            continue
+        for x in [p, *((p.get('closingIssuesReferences') or {}).get('nodes') or [])]:
+            if workeragent.is_cloud((x.get('labels') or {}).get('nodes')):
+                where = key((x.get('repository') or {}).get('nameWithOwner') or repo, x['number'])
+                for k in (branch, int(p['number'])):  # the next caller may know only one of them
+                    _SEEN[(repo, k)] = (time.time(), where)
+                return where
+    return None
 
 
 def release_for_local(repo, n):
@@ -559,9 +641,9 @@ class Host:
 
 
 def pull(host, repo, n):
-    """{state, draft, head, updated} of PR repo#n now."""
+    """{state, draft, head, updated, branch, repo} of PR repo#n now."""
     d = json.loads(host.sh(['gh', 'api', f'repos/{repo}/pulls/{int(n)}', '--jq',
-                            '{state,draft,head:.head.sha,updated:.updated_at}']))
+                            '{state,draft,head:.head.sha,updated:.updated_at,branch:.head.ref,repo:.base.repo.full_name}']))
     if len(d.get('head') or '') != 40:
         raise RuntimeError(f"no head read for {repo}#{n}")
     return d
@@ -723,6 +805,66 @@ def _post_thread(host, k):
     return _update(k, posted=True)
 
 
+# -- adopt: a cloud run that was started by hand (tangentswarm #1062) ----------------------------
+
+ADOPTS = ('codex', 'claude', 'gemini')
+
+
+def thread_id(agent, text):
+    """The thread or session id in text (an id; for claude also the URL of the session)."""
+    t = (text or '').strip()
+    m = SESSION_RE.search(t) if agent == 'claude' else re.fullmatch(r'[A-Za-z0-9][\w.:-]*', t)
+    if not m:
+        raise ValueError(f"{t!r} is not a {agent} {'session' if agent == 'claude' else 'thread'} id")
+    return m.group(1) if agent == 'claude' else t
+
+
+def adopt(repo, pr, agent, thread, host=None):
+    """Register the cloud run `thread` of PR repo#pr as its worker, as if start() had made it.
+    Returns the record. The same run again changes nothing ('already'). Another worker of the PR
+    that still takes follow-ups is never replaced: it is dropped by hand first."""
+    if agent not in ADOPTS:
+        raise ValueError(f"no cloud worker of {agent} can be adopted")
+    thread = thread_id(agent, thread)
+    host = host or Host()
+    k = key(repo, pr)
+    with _lock(k):
+        now = pull(host, repo, pr)
+        if now['state'] != 'open' or not now.get('branch'):
+            raise RuntimeError(f"{k} is not an open PR: no cloud worker is adopted")
+        if now.get('repo', repo) != repo:  # GitHub ignores the case of a name; the keys of the relays do not
+            raise RuntimeError(f"the repo of {k} is named {now['repo']}: use that name")
+        old = record(repo, pr) or {}
+        same = (old.get('agent'), old.get('thread')) == (agent, thread)
+        if old.get('hand') and same and old['status'] in TAKES:
+            # send() made this record for one text (#1054): it stays from now on, with its text and its run
+            # A turn that runs or is being handed on can have pushed already: no head to compare with.
+            r = _update(k, hand=None, adopted=True, branch=now['branch'], seen_at=host.now(),
+                        start_head=now['head'] if old['status'] == FINISHED else None,
+                        status=RUNNING if old['status'] == FINISHED else old['status'], tries=None, retry_at=None)
+            _event('adopted', r)
+            return r
+        if old.get('status') in TAKES and not (old.get('hand') and old['status'] == FINISHED):
+            if same:
+                return dict(old, already=True)
+            raise RuntimeError(f"{k} has a {old['agent']} cloud worker already ({old.get('thread') or 'no id yet'}, "
+                               f"{old['status']}): look at it, then run `swarm-cloud-workers drop {k}`")
+        # posted: the person who started the run tells it, so no "started" comment goes out
+        r = dict(repo=repo, pr=int(pr), branch=now['branch'], issue=None, agent=agent, env=None, thread=thread,
+                 status=RUNNING, at=host.now(), seen_at=host.now(), start_head=now['head'], adopted=True, posted=True)
+        if old.get('pending'):
+            r['pending'] = old['pending']
+        _rw(lambda d: d.__setitem__(k, r))
+        _clean(old.get('base'))
+        _event('adopted', r)
+        return r
+
+
+def _no_stream(r):
+    """True for a worker whose state is read from its PR: no run of it writes a log on this host."""
+    return r['agent'] != 'codex' or bool(r.get('adopted') and not r.get('base'))
+
+
 # -- a follow-up -------------------------------------------------------------------------------
 
 def tell(repo, n, text, host=None, adopt=None):
@@ -769,7 +911,7 @@ def _flush(host, k):
     if not q:
         return f"{k}: nothing to send"
     if r['agent'] == 'codex':
-        if r['status'] not in (FINISHED,):
+        if r['status'] != FINISHED and not _no_stream(r):  # the CLI refuses a turn beside an active one (_lost)
             return f"{k}: queued; its codex cloud run gets it when the turn ends"
         return _resume(host, k, '\n\n'.join(q), pending=q)
     for t in q:
@@ -777,7 +919,10 @@ def _flush(host, k):
             gone = _closed(host, k, r)
             if gone:
                 return gone
-            _claude_call(host, r['repo'], claude_argv(None, session=r['thread']), t)
+            if r['agent'] == 'gemini':
+                _ask_owner(host, r, t)
+            else:
+                _claude_call(host, r['repo'], claude_argv(None, session=r['thread']), t)
         except Exception as e:
             return _unsent(host, k, r, e)
 
@@ -786,6 +931,8 @@ def _flush(host, k):
             d[k].update(status=RUNNING, seen_at=host.now())
         _rw(sent)
     _event('told', r, note=q[-1])
+    if r['agent'] == 'gemini':
+        return f"{k}: the owner bot was asked to send the follow-up to its gemini cloud session {r['thread']}"
     return f"{k}: follow-up sent to its claude cloud session {r['thread']}"
 
 
@@ -807,6 +954,15 @@ def _give_up(k, r, tries, why):
     drop(r['repo'], r['pr'])
     _event('gave-up', r, error=why[:300])
     return f"{k}: not sent to its {r['agent']} cloud thread {r['thread']} after {tries} tries ({why[:200]}): logged only"
+
+
+def _ask_owner(host, r, text):
+    """No command sends a text to a gemini session: the owner bot gets it, once per text and head."""
+    import hashlib
+    host.tell_owner(r['repo'], r['pr'], pull(host, r['repo'], r['pr'])['head'],
+                    f"relay:{hashlib.sha256(text.encode()).hexdigest()[:16]}",
+                    f"the gemini cloud worker of {key(r['repo'], r['pr'])} (session {r['thread']}) has a follow-up, and the "
+                    f"swarm cannot send it. Send it by hand: {text}")
 
 
 def _resume(host, k, text, pending=()):
@@ -841,7 +997,7 @@ def poll(host=None, out=None):
         if r.get('status') not in TAKES:
             continue
         try:
-            note = (_poll_codex if r['agent'] == 'codex' else _poll_claude)(host, k)
+            note = (_poll_pr if _no_stream(r) else _poll_codex)(host, k)
         except Exception as e:
             note = f"{k}: the poll failed: {type(e).__name__}: {str(e)[:200]}"
         if note:
@@ -859,6 +1015,7 @@ def _poll_hand(host, k, r):
 
 
 def _poll_codex(host, k):
+    from .cursor_workers import question_of
     with _lock(k):
         r = records().get(k)
         if not r or r['status'] not in TAKES:
@@ -879,6 +1036,8 @@ def _poll_codex(host, k):
                     "from where you stopped. When it is done already, end your run again with the same final "
                     f"message. This was the last text to you:\n\n{r.get('sent') or ''}")
             return _resume(host, k, '\n\n'.join([text, *q]), pending=q)
+        if _no_stream(r):  # adopted again since the caller looked: the next pass reads its PR
+            return None
         if not r.get('base'):  # a start that died between the claim and the launch
             drop(r['repo'], r['pr'])
             return f"{k}: its start died before the launch: the record is dropped"
@@ -896,10 +1055,17 @@ def _poll_codex(host, k):
     try:
         note, state = _finish(host, r, run['message'])
     except Exception as e:
-        return _not_handed(host, k, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
+        return _not_handed(host, k, r, run['message'], f"{type(e).__name__}: {str(e)[:300]}")
     with _lock(k):
-        if state == 'gone' or (r.get('hand') and not (records().get(k) or {}).get('pending')):
+        cur = _still_handing(k, r)
+        if not cur:
+            return f"{note}; its record changed meanwhile and is left as it is"
+        if state == 'gone' or (cur.get('hand') and not cur.get('pending')):
             drop(r['repo'], r['pr'])
+        elif r.get('hand') and not cur.get('hand') and not cur.get('pending') and not question_of(run['message']):
+            # adopted meanwhile (#1062): _finish left the PR to a person, so the next poll hands on this same end
+            _update(k, status=RUNNING, handing_at=None)
+            return f"{note}; it was adopted meanwhile: the next poll hands on the PR"
         else:
             _update(k, status=FINISHED, handing_at=None, hands=None, hand_at=None, tries=None, checked=now,
                     last=note[:300])
@@ -908,14 +1074,23 @@ def _poll_codex(host, k):
     return note
 
 
-def _not_handed(host, k, message, why):
+def _still_handing(k, r):
+    """The record of k as it is now, when it is still at the handoff that r started, else None. The handoff
+    runs outside the lock: the worker can be dropped, adopted or started again meanwhile, and only
+    what is in the file now says what to do with it."""
+    cur = records().get(k) or {}
+    same = all(cur.get(f) == r.get(f) for f in ('status', 'handing_at', 'unit', 'thread'))
+    return cur if cur and same else None
+
+
+def _not_handed(host, k, was, message, why):
     """The end of a turn was not handed on. It is tried again, each time after a longer wait: the run
     stays RUNNING and the same log is read again. After MAX_TRIES the owner bot is told, and only
     then is the worker idle. A follow-up that waits goes first when the turn asked nothing: the end
     of the next turn is reported in place of this one."""
     from .cursor_workers import question_of
     with _lock(k):
-        r = records().get(k)
+        r = _still_handing(k, was)
         if not r:
             return None
         hands = int(r.get('hands') or 0) + 1
@@ -991,10 +1166,11 @@ def _prune(host, k, r, every=6 * 3600):
     return None
 
 
-def _poll_claude(host, k):
+def _poll_pr(host, k):
+    """One pass over a worker with no stream (_no_stream): what its PR says."""
     with _lock(k):
         r = records().get(k)
-        if not r or r['status'] not in TAKES:
+        if not r or r['status'] not in TAKES or not _no_stream(r):
             return None
         now = host.now()
         if r.get('hand'):
@@ -1006,8 +1182,9 @@ def _poll_claude(host, k):
             return None
         _post_thread(host, k)
         sent = _flush(host, k) if r.get('pending') else None
-        if not records().get(k):
-            return sent  # the PR is closed
+        r = records().get(k)
+        if not r or not _no_stream(r):
+            return sent  # the PR is closed, or the follow-up gave a codex thread its stream
         if now - float(r.get('checked') or 0) < CLAUDE_EVERY:
             return sent
         pr = pull(host, r['repo'], r['pr'])
@@ -1024,10 +1201,10 @@ def _poll_claude(host, k):
             _update(k, status=FINISHED)
         elif r['status'] in (RUNNING, FINISHED) and now - float(r.get('seen_at') or r['at']) > QUIET:
             host.tell_owner(r['repo'], r['pr'], pr['head'], f"quiet:{r['thread']}",
-                            f"the claude cloud worker of {k} (session {r['thread']}) changed nothing on its draft PR "
+                            f"the {r['agent']} cloud worker of {k} (session {r['thread']}) changed nothing on its draft PR "
                             f"for {QUIET // 3600} h. Look at the session.")
             _update(k, status=QUIET_S)
-            note = f"{k}: its claude cloud session is quiet: the owner bot was told"
+            note = f"{k}: its {r['agent']} cloud session is quiet: the owner bot was told"
         elif r['status'] == FINISHED or (r['status'] == QUIET_S and r.get('seen_at') == now):
             _update(k, status=RUNNING)  # a draft again (rework), or it moved again
         return note
@@ -1088,9 +1265,11 @@ def tell_waiting(repo, n, agent, cloud, why, sh=None):
 
 def main(argv=None, out=print):
     ap = argparse.ArgumentParser(prog='swarm-cloud-workers', description='Codex cloud and Claude cloud workers.')
-    ap.add_argument('cmd', nargs='?', default='list', choices=('list', 'poll', 'tell', 'drop'))
+    ap.add_argument('cmd', nargs='?', default='list', choices=('list', 'poll', 'tell', 'drop', 'adopt'))
     ap.add_argument('pr', nargs='?', help='owner/repo#PR')
     ap.add_argument('text', nargs='*')
+    ap.add_argument('--agent', choices=ADOPTS, help='adopt: the vendor of the run')
+    ap.add_argument('--thread', help='adopt: the thread or session id of the run')
     a = ap.parse_args(argv)
     if a.cmd == 'poll':
         poll(out=out)
@@ -1108,6 +1287,18 @@ def main(argv=None, out=print):
     if a.cmd == 'drop':
         with _lock(a.pr):  # never while a poll or a relay works on it
             out(f"{a.pr}: " + ('dropped' if drop(m[1], m[2]) else 'no cloud worker'))
+        return 0
+    if a.cmd == 'adopt':
+        if not a.agent or not a.thread:
+            print('swarm-cloud-workers: adopt needs --agent and --thread', file=sys.stderr)
+            return 2
+        try:
+            r = adopt(m[1], m[2], a.agent, a.thread)
+        except Exception as e:
+            print(f"swarm-cloud-workers: not adopted: {e}", file=sys.stderr)
+            return 1
+        out(f"{key(m[1], m[2])}: " + ('registered already' if r.get('already') else 'adopted')
+            + f": {r['agent']} {r['thread']} on {r['branch']} ({r['status']})")
         return 0
     ok, note = tell(m[1], m[2], ' '.join(a.text))
     out(note)

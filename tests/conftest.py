@@ -93,6 +93,15 @@ def codex_reads(monkeypatch):
 
 
 @pytest.fixture
+def cloud_bins(tmp_path, monkeypatch):
+    """The vendor CLIs of cloudworkers as fixed paths, and its state in tmp_path. Shared by test_cloudworkers and
+    test_cloud_takeover, which turn it on with pytestmark = pytest.mark.usefixtures('cloud_bins')."""
+    from tangentswarm import alerts, cloudworkers
+    monkeypatch.setattr(cloudworkers, 'binary', lambda agent: '/bin/' + agent)
+    monkeypatch.setattr(alerts, 'STATE', tmp_path / 'watch' / 'state.json')
+
+
+@pytest.fixture
 def brief_path(tmp_path):
     """tangentswarm #818: brief_line takes only an existing brief file. A real one, for tests
     that only need a valid brief path."""
@@ -170,6 +179,9 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import cloudworkers
     monkeypatch.setattr(cloudworkers, 'default_gql', lambda: None)
     monkeypatch.setattr(cloudworkers, '_looked', {})
+    # tangentswarm #1062: the read of the `cloud` label never runs gh in a test; by default no PR has it
+    monkeypatch.setattr(cloudworkers, '_gh', lambda argv: '{"data": {"repository": {"pullRequests": {"nodes": []}}}}')
+    monkeypatch.setattr(cloudworkers, '_SEEN', {})
     # tangentswarm #517: the open-PR read never runs gh in a test; by default no open PR covers an
     # issue. A test that needs open PRs sets covered._gh (or passes sh) itself.
     from tangentswarm import covered

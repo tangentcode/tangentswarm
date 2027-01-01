@@ -1256,6 +1256,15 @@ and a person, and it refuses `-p`.
 - A Claude start with no answer (`UNSURE`) or a quiet session (`QUIET`) may still run. No local worker
   starts or resumes on its branch until a person looks at it and runs `swarm-cloud-workers drop`.
 - The PR is read right before each start and each follow-up. A closed PR gets neither.
+- No parked local session is resumed when its PR has a cloud worker, or when the PR or an issue it closes has
+  the `cloud` label (#1062). So the label alone protects a run that was started by hand. This holds for each
+  wake, retry and relay, for `swarm-revive` and for `swarm-resume`. The labels are read right before the
+  resume. A label that was seen is not read again for `SWARM_CLOUD_LABEL_TTL` s (600). When the labels
+  cannot be read, nothing is resumed, and a later try reads them again.
+- `swarm-cloud-workers adopt` registers a run that was started by hand, as if the swarm had launched it. Then
+  the relays go to its thread, also the ones that were kept before. The same command again changes nothing. A
+  PR that has another live worker is refused: drop that one first. No command can send to a Gemini
+  session, so its relays go to the owner bot, who sends them by hand.
 - The sanity check, the idle sweep and the parking code count a cloud run as a live worker. The sanity
   check also skips `no-live-claude` for each PR that has the `cloud` label or closes an issue with it,
   so a cloud run that the swarm did not start is no false finding (#1046).
@@ -1265,6 +1274,7 @@ and a person, and it refuses `-p`.
 swarm-cloud-workers                      # the cloud workers and their state
 swarm-cloud-workers tell OWNER/REPO#PR "text"
 swarm-cloud-workers drop OWNER/REPO#PR   # forget one; its cloud run is not stopped
+swarm-cloud-workers adopt OWNER/REPO#PR --agent codex --thread ID   # register a run that was started by hand
 ```
 
 ### Worker agents: agent:muse, agent:gemini, agent:claude, agent:codex (tangentswarm #231)

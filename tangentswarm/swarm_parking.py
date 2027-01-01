@@ -1037,6 +1037,14 @@ def resume_main(argv=None, host=None, log=print):
                         "(--force to launch anyway)")
                     return 3
                 log(f"--force: launching with {room // MB} MB headroom")
+            from . import cloudworkers, parking  # tangentswarm #1062: never a local session beside a cloud run
+            repo = parking._repo_of(wt)
+            # the number: a parked -vN copy is on another branch than its PR
+            pr = (entry or {}).get('pr') or resume_resolve.split_repo_key(a.target.lstrip('#'))[1] \
+                or pr_of_worktree(host, window, wt, branch)
+            why = cloudworkers.blocks_wake(repo, branch, pr) if repo else None
+            if why:
+                raise Refused(f"{window}: {why}")
             # tangentswarm #498: a worktree with no saved Claude session gets a fresh Claude.
             # "claude --continue" exits there at once ("No conversation found to continue").
             argv_, unit = scoped_command(window, resume=has_session(wt))
