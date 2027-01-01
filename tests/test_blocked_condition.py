@@ -1,6 +1,8 @@
 """tangentswarm #1048: the sanity rule blocked-no-link accepts an issue that is held on a condition
 outside GitHub, when its `Blocked by:` comment names that condition. Every GitHub call is a fake: no
 network."""
+import re
+
 import pytest
 
 from tangentswarm import blocked as B, gqlmeter
@@ -99,3 +101,67 @@ def test_the_hold_stays_when_the_sweep_checks_it():
     h = world(TRIAGE)
     assert B.check(PTW, 5, gql=h.gql, sh=h.sh)['state'] == 'held'
     assert h.calls == [] and h.items[(PTW, 5)]['labels'] == ['blocked']
+
+
+# -- Codex on PR #1051: one page of the history is not the whole history ---------------------------
+
+def paged(h, reads):
+    """h.gql with the real paging of CONDITION_Q and UNLABELED_Q: the page size is the query's own."""
+    def gql(q, **v):
+        d = h.gql(q, **v)
+        field = {B.CONDITION_Q: 'comments', B.UNLABELED_Q: 'timelineItems'}.get(q)
+        if field:
+            node = d['repository']['issueOrPullRequest']
+            nodes = node[field]['nodes']
+            end = int(v.get('before') or len(nodes))
+            start = max(0, end - page_size(q))
+            reads.append(field)
+            node[field] = {'nodes': nodes[start:end],
+                           'pageInfo': {'hasPreviousPage': start > 0, 'startCursor': str(start)}}
+        return d
+    return gql
+
+
+def page_size(q):
+    return int(re.search(r'last:(\d+)', q).group(1))
+
+
+def talk(h, count):
+    for _ in range(count):
+        h.comment(PTW, 5, 'A comment with no hold line.')
+    for i, c in enumerate(h.items[(PTW, 5)]['comments']):
+        c['createdAt'] = f'{i:06}'  # sorts as the real time stamps do
+    return h
+
+
+@pytest.mark.parametrize('comments, want', [((TRIAGE,), []), ((TRIAGE, LIFT), FINDING), ((TRIAGE, REF), FINDING),
+                                            ((REF, TRIAGE), []), ((), FINDING)])
+def test_the_hold_comment_is_found_behind_full_pages_of_comments(comments, want):
+    reads = []
+    h = talk(world(*comments), 2 * page_size(B.CONDITION_Q))
+    assert found(h, gql=paged(h, reads)) == want
+    assert reads.count('comments') == (3 if comments else 2)
+
+
+# the neighbor: the removal of `blocked` is behind a full page of removals of other labels
+@pytest.mark.parametrize('first, want', [('blocked', FINDING), ('bug', [])])
+def test_the_label_removal_is_found_behind_full_pages_of_other_removals(first, want):
+    h = talk(world(TRIAGE), 0)
+    h.items[(PTW, 5)]['unlabeled'] = [(first, '000001')] + [('bug', '000002')] * page_size(B.UNLABELED_Q)
+    assert found(h, gql=paged(h, [])) == want
+
+
+def test_no_page_is_read_that_is_not_needed():
+    reads = []
+    h = talk(world(*['old'] * page_size(B.CONDITION_Q), TRIAGE), 0)
+    h.items[(PTW, 5)]['unlabeled'] = [('blocked', '000000')] * (page_size(B.UNLABELED_Q) + 1)
+    assert found(h, gql=paged(h, reads)) == [] and reads == ['comments', 'timelineItems']
+
+
+# class 3: a history that is not read to its end is unknown, not a finding
+def test_a_history_with_too_many_pages_is_not_a_finding(monkeypatch):
+    h = talk(world(), page_size(B.CONDITION_Q) + 1)
+    monkeypatch.setattr(B, 'HISTORY_PAGES', 1)
+    assert found(h, gql=paged(h, [])) == []
+    monkeypatch.setattr(B, 'HISTORY_PAGES', 2)
+    assert found(h, gql=paged(h, [])) == FINDING

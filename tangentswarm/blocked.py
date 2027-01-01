@@ -145,10 +145,14 @@ LABELED_Q = """query($search:String!,$after:String){search(query:$search,type:IS
  ...on PullRequest{number repository{nameWithOwner}
   closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}}}}}"""
 
-# tangentswarm #1048: the comments of a `blocked` issue with no open link, and when labels came off it
-CONDITION_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
- issueOrPullRequest(number:$n){__typename ...on Issue{comments(last:100){nodes{body createdAt}}
-  timelineItems(last:50,itemTypes:[UNLABELED_EVENT]){nodes{...on UnlabeledEvent{createdAt label{name}}}}}}}}"""
+# tangentswarm #1048: the comments of a `blocked` issue with no open link, and when labels came off it.
+# history() reads each one from the newest page back.
+_HISTORY_Q = """query($owner:String!,$name:String!,$n:Int!,$before:String){repository(owner:$owner,name:$name){
+ issueOrPullRequest(number:$n){__typename ...on Issue{%s{pageInfo{hasPreviousPage startCursor} nodes{%s}}}}}}"""
+CONDITION_Q = _HISTORY_Q % ('comments(last:100,before:$before)', 'body createdAt')
+UNLABELED_Q = _HISTORY_Q % ('timelineItems(last:100,before:$before,itemTypes:[UNLABELED_EVENT])',
+                            '...on UnlabeledEvent{createdAt label{name}}')
+HISTORY_PAGES = 20  # a longer history is not read to its end: it raises
 
 RULE_PR = 'blocked-pr-issue'  # sanity rule ids (tangentswarm #590)
 RULE_ISSUE = 'blocked-no-link'
@@ -204,31 +208,46 @@ def condition_in(body):
     return '; '.join(said)
 
 
-def held_on_condition(node):
-    """tangentswarm #1048: the condition that holds the issue node (a CONDITION_Q read), or ''. Only
-    the latest comment with a `Blocked by:` line counts, and not when the hold it made is over: a lift
-    comment came after it, or the label came off after it (a new label needs a new comment)."""
-    said, at = '', ''
-    for c in _comments(node):
-        body = c.get('body') or ''
-        if LIFT_MARK in body:
-            said = ''
-        elif BLOCKED_BY_LINE_RE.search(body):
-            said, at = condition_in(body), c.get('createdAt') or ''
-    for e in ((node or {}).get('timelineItems') or {}).get('nodes') or []:
-        if is_blocked([((e or {}).get('label') or {}).get('name')]) and (e.get('createdAt') or '') > at:
-            return ''
-    return said
+def history(gql, query, field, repo, n):
+    """The nodes of a CONDITION_Q or UNLABELED_Q read of repo#n, newest first, page by page: the next
+    page is read only when the caller needs it. An item that is not there, or more than HISTORY_PAGES
+    pages, raises: a part of the history must never read as all of it (Codex on PR #1051)."""
+    owner, name = repo.split('/')
+    before = None
+    for _ in range(HISTORY_PAGES):
+        d = gql(query, owner=owner, name=name, n=int(n), **({'before': before} if before else {}))
+        node = ((d or {}).get('repository') or {}).get('issueOrPullRequest')
+        if not node:
+            raise HoldError(f"{repo}#{n} could not be read")
+        page = node.get(field) or {}
+        yield from (x for x in reversed(page.get('nodes') or []) if x)
+        info = page.get('pageInfo') or {}
+        before = info.get('startCursor') if info.get('hasPreviousPage') else None
+        if not before:
+            return
+    raise RuntimeError(f"{repo}#{n} has more than {HISTORY_PAGES} pages of {field}: not all are read")
 
 
 def read_condition(gql, repo, n):
-    """held_on_condition() of the issue repo#n, read now. An issue that is not there raises."""
-    owner, name = repo.split('/')
-    d = gql(CONDITION_Q, owner=owner, name=name, n=int(n))
-    node = ((d or {}).get('repository') or {}).get('issueOrPullRequest')
-    if not node:
-        raise HoldError(f"{repo}#{n} could not be read")
-    return held_on_condition(node)
+    """tangentswarm #1048: the condition that holds the issue repo#n, read now, or ''. Only the latest
+    comment with a `Blocked by:` line counts, and not when the hold it made is over: a lift comment came
+    after it, or the label came off after it (a new label needs a new comment)."""
+    said, at = '', ''
+    for c in history(gql, CONDITION_Q, 'comments', repo, n):
+        body = c.get('body') or ''
+        if LIFT_MARK in body:
+            return ''
+        if BLOCKED_BY_LINE_RE.search(body):
+            said, at = condition_in(body), c.get('createdAt') or ''
+            break
+    if not said:
+        return ''
+    for e in history(gql, UNLABELED_Q, 'timelineItems', repo, n):
+        if (e.get('createdAt') or '') <= at:
+            break
+        if is_blocked([(e.get('label') or {}).get('name')]):
+            return ''
+    return said
 
 
 def ref(r):
