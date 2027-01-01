@@ -234,13 +234,29 @@ def test_a_card_with_no_status_keeps_the_none_column_through_the_snapshot():
 def test_the_sanity_check_sees_a_card_with_no_status_as_such_from_the_snapshot():
     nodes = [statusless(40), node(41, RD)]
     want = [dict(board=B6.number, kind='pr', repo=p['repo'], n=p['number'], col=col, draft=bool(p['draft']),
-                 branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None)
+                 branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None,
+                 route_labels=set(p.get('review_labels') or ()))
             for col, rows in boards.open_prs(Gql(nodes), B6).items() for p in rows]
     first = sanity.cards_from_board(Gql(nodes), B6)
     kept = sanity.cards_from_board(down, B6)
     assert first == want and kept == want
     assert [c['col'] for c in kept if c['n'] == 40] == [None]
 
+
+@pytest.mark.parametrize('where', ['pr', 'issue', 'cross-repo issue', 'none'])
+def test_the_sanity_check_sees_the_cloud_label_from_the_snapshot(where):
+    """tangentswarm #1046: the `cloud` label of a PR, or of an issue it closes in any repo, is in the first
+    answer and in the kept one, so neither pass has a no-live-claude finding for the PR."""
+    cloud = {'nodes': [{'name': 'cloud'}]}
+    it = node(42, board.IN_PROGRESS)
+    it['content'] = dict(it['content'], isDraft=True, labels=cloud if where == 'pr' else {'nodes': []},
+                         closingIssuesReferences={'nodes': [
+                             {'number': 9, 'labels': cloud if 'issue' in where else {'nodes': []},
+                              'repository': {'nameWithOwner': 'tangentcode/methodology' if 'cross' in where else TS}}]})
+    want = [('no-live-claude', 42)] if where == 'none' else []
+    for gql in (Gql([it]), down):  # the board read, then the kept answer with no read
+        found = sanity.check(sanity.cards_from_board(gql, B6), [])
+        assert [(f['rule'], f['n']) for f in found] == want
 
 def test_a_snapshot_file_of_another_form_is_read_again():
     """A kept answer that is not the list of [column, cards] pairs is never used."""
