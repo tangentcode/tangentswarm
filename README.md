@@ -1925,6 +1925,16 @@ The board card shows the label, as it shows every label of the PR.
   comment is posted or edited, so either order works. The 5-minute sweep is the backstop. For a
   PR, the link goes on each issue that it closes. A blocker that is closed gets no link. With no
   such comment nothing is made, and the sanity check reports the item.
+- An issue can wait on a pull request that no native link can name (tangentswarm #1047). Write a
+  comment on the issue with a line that starts with `Blocked by #9` (or `owner/repo#9`, or the URL of
+  the pull request), and add the label. The swarm makes no link from this form, also when the pull
+  request closes an issue. A `Blocked by: owner/repo#9` line works the same way only when that pull
+  request closes no open issue. The sanity check does not report the issue while the pull request is
+  open and not approved. The 5-minute sweep lifts the hold when the pull request is merged, or when
+  a person who can write approves its current head in a GitHub review. Then the issue goes from
+  Blocked to Backlog as after any lift. GitHub does not let an author approve their own pull
+  request: in that case remove the label by hand, and the issue goes to Backlog too. When the pull
+  request is closed without a merge, the text hold stays and the sanity check reports the issue.
 - A blocked item never sits in Backlog (tangentswarm #898). An issue or PR in Backlog with the
   `blocked` label, or with an open native blocker, goes to Blocked. An issue with an open
   blocker and no label gets the label first. For a PR, a hold or an open blocker of the issue it

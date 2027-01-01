@@ -67,6 +67,13 @@ tangentswarm #1039: a label that a bot or person adds by hand gets its native li
 the label event and on the comment event, and each sweep runs it as the backstop. With no such
 comment nothing is made: the sanity check reports the item (blocked-no-link).
 
+tangentswarm #1047: an issue can wait on a pull request that no native link can name (pr_holds). Its
+comment has a line that starts with "Blocked by #9" (also owner/repo#9, or the URL), and #9 is a PR;
+or a `Blocked by:` line names a PR that closes no open issue. No link is made from it. The sanity
+check leaves the issue alone while that PR is open and not approved. check() lifts the hold when the
+PR is merged, or has an approving review of its current head, and the issue goes to Backlog. A PR
+of the text form that is closed without a merge does not end the hold: the sanity check reports it.
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -84,6 +91,14 @@ DESCRIPTION = 'A bot holds the merge on purpose. See the "Blocked by:" comment f
 HOLD_MARK = '<!-- swarm-blocked-label -->'
 LIFT_MARK = '<!-- swarm-blocked-lifted -->'
 BLOCKED_BY_RE = re.compile(r'^[ \t>*_`-]*Blocked by:[ \t]*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b', re.M | re.I)
+# tangentswarm #1047: a hold in plain text, "Blocked by #9, the proposal": the references right after the
+# words, at the start of a line. A bare #N is in the repo of the item.
+_TEXT_REF = (r'(?:https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pull|issues)/\d+'
+             r'|(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+)\b')
+_TEXT_WORDS = r'(?:(?:the|an?|open|draft|issue|PR|pull[ \t]+request)[ \t]+)*'
+TEXT_HOLD_RE = re.compile(r'^[ \t>*_`-]*Blocked by\b[ \t:*_`]*(' + _TEXT_WORDS + _TEXT_REF +
+                          r'(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)' + _TEXT_WORDS + _TEXT_REF + r')*)', re.M | re.I)
+TEXT_REF_RE = re.compile(r'(?:https://github\.com/)?(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?(?:#|/(?:pull|issues)/)(\d+)')
 REF_RE = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$')
 SWEEP_EVERY = 300  # s between the daemon's sweeps
 # s a PR may sit in Blocked with no label before unheld() acts: a bot that makes a hold by hand
@@ -96,7 +111,8 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:100){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
    closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner} %s}}}
-  ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
+  ...on PullRequest{state latestOpinionatedReviews(first:50,writersOnly:true){nodes{state commit{oid}}}
+   author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title state repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
 
 SEARCH_Q = """query($search:String!,$after:String){search(query:$search,type:ISSUE,first:100,after:$after){
@@ -147,6 +163,23 @@ def blockers_in(body):
         ref = (m.group(1), int(m.group(2)))
         if ref not in out:
             out.append(ref)
+    return out
+
+
+def text_blockers(comments, repo):
+    """tangentswarm #1047: [(repo, n)] that the latest plain-text hold ("Blocked by #9") names, [] if
+    none. A later comment with a `Blocked by: owner/repo#N` line replaces it; a reference that only the
+    text of that comment names still counts."""
+    out = []
+    for c in comments or ():
+        body = c.get('body') or ''
+        if LIFT_MARK in body:
+            continue
+        lines = blockers_in(body)
+        found = [(m.group(1) or repo, int(m.group(2)))
+                 for t in TEXT_HOLD_RE.finditer(body) for m in TEXT_REF_RE.finditer(t.group(1))]
+        if found or lines:
+            out = [b for b in dict.fromkeys(found) if b not in lines]
     return out
 
 
@@ -578,6 +611,61 @@ def blocker_states(gql, blockers):
     return out
 
 
+PR_OPEN = 'OPEN PULL REQUEST'  # tangentswarm #1047: the states of pr_holds
+APPROVED = 'APPROVED'
+UNMERGED = 'CLOSED WITHOUT A MERGE'
+ENDED = ('CLOSED', 'MERGED', APPROVED)
+
+
+def approved(pr):
+    """tangentswarm #1047: the PR node (an ITEM_Q read) has an approving review of its current head by a
+    person who can write, and no open request for changes. An approval of an older head does not count."""
+    got = [x for x in ((pr or {}).get('latestOpinionatedReviews') or {}).get('nodes') or [] if x]
+    return (not any(x.get('state') == 'CHANGES_REQUESTED' for x in got)
+            and any(x.get('state') == 'APPROVED' and pr.get('headRefOid')
+                    and (x.get('commit') or {}).get('oid') == pr['headRefOid'] for x in got))
+
+
+def pr_holds(gql, repo, n, item):
+    """tangentswarm #1047: {blocker: state} of the holds of the issue on PRs that no native link can
+    name, read now. {} for a PR item. From the comments of item:
+      - the plain-text hold (text_blockers), when it names a PR. Each issue it names beside the PR
+        counts too. Text that names only issues is no hold: a link can name those;
+      - each PR of the `Blocked by:` lines that closes no other open issue.
+    State: PR_OPEN (it waits), APPROVED, MERGED, UNMERGED (text form only: it does not end the hold),
+    the state of an issue, or None when the read failed."""
+    from . import ghretry, gqlmeter
+    if (item or {}).get('__typename') != 'Issue':
+        return {}
+    me, said = (repo, int(n)), _current(item)[1]
+    text = [b for b in text_blockers(_comments(item), repo) if b != me]
+    out, prs = {}, False
+    for b in said + [b for b in text if b not in said]:
+        try:
+            x = read_item(gql, b[0], b[1])
+        except gqlmeter.RateLimited:
+            raise
+        except Exception as e:
+            if b in text and not (ghretry.not_found(e) or 'Could not resolve to' in str(e)):
+                out[b] = None
+            continue  # a `Blocked by:` line that cannot be read is blocker_states' own None
+        st = (x or {}).get('state')
+        if (x or {}).get('__typename') != 'PullRequest':
+            if b in text and st:
+                out[b] = st
+            continue
+        if b in said and any(i != me for i in _open_closes(x, b[0])):
+            continue  # the link names the issue that it closes
+        prs = prs or b in text
+        if st == 'OPEN':
+            out[b] = APPROVED if approved(x) else PR_OPEN
+        else:
+            out[b] = UNMERGED if st == 'CLOSED' and b in text else st
+    if not prs and None not in out.values():
+        out = {b: st for b, st in out.items() if b not in text}
+    return out
+
+
 def native_states(sh, repo, n, item):
     """tangentswarm #431: {blocker: 'OPEN' | 'CLOSED'} of the native "Blocked by" relationships
     of repo#n and, for a PR, of each issue it closes (the source of truth; the comment lines are
@@ -594,7 +682,9 @@ def native_states(sh, repo, n, item):
 def check(repo, n, gql=None, sh=None, wake=None, dry=False):
     """Lift the hold of repo#n when every blocker is closed or merged: the native "Blocked by"
     relationships of the item and of the issues a PR closes (tangentswarm #431), and the
-    blockers of its latest hold comment (the fallback). Every step reads fresh state first.
+    blockers of its latest hold comment (the fallback). A hold of an issue on a PR that no link can
+    name ends when that PR is approved too (pr_holds, tangentswarm #1047). Every step reads fresh
+    state first.
     Returns {'state', 'why'}: state is lifted, held, no-hold or error."""
     from . import alerts
     with alerts.once_lock(_lock_key(repo, n)):  # the webhook, the daemon and hold(): one at a time
@@ -620,14 +710,21 @@ def _check(repo, n, gql, sh, wake, dry):
     except Exception as e:
         return _res('error', f"{what}: its native blockers could not be read ({type(e).__name__}: "
                              f"{str(e)[:120]}); the next pass tries again")
-    blockers = said + [b for b in native if b not in said]
+    try:
+        # an open native blocker holds it anyway: no more reads then
+        pulls = {} if any(st != 'CLOSED' for st in native.values()) else pr_holds(gql, repo, n, item)
+    except Exception as e:
+        return _res('error', f"{what}: the pull requests it waits on could not be read ({type(e).__name__}: "
+                             f"{str(e)[:120]}); the next pass tries again")
+    blockers = list(dict.fromkeys([*said, *pulls, *native]))
     if not blockers:
         return _res('held', f"{what} has the {LABEL} label but no native blocker and no "
                             "`Blocked by: owner/repo#N` comment: left as is")
     states = blocker_states(gql, said)
+    states.update(pulls)
     states.update({b: st for b, st in native.items() if b not in states})
-    open_ = [ref(b) + (' (not readable)' if states[b] is None else '') for b in blockers
-             if states[b] not in ('CLOSED', 'MERGED')]
+    notes = {None: ' (not readable)', UNMERGED: ' (a pull request closed without a merge)'}
+    open_ = [ref(b) + notes.get(states[b], '') for b in blockers if states[b] not in ENDED]
     if open_:
         why = f"{what} stays held: {', '.join(open_)} not closed"
         # tangentswarm #1039: the backstop of the label and comment events. An issue whose native
@@ -640,8 +737,9 @@ def _check(repo, n, gql, sh, wake, dry):
                 why += (f"; its native link could not be made ({type(e).__name__}: {str(e)[:120]}): "
                         "the next pass tries again")
         return _res('held', why)
+    ended = f"{', '.join(ref(b) for b in blockers)} {'closed or approved' if APPROVED in states.values() else 'closed'}"
     if dry:
-        return _res('lifted', f"would lift the hold of {what}: {', '.join(ref(b) for b in blockers)} closed")
+        return _res('lifted', f"would lift the hold of {what}: {ended}")
     hold_id = _hold_id(at)
     changed = f"{what}: the hold changed during the check; the next pass checks it again"
     # Codex on PR #302: a person or bot may post a new hold (an open blocker) while the blockers
@@ -649,8 +747,10 @@ def _check(repo, n, gql, sh, wake, dry):
     # tangentswarm #431 (Codex on PR #436): the hold is the comment blockers and the native
     # blockers. Each step checks both on a fresh read: a native blocker added at any time
     # before the label removal holds it, also on a retry whose lift comment is already posted.
+    # tangentswarm #1047: and the PRs that no link names: a new text hold, or an approval that is gone.
     def stale(now):
-        return _current(now) != (hold_id, said) or _native_open(sh, repo, n, now)
+        return (_current(now) != (hold_id, said) or _pulls_changed(gql, repo, n, now, pulls)
+                or _native_open(sh, repo, n, now))
 
     tag = _tag(blockers)
     now = _act_item(gql, repo, n)
@@ -688,8 +788,8 @@ def _check(repo, n, gql, sh, wake, dry):
         drop_own_unlabel(repo, n)  # Codex on PR #468: the removal did not take
         return _res('error', f"{what}: the {LABEL} label is still on it; the next pass tries again")
     note = send_wake(key, wake, gql)
-    _log('lift', repo, n, [f"{', '.join(ref(b) for b in blockers)} closed", note])
-    return _res('lifted', f"{what}: hold lifted ({', '.join(ref(b) for b in blockers)} closed); {note}")
+    _log('lift', repo, n, [ended, note])
+    return _res('lifted', f"{what}: hold lifted ({ended}); {note}")
 
 
 def _tag_mark(tag):
@@ -722,6 +822,16 @@ def _native_open(sh, repo, n, item):
         return any(st != 'CLOSED' for st in native_states(sh, repo, n, item).values())
     except Exception:
         return True
+
+
+def _pulls_changed(gql, repo, n, item, pulls):
+    """True when a fresh read of pr_holds names other blockers than pulls, or one that has not ended
+    (or the read failed)."""
+    try:
+        now = pr_holds(gql, repo, n, item)
+    except Exception:
+        return True
+    return set(now) != set(pulls) or any(st not in ENDED for st in now.values())
 
 
 def _current(item):
@@ -1864,7 +1974,8 @@ def label_findings(gql=None, repos=None, open_of=None):
     """tangentswarm #590: the open items whose `blocked` label does not follow the rules, for
     the sanity check: [{'rule', 'repo', 'n', 'text'}], in a fixed order.
       RULE_PR     a PR with the label, but no issue it closes has the label (rule 1);
-      RULE_ISSUE  an issue with the label, but no open native "Blocked by" link (rule 2).
+      RULE_ISSUE  an issue with the label, but no open native "Blocked by" link (rule 2). Not an
+                  issue that waits on an open PR that no link can name (pr_holds, tangentswarm #1047).
     open_of(repo, n) -> the open blockers of an issue (default: blockers.open_blockers, through
     its cache). An issue whose blockers cannot be read is left out of this pass: unknown is not
     a finding. A failed search raises."""
@@ -1894,11 +2005,14 @@ def label_findings(gql=None, repos=None, open_of=None):
             continue
         try:
             got = open_of(repo, n)
+            pulls = {} if got else pr_holds(gql, repo, n, read_item(gql, repo, n))
         except gqlmeter.RateLimited:
             raise
         except Exception:
             continue
-        if not got:
+        if None in pulls.values():
+            continue  # a PR or issue that its comment names was not read: unknown
+        if not got and PR_OPEN not in pulls.values():
             out.append(dict(rule=RULE_ISSUE, repo=repo, n=int(n),
                             text=f"issue {repo}#{n} has the {LABEL} label, but no open \"Blocked by\" link: "
                                  "nothing clears this hold"))
