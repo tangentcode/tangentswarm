@@ -170,6 +170,9 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import cloudworkers
     monkeypatch.setattr(cloudworkers, 'default_gql', lambda: None)
     monkeypatch.setattr(cloudworkers, '_looked', {})
+    # tangentswarm #1062: the read of the `cloud` label never runs gh in a test; by default no PR has it
+    monkeypatch.setattr(cloudworkers, '_gh', lambda argv: '{"data": {"repository": {"pullRequests": {"nodes": []}}}}')
+    monkeypatch.setattr(cloudworkers, '_SEEN', {})
     # tangentswarm #517: the open-PR read never runs gh in a test; by default no open PR covers an
     # issue. A test that needs open PRs sets covered._gh (or passes sh) itself.
     from tangentswarm import covered

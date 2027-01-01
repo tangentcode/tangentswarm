@@ -1357,7 +1357,9 @@ def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, cl
             rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch)
             if rec:
                 ok, note = (wake or parked.wake)(rec['pane'])
-                if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
+                from . import cloudworkers
+                if not ok and (parked.is_held(note) or cloudworkers.UNREAD in note):
+                    # Codex on PR #262: kept, sent on resume (#1062: also when the labels were not read)
                     parked.hold_wake(repo, n, branch, text=text, why=note)
                     return True, (f"{note}; the relay is kept and sent when the session resumes "
                                   "(parking.retry_held)")
@@ -1703,11 +1705,30 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
         ok, note = cursor_workers.tell(n, text, path=path, dry=dry)
         out(note if ok else f"refused: {note}")
         return 0 if ok else 1
+    from . import cloudworkers  # tangentswarm #1062: a cloud worker that was adopted gets it on its thread
+    if cloudworkers.owns(REPO, n):
+        ok, note = (True, f"would send the feedback to the cloud worker of #{n}") if dry else \
+            cloudworkers.tell(REPO, n, text)
+        out(note if ok else f"refused: {note}")
+        return 0 if ok else 1
     sp = sp or parking()
     try:
         host = host or make_host(sp)
         window, wt, branch, entry = resolve(sp, host, n)
         wt = str(wt)
+
+        def cloud():  # tangentswarm #1062: never a local session beside a cloud run
+            """None when a local session can be resumed, else the rc: a cloud thread got the text."""
+            why = cloudworkers.blocks_wake(REPO, branch, n)
+            w = cloudworkers.find(REPO, n) if why else None
+            if why and not (w and w['thread']):
+                raise sp.Refused(f"{window}: {why}")
+            if not w:
+                return None
+            ok, note = (True, f"would send the feedback to the cloud worker of #{n}") if dry else \
+                cloudworkers.send(w, text)
+            out(note if ok else f"refused: {note}")
+            return 0 if ok else 1
         st = load(path)
         claudes = running() if claudes is None else claudes
         mine = [c for c in claudes if c['cwd'] == wt]
@@ -1779,6 +1800,9 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             line = sp.launch_line(argv + (['--resume', sid] if sid else []))
             how = f"session {sid}" if sid else "no saved session: a fresh Claude"
             if dry:
+                rc = cloud()
+                if rc is not None:
+                    return rc
                 out(f"would resume #{n} in {window} ({how}) in "
                     f"{'its idle shell ' + existing['pane'] if existing else 'a new shell window'}: {line}")
                 out(f"would then send: {text[:120]}")
@@ -1800,6 +1824,9 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if room is not None and room < sp.RESUME_MIN_MB * sp.MB:
                 out(f"held: {window} needs {sp.RESUME_MIN_MB} MB under {sp.SLICE} MemoryHigh, have {room // sp.MB} MB")
                 return 3
+            rc = cloud()  # after the holds: a revive that waits for a slot reads nothing
+            if rc is not None:
+                return rc
             pane, reused = sp.shell_for(host, window, wt, existing)
             sp.pretrust(wt, log=out)  # tangentswarm #549: before the launch line
             host.type_line(pane, line)

@@ -714,7 +714,7 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
     relay is judged again (relay_wanted; relay_gate: for tests): a relay whose reason went away
     is dropped, and one that cannot be judged now keeps the record for the next pass. A record
     whose relays were all dropped wakes nothing. Returns (done, left)."""
-    from . import slots
+    from . import cloudworkers, slots
     # tangentswarm #568: the local worker look runs in real use (default wake and send) or when
     # a test passes live_fn; a test that passes its own wake or send has its worker already
     live = live_fn if live_fn is not None else (has_worker if wake_fn is None and tell_fn is None else None)
@@ -727,6 +727,9 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
             if ack(key, path=path, only_if_empty=True):
                 out(f"held wake {key}: its card left In Progress again: dropped")
             continue
+        owned = cloudworkers.owns(repo, n)  # tangentswarm #1062: its relays go to the cloud worker, with no wake
+        if not owned and cloudworkers.label_seen(repo, branch, n):
+            continue  # its `cloud` label was seen a short time ago: no wake, so the PR is not read
         if live is not None and texts and branch and not live(repo, branch):
             # tangentswarm #568: no parked session and no live Claude: nothing is woken or sent, so
             # the PR is not read, except every IDLE_GATE_EVERY s (a merged or closed PR is dropped)
@@ -756,15 +759,18 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
                 out(f"held wake {key}: {len(drop)} kept relay(s) dropped; nothing to send, no wake")
                 continue
             texts = keep
-        parked = find_of_pr(repo=repo, branch=branch)  # #168: a -vN copy too
+        parked = None if owned else find_of_pr(repo=repo, branch=branch)  # #168: a -vN copy too
         if parked:
             ok, note = (wake_fn or wake)(parked['pane'])
             if not ok:
                 if is_held(note):
                     out(f"held wake {key}: still held ({note})")
                     break
-                out(f"held wake {key}: not resumed ({note}); kept")
-                continue
+                # #1062: a cloud thread that a person started and named in a comment takes the relays
+                if not (texts and cloudworkers.UNREAD not in note and cloudworkers.find(repo, n)):
+                    out(f"held wake {key}: not resumed ({note}); kept")
+                    continue
+                parked = None
         sent = []
         for t in texts:
             ok, note = tell_fn(repo, n, branch, t['text'])
@@ -1089,6 +1095,20 @@ def window_pr(window, repo, branch):
         return None
     m = re.fullmatch(re.escape(code or '') + r'-(\d+)-(.+)', window) if code else None
     return int(m.group(1)) if m and m.group(2) == branch.replace('/', '-') else None
+
+
+def worker_pr(pr, repo, window):
+    """The PR number of a worker: the recorded one, else the one of its window <code>-<PR>-..., also on a -vN
+    copy, whose branch is not in the window name (window_pr needs the branch). Else None."""
+    from . import board
+    from .swarm_parking import parse_window_name
+    if str(pr or '').lstrip('#').isdigit():
+        return int(str(pr).lstrip('#'))
+    got = parse_window_name(window)
+    try:
+        return got[1] if got and got[0] == board.window_code(repo) else None
+    except Exception:
+        return None
 
 
 def event_pr(pr, repo, branch, window):
@@ -1584,10 +1604,13 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
     if not resumable(rec):
         return False, f"{pane}: the parked session {rec['session']} cannot be resumed (worktree or transcript gone)"
     from . import cloudworkers, slots
-    why = None
-    if rec.get('repo') and rec.get('branch'):
-        why = cloudworkers.blocks_wake(rec['repo'], rec['branch'], rec.get('pr'))
-    if why:  # tangentswarm #1030: never two workers on one branch
+    repo, branch = rec.get('repo') or _repo_of(rec.get('cwd')), rec.get('branch')
+    pr = worker_pr(rec.get('pr'), repo, rec.get('window'))
+
+    def cloud():  # tangentswarm #1030, #1062: never two workers on one branch
+        return cloudworkers.blocks_wake(repo, branch, pr) if repo and branch else None
+    why = cloud()
+    if why:
         return False, f"{pane}: {why}"
     sp = sp or slots.parking()
     host = host or slots.make_host(sp)
@@ -1604,6 +1627,9 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
         with p6_slot(rec, lock_wait, cap_fn) as held:  # tangentswarm #285: the Project 6 worker cap
             if held:
                 return False, f"{pane}: held: {held}; the session stays parked"
+            why = cloud()  # read again before the launch and a new window: the waits can take minutes
+            if why:
+                return False, f"{pane}: {why}"
             at = pane
             if pane_gone(ops, pane):
                 # tangentswarm #408: the parked pane is gone (tmux gave empty fields for it:
@@ -1707,10 +1733,11 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
         from . import cloudworkers
         why = cloudworkers.blocks_wake(repo, branch, n)
-        if why:  # tangentswarm #1030: the cloud worker gets the relays
+        if why and cloudworkers.UNREAD not in why:  # tangentswarm #1030: the cloud worker gets the relays
             return {'ok': True, 'note': f"nothing to wake: {why}"}
-        ok, note = (wake_fn or wake)(rec['pane'])
-        if not ok and is_held(note):  # Codex on PR #262: kept, and retried when capacity frees
+        ok, note = (False, why) if why else (wake_fn or wake)(rec['pane'])
+        if not ok and (is_held(note) or cloudworkers.UNREAD in note):
+            # Codex on PR #262: kept, and retried when capacity frees (#1062: or when the labels can be read)
             hold_wake(repo, n, branch, why=note)
             return {'ok': True, 'note': f"{note}; the wake is kept and retried (retry_held)"}
         return {'ok': ok, 'note': note} if ok else {'ok': False, 'error': note}
