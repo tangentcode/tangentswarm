@@ -30,7 +30,7 @@ MIN_FOREIGN = int(os.environ.get('SWARM_STACKED_MIN', '10'))
 
 # The GraphQL fields the check reads (an alias: CODEX_FIELDS already reads commits(last:1)).
 FIELDS = ("stackCommits: commits(last:100){totalCount nodes{commit{oid messageHeadline "
-          "parents(first:1){nodes{oid}}}}} changedFiles")
+          "parents(first:1){totalCount nodes{oid}}}}} changedFiles")
 
 # launcher.Launcher.branch: "Start #N"; tslaunch.TSLauncher.start_message: "Start work on <name> #N"
 START_RE = re.compile(r'^Start (?:work on \S+ )?#\d+\s*$')

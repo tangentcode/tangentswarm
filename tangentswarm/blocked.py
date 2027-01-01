@@ -290,6 +290,9 @@ def hold_body(blockers, reason):
 
 def lift_body(blockers, states):
     said = ', '.join(f"{ref(b)} is {states[b].lower()}" for b in blockers)
+    if DROPPED in states.values():
+        said += (' (dropped: that PR is built on this one and waits for it, so this hold made a wait cycle, '
+                 'tangentswarm #1068)')
     return (f"{LIFT_MARK}{_tag_mark(_tag(blockers))}\nHold lifted: {said}. The `{LABEL}` label is removed, and the card goes back into "
             "the normal flow: an issue in Blocked goes to Backlog and an issue in Backlog stays there for the "
             "pull (an issue that an open PR already closes goes to Active); a PR in Blocked goes to In Progress; a PR in a merge column gets the board owner bot's "
@@ -813,7 +816,8 @@ PR_OPEN = 'OPEN PULL REQUEST'  # tangentswarm #1047: the states of said_states
 APPROVED = 'APPROVED'
 UNMERGED = 'CLOSED WITHOUT A MERGE'
 MISSING = 'NOT THERE'
-ENDED = ('CLOSED', 'MERGED', APPROVED)
+DROPPED = 'DROPPED'  # tangentswarm #1068: a hold of a PR on the PR stacked on it, in a wait cycle (waitcycle)
+ENDED = ('CLOSED', 'MERGED', APPROVED, DROPPED)
 
 
 def approved(pr):
@@ -828,6 +832,13 @@ def _approvals(pr):
     return [x for x in ((pr or {}).get('latestOpinionatedReviews') or {}).get('nodes') or []
             if x and x.get('state') == 'APPROVED' and pr.get('headRefOid')
             and (x.get('commit') or {}).get('oid') == pr['headRefOid']]
+
+
+def _with_drops(repo, n, states):
+    """The {blocker: state} of a hold that repo#n carries, with the holds that waitcycle dropped as DROPPED."""
+    from . import waitcycle
+    gone = waitcycle.drops()
+    return {b: DROPPED if ((repo, int(n)), b) in gone and st not in ENDED else st for b, st in states.items()}
 
 
 def said_states(gql, repo, n, item, offs=None):
@@ -857,7 +868,7 @@ def said_states(gql, repo, n, item, offs=None):
             out[b] = UNMERGED
         elif st == 'OPEN' and (b not in lines or not any(i != (repo, int(n)) for i in _open_closes(x, b[0]))):
             out[b] = APPROVED if approved(x) else PR_OPEN
-    return out
+    return _with_drops(repo, n, out)
 
 
 def native_states(sh, repo, n, item):
@@ -867,8 +878,8 @@ def native_states(sh, repo, n, item):
     from . import blockers as N
     out = {}
     for r in [(repo, int(n))] + (_closes(item, repo) if (item or {}).get('__typename') == 'PullRequest' else []):
-        for b, st in N.fetch_states(r[0], r[1], sh=sh).items():
-            if b != (repo, int(n)) and b not in out:
+        for b, st in _with_drops(r[0], r[1], N.fetch_states(r[0], r[1], sh=sh)).items():
+            if b != (repo, int(n)) and (b not in out or out[b] in ENDED):
                 out[b] = st
     return out
 
@@ -902,7 +913,8 @@ def all_blockers(gql, sh, repo, n, item, offs=None):
     native = native_states(sh, repo, n, item)
     hold = _hold_now(item, repo, offs)
     issue = item.get('__typename') == 'Issue'
-    states = said_states(gql, repo, n, item, offs) if issue else blocker_states(gql, hold.names)
+    states = said_states(gql, repo, n, item, offs) if issue else \
+        _with_drops(repo, n, blocker_states(gql, hold.names))
     unread, named = list(hold.unread), list(hold.names)
     off = max(label_changes(item)[1] if offs is None else offs, default='')
 
@@ -1007,7 +1019,7 @@ def _check(repo, n, gql, sh, wake, dry):
     # comment of this hold names a blocker. So it waits for something else, for example an order that is
     # written only in words. The old, closed links must not lift it.
     try:
-        old = bool(ons) and not found.now and not _ended_since(gql, blockers, ons[-1])
+        old = bool(ons) and not found.now and DROPPED not in states.values() and not _ended_since(gql, blockers, ons[-1])
     except Exception as e:
         return _res('error', f"{what}: its blockers could not be read ({type(e).__name__}: {str(e)[:120]}); "
                              "the next pass tries again")
@@ -1018,7 +1030,8 @@ def _check(repo, n, gql, sh, wake, dry):
         if not dry:
             _log_held(repo, n, ['a blocker that no link or `Blocked by:` comment names'])
         return _res('held', why)
-    ended = f"{', '.join(ref(b) for b in blockers)} {'closed or approved' if APPROVED in states.values() else 'closed'}"
+    ended = f"{', '.join(ref(b) for b in blockers)} {'closed or approved' if APPROVED in states.values() else 'closed'}" \
+        + (' (or the hold was dropped: a wait cycle)' if DROPPED in states.values() else '')
     if dry:
         return _res('lifted', f"would lift the hold of {what}: {ended}")
     hold_id = _hold_id(at)
@@ -1239,7 +1252,46 @@ UNLABEL_KEY = 'blocked-unlabel:'  # the wake keys of a label that a person remov
 NO_WAKE_COLS = ('In Progress', 'Needs Input')  # a PR here is still a worker's: no merge wake
 
 
-def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, resume=None, sh=None):
+def _reviewed(gql, repo, n):
+    """The head of the PR repo#n when Codex is clean on it and GitHub sees no conflict, else ''."""
+    from . import advance
+    d = advance.codex_details(gql, n, repo)
+    return (d.get('headRefOid') or '') if d.get('mergeable') != 'CONFLICTING' and advance.codex_clean(d) else ''
+
+
+def _freed_step(gql, sh, repo, n, card, move, ready):
+    """tangentswarm #1068: the next step of a reviewed PR in Blocked whose hold on its own stacked child was
+    dropped: Auto Review, then ready for review. The dropped hold sends it through no new round with its
+    worker. The move comes first, since a PR that is marked ready in Blocked is made a draft again. The
+    blockers and the card are read again after the move: a PR that is held again goes back to Blocked
+    (HeldAgain), and one that someone moved is left alone. A failed mark is tried again from Auto Review."""
+    from . import board
+    move(repo, n, 'pr', card, board.AUTO_REVIEW, board.BLOCKED)
+    try:
+        return _freed_ready(gql, sh, repo, n, ready)
+    except HeldAgain:
+        now = _act_item(gql, repo, n)
+        card, col = card_now(gql, now, repo, n) if now and now.get('state') == 'OPEN' else (None, None)
+        if col == board.AUTO_REVIEW:
+            move(repo, n, 'pr', card, board.BLOCKED, col)
+        raise
+
+
+def _freed_ready(gql, sh, repo, n, ready):
+    """Mark the freed PR repo#n ready, when a read right before it shows an open PR in Auto Review that
+    nothing holds (_still_free raises HeldAgain)."""
+    from . import board, draftq
+    item = _act_item(gql, repo, n)
+    if item and item.get('state') == 'OPEN':
+        item, _, col = _still_free(gql, sh, repo, n, item)
+    if not item or item.get('state') != 'OPEN' or col != board.AUTO_REVIEW:
+        return f"{repo}#{n} closed or left {board.AUTO_REVIEW}: not marked ready"
+    (ready or draftq.mark_ready)(repo, n)
+    return f"{repo}#{n} is in {board.AUTO_REVIEW}, marked ready: its hold on the PR stacked on it was dropped"
+
+
+def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, resume=None, sh=None,
+              ready=None, reviewed=None):
     """tangentswarm #431: what follows a lift, from a fresh read of the card (the label is off).
       - an issue in Blocked goes to Backlog; an issue in Backlog (or any other column) stays, and
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
@@ -1292,6 +1344,18 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
                 return f"moved {repo}#{n} Blocked -> Active: an open PR keeps its work"
             return f"moved {repo}#{n} Blocked -> Backlog for the pull"
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
+    from . import waitcycle
+    if not key.startswith(UNLABEL_KEY) and waitcycle.freed(repo, n):  # tangentswarm #1068
+        if col == board.AUTO_REVIEW:
+            return _freed_ready(gql, sh or _sh, repo, n, ready)
+        if col == board.BLOCKED:
+            head = (reviewed or _reviewed)(gql, repo, n)
+            # the review read takes time: each step below, the usual one too, needs the card and the blockers now
+            item, card, col = _still_free(gql, sh or _sh, repo, n, _act_item(gql, repo, n) or {})
+            if not item:
+                return f"{repo}#{n} closed or left the swarm: no next step"
+            if col == board.BLOCKED and head and item.get('headRefOid') == head and waitcycle.freed(repo, n):
+                return _freed_step(gql, sh or _sh, repo, n, card, move or _move, ready)
     if col == board.BLOCKED:
         (move or _move)(repo, n, kind, card, board.IN_PROGRESS, col)
         if not _act_item(gql, repo, n):  # opted out during the move
@@ -1896,11 +1960,12 @@ def _open_holds(gql, sh, repo, n, item):
     labeled = _held_issues(item, repo)
 
     def native(r):
-        return [b for b, st in N.fetch_states(r[0], r[1], sh=sh).items() if st != 'CLOSED' and b not in mine]
+        return [b for b, st in _with_drops(r[0], r[1], N.fetch_states(r[0], r[1], sh=sh)).items()
+                if st not in ENDED and b not in mine]
     held = [i for i in _open_closes(item, repo) if i in labeled or native(i)]
     own = native((repo, n))
     hold = _hold_now(item, repo)
-    for b, st in blocker_states(gql, [] if hold.lifted else hold.names).items():
+    for b, st in _with_drops(repo, n, blocker_states(gql, [] if hold.lifted else hold.names)).items():
         if st is None:
             raise RuntimeError(f"the blocker {ref(b)} could not be read")
         if st == 'OPEN' and b not in mine and b not in own:
@@ -2026,7 +2091,7 @@ def _hold_unheld(repo, n, held, gql, sh, sits):
         if is_blocked(_names(read_item(gql, i[0], i[1]))):
             continue
         ensure_label(i[0], sh)
-        if all(st == 'CLOSED' for st in N.fetch_states(i[0], i[1], sh=sh).values()):
+        if all(st in ENDED for st in _with_drops(i[0], i[1], N.fetch_states(i[0], i[1], sh=sh)).values()):
             return _res('error', f"{ref(i)} has no open blocker now; {repo}#{n} is not held; the next pass looks "
                                  "again")
         # Codex on PR #853: the cards are read after the links, right before the label
@@ -2144,7 +2209,8 @@ def _backlog_why(gql, sh, repo, n, item):
     if pr and N.enabled():
         held, own = _open_holds(gql, sh, repo, n, item)
     elif N.enabled():
-        own = [b for b, st in N.fetch_states(repo, n, sh=sh).items() if st != 'CLOSED' and b != (repo, n)]
+        own = [b for b, st in _with_drops(repo, n, N.fetch_states(repo, n, sh=sh)).items()
+               if st not in ENDED and b != (repo, n)]
     if own:
         return f"blocked by {', '.join(ref(b) for b in own)} (still open)"
     return f"its issue {', '.join(ref(i) for i in held)} is blocked" if held else ''

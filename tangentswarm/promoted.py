@@ -805,12 +805,14 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
-    def retry_blocked(self, now=None, sweep=None, recheck=None):
+    def retry_blocked(self, now=None, sweep=None, recheck=None, cycles=None):
         """tangentswarm #245: lift the `blocked` holds whose blockers closed. tangentswarm #431:
         after the webhook's poke (a close or merge in a swarm repo) it rechecks at once only the
         items that the closed item blocks (blocked.recheck, the reverse native relationship);
         every blocked.SWEEP_EVERY s, or after a poke with no item, the full sweep is the
-        backstop (a missed event, or a blocker outside the swarm repos). Never raises."""
+        backstop (a missed event, or a blocker outside the swarm repos). tangentswarm #1068: right
+        before the full sweep, cycles() finds the PRs that wait for each other (waitcycle.run) and
+        opens the incidents that are still due; its failure does not stop the sweep. Never raises."""
         from . import blocked
         now = time.time() if now is None else now
         last = getattr(self, 'blocked_at', 0.0)
@@ -825,6 +827,8 @@ class Promoter:
         try:
             if full:
                 self.blocked_at = now
+                if cycles or sweep is None:
+                    self.wait_cycles(cycles)
                 rs = (sweep or blocked.sweep)()
             else:
                 rs = (recheck or blocked.recheck)(items, out=lambda line: say(f"blocked: {line}"))
@@ -835,6 +839,19 @@ class Promoter:
             say(f"blocked sweep: {type(e).__name__}: {e}")
             if not full:
                 blocked.poke()  # the next pass sweeps every held item: no poke is lost
+
+    def wait_cycles(self, run=None):
+        """tangentswarm #1068: one pass of waitcycle.run and samerounds.retry. Never raises."""
+        from . import samerounds, waitcycle
+        try:
+            (run or waitcycle.run)(out=say)
+        except Exception as e:
+            say(f"wait cycles: {type(e).__name__}: {str(e)[:200]}; the next sweep tries again")
+        try:
+            for line in samerounds.retry():
+                say(f"same rounds: {line}")
+        except Exception as e:
+            say(f"same rounds: {type(e).__name__}: {str(e)[:200]}")
 
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker

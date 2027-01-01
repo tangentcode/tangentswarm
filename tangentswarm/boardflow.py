@@ -139,12 +139,21 @@ def quiet(n, repo, b, card, d):
     failed (a new ask), or the head has no Codex round (the first ask, tangentswarm #534). A
     kept (cached) read may give this answer; every action reads the PR and its card again
     first (minbot_repo)."""
-    from . import codexrounds
+    fail = quiet_fail(n, repo, b, card, d)
+    return fail[1] if fail else None
+
+
+def quiet_fail(n, repo, b, card, d):
+    """quiet(), as the (kind, why) of the failed gate."""
+    from . import codexrounds, samerounds
     fail = gate_fail(d, card['head'], repo)
-    if not fail or rework_reason(n, repo, b, card, d) or codexrounds.failed_after(d, None) is not None \
+    back = rework_reason(n, repo, b, card, d)
+    if fail and back and samerounds.stopped(repo, n, d, back[0], back[1]):
+        return back[0], f"{back[1]}: the same review round came back too often (tangentswarm #1068)"
+    if not fail or back or codexrounds.failed_after(d, None) is not None \
             or needs_first_ask(d, fail[0]):
         return None
-    return fail[1]
+    return fail
 
 
 def _in_auto_review(col, card, n, repo):
@@ -187,9 +196,11 @@ def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
     d, cached = details
     if cached and (d.get('headRefOid') or '') != card['head']:  # the kept read is of another head: old
         d, cached = A.codex_details(adv.g['gql'], n, repo), False
-    stays = quiet(n, repo, b, card, d)
+    stays = quiet_fail(n, repo, b, card, d)
     if stays:
-        _say(adv, f"{repo}#{n} stays in Auto Review: {stays}")
+        from . import samerounds  # tangentswarm #1068: this round ends here too
+        stop = samerounds.hold(repo, n, d, *stays, dry=adv.dry) if stays[0] in ('ci', 'carries') else None
+        _say(adv, f"{repo}#{n} stays in Auto Review: {stays[1]}" + (f" ({stop})" if stop else ''))
         return False
     if seen is not None:  # the check may act: this card again, read alone and now
         col, card = boards.item_card(adv.g['gql'], b, card['item'])
@@ -223,6 +234,8 @@ def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
         return False
     from . import readymerge  # tangentswarm #212: no staging site: this pass is the Merging step
     readymerge.note_staged(repo, n, card['head'], to)
+    from . import samerounds
+    samerounds.clear(repo, n)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
          + (f' (human-review: {localcfg.HUMAN} tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))
     if to == board.READY:
@@ -295,6 +308,11 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
         return None
     kind, why, text = reason
     head = card['head']
+    from . import samerounds
+    stop = samerounds.hold(repo, n, d, kind, why, dry=adv.dry)  # tangentswarm #1068
+    if stop:
+        _say(adv, f"{repo}#{n} stays in Auto Review: {why}: {stop}")
+        return why
     if adv.dry:
         _say(adv, f"would send {repo}#{n} back to rework ({why}): relay, Auto Review -> In Progress, draft")
         return why

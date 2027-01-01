@@ -46,7 +46,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, settledq, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, nocode, proc, readyreview, samerounds, settledq, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
@@ -644,28 +644,42 @@ def open_pr_commits(repo=None, gql=None):
     raise RuntimeError(f'open PR read: more than {OPEN_PRS_PAGES * 100} open PRs; not checked')
 
 
+def read_open_prs(repo=None, gql=None):
+    """open_pr_commits, and the ancestry of each PR that shares a commit with another one
+    (ancestry.add, tangentswarm #1068). Every check of carried() uses this read."""
+    from . import ancestry, gatechecks
+    return ancestry.add(gql or gatechecks._gql, repo or REPO, open_pr_commits(repo, gql=gql))
+
+
 def land_order(p):
-    """The key of PR record p in the one order in which PRs that share work land (tangentswarm
-    #174, Codex on PR #175): fewer commits first, then the lower number. A PR whose head is in
-    another PR has fewer commits than it (its commits are a part of the other's), so a PR
-    that merged another open PR's branch lands after it. It is one total order over all the
-    open PRs, so the holds can never make a cycle."""
+    """The fallback order of PRs that share work (tangentswarm #174, Codex on PR #175), for two
+    PRs whose ancestry does not show which one is the parent (ancestry.parent, tangentswarm
+    #1068): fewer commits first, then the lower number. The count alone is no proof: a parent
+    that merges main often gets more commits than the PR stacked on it (platform #1334/#1472)."""
     return (p.get('total', len(p.get('commits') or ())), p['number'])
 
 
-def carried(n, prs):
+def carried(n, prs, repo=None, dropped=None):
     """The numbers of the other open PRs whose commits PR n carries (tangentswarm #174), in
-    order. prs: open_pr_commits(). Two PRs that share a commit (one not on main yet: GitHub
-    lists only those) have one owner of the shared work: the one that is first in land_order
-    (fewer commits, so the PR whose branch the other merged; else the lower number, the
-    one opened first: platform #611 and #613). One order for all the PRs (Codex on PR #175:
-    a rule per pair held three PRs in a cycle), so the first PR of each group can land.
+    order. prs: read_open_prs(). Two PRs that share a commit (one not on main yet: GitHub
+    lists only those) have one owner of the shared work: the parent by ancestry (ancestry.parent,
+    tangentswarm #1068: the PR that the other is stacked on, or whose branch the other merged,
+    platform #611 and #613), else the one that is first in land_order. A parent never waits for
+    its child. Holds of different kinds can still make a cycle: waitcycle finds it and drops
+    a hold. dropped: those (waitcycle.drops()) of repo (default REPO).
     A PR that is not in prs (a whole read: it is not open) carries nothing."""
+    from . import ancestry, waitcycle
     me = next((p for p in prs if p['number'] == n), None)
     if not me or not me['commits']:
         return []
-    return sorted(o['number'] for o in prs
-                  if o['number'] != n and me['commits'] & o['commits'] and land_order(o) < land_order(me))
+    repo = repo or REPO
+    dropped = waitcycle.drops() if dropped is None else dropped
+
+    def first(o):
+        up = ancestry.parent(me, o)
+        return land_order(o) < land_order(me) if up is None else up == o['number']
+    return sorted(o['number'] for o in prs if o['number'] != n and me['commits'] & o['commits'] and first(o)
+                  and ((repo, n), (repo, o['number'])) not in dropped)
 
 
 def carried_why(others):
@@ -759,7 +773,7 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
                 finished no-code PR (nocode.finished); then the facts below decide
       carries   it carries no commit of another open PR that is not on main yet (carried);
                 the reason names that PR, which has to land first
-    prs: open_pr_commits(), or a function that returns it (default: one read of the repo's
+    prs: read_open_prs(), or a function that returns it (default: one read of the repo's
     open PRs, through gql).
     Returns None when they all hold, else (kind, why) for the first that does not."""
     now = d.get('headRefOid') or ''
@@ -793,8 +807,8 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
     n = d.get('number')
     if n is not None:
         # Codex on PR #175: open_pr_commits reads every page or raises, so a list is never a part
-        prs = prs() if callable(prs) else prs if prs is not None else open_pr_commits(repo, gql=gql)
-        others = carried(int(n), prs)
+        prs = prs() if callable(prs) else prs if prs is not None else read_open_prs(repo, gql=gql)
+        others = carried(int(n), prs, repo=repo)
         if others:
             return 'carries', carried_why(others)
     got = (runs or check_runs)(head, repo or REPO)
@@ -1028,7 +1042,11 @@ class Advance:
                 if kind == 'empty':
                     self.superseded(p, d, board.AUTO_REVIEW)
                 if kind in ('ci', 'carries'):
-                    self.ci_check_comment(p, why)
+                    stop = samerounds.hold(REPO, n, d, kind, why, dry=self.dry)  # tangentswarm #1068
+                    if stop:
+                        skipped[-1] += f" ({stop})"
+                    else:
+                        self.ci_check_comment(p, why)
                 if kind == 'startup':  # tangentswarm #163: no worker can fix it; tell Michal
                     self.tell_startup(p)
                 # a startup failure is retried every pass: a re-run that starts changes no
@@ -1050,11 +1068,14 @@ class Advance:
             gone = self.resolve_addressed(n, d)
             why = self.full_check(n, place=True)
             if why:
-                skipped.append(f"#{n} {why}")
+                stop = samerounds.hold(REPO, n, d, 'gate', why, dry=self.dry)  # tangentswarm #1068
+                skipped.append(f"#{n} {why}" + (f" ({stop})" if stop else ''))
                 self.note_failed(n, d, resolved=gone)
                 continue
             self.apply_pass(p, d)
             self.note_failed(n, None)
+            if not self.dry:
+                samerounds.clear(REPO, n)
             return True
         self.why.append('Auto Review: ' + ', '.join(skipped))
         return False
@@ -1137,7 +1158,7 @@ class Advance:
         return 0
 
     def open_prs_once(self):
-        """A function that reads the open PRs (open_pr_commits) the first time it is called
+        """A function that reads the open PRs (read_open_prs) the first time it is called
         and returns that same list after. A failed read raises and is not kept, so the next
         call reads again. The check of a PR and the record of its failure use the same list
         (Codex on PR #175)."""
@@ -1145,7 +1166,7 @@ class Advance:
 
         def read():
             if not got:
-                got.append(open_pr_commits(REPO, gql=self.g.get('gql')))
+                got.append(read_open_prs(REPO, gql=self.g.get('gql')))
             return got[0]
         return read
 
@@ -1154,7 +1175,7 @@ class Advance:
         a function that reads it, or None (read now). A read that fails, or one that does not
         list n: [n], a value that a good read never gives, so a later cascade retries."""
         try:
-            prs = prs() if callable(prs) else prs if prs is not None else open_pr_commits(REPO, gql=self.g.get('gql'))
+            prs = prs() if callable(prs) else prs if prs is not None else read_open_prs(REPO, gql=self.g.get('gql'))
             if not any(o['number'] == n for o in prs):
                 return [n]
             return carried(n, prs)
@@ -1181,8 +1202,9 @@ class Advance:
         """True when the auto_review step would act on PR p with read d: a rework reason, or a
         failed MinBot check whose facts changed (retry_minbot). Pure but for the open PR read
         of a carries record (prs: open_prs_once)."""
-        if self.rework_kind(p, d):
-            return True
+        back = self.rework_kind(p, d)
+        if back:  # tangentswarm #1068: a stopped round has nothing left to do
+            return not samerounds.stopped(REPO, p['number'], d, back[0], back[1])
         if was is None:
             return False
         waits = self.waits_of(p['number'], prs) if 'waits' in was else None
@@ -1291,6 +1313,9 @@ class Advance:
         if not reason:
             return None
         kind, why, text = reason
+        stop = samerounds.hold(REPO, n, d, kind, why, dry=self.dry)  # tangentswarm #1068
+        if stop:
+            return f"{why}: {stop}"
         if self.dry:
             self.out(f"would send #{n} back to rework ({why}): draft, Auto Review -> In Progress, revive")
             return f"{why}: would go back to rework"
