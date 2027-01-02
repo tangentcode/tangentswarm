@@ -66,9 +66,11 @@ export function historyAnswer(body: string, cfg: Config, cache: ReadonlyMap<stri
     for (const r of [...linked, ...(linked.length && linked.length < CLOSES_READ ? [] : m.closes || [])]) {
       if (!refs.has(r.toLowerCase())) refs.set(r.toLowerCase(), r)
     }
+    // boardOf has the first board of each card, so the first listed board of any ticket is the first of all.
+    const ticketBoards = new Set([...refs.keys()].map((r) => boardOf.get(r)))
     prs.push({
       repo: m.repo, n: m.n, at: m.at, title: m.title || cardOf.get(ref)?.title || '',
-      board: [ref, ...refs.keys()].map((r) => boardOf.get(r)).find(Boolean) || null,
+      board: boardOf.get(ref) || listed.find((b) => ticketBoards.has(b.key))?.key || null,
       closes: [...refs].map(([k, r]) => ({ref: r, title: cardOf.get(k)?.title || ''})),
     })
   }

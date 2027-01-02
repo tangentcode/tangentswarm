@@ -34,6 +34,17 @@ describe('historyAnswer', () => {
     expect(d.prs[1].closes).toEqual([])
   })
 
+  it('takes the first board in tab order, whatever the order of the tickets (Codex on PR #1075)', () => {
+    const c = cache([issue(9), issue(7), pr(3)], [issue(8), issue(7), pr(2), pr(3)])
+    const board = (n: number, ...closes: number[]) => run([m(n, {closes: closes.map((x) => `${PL}#${x}`)})], c).prs[0].board
+    expect(board(1, 8, 9)).toBe('o/4')    // tickets on two boards, the later board named first
+    expect(board(1, 9, 8)).toBe('o/4')
+    expect(board(1, 99, 8)).toBe('o/6')   // a ticket with no card does not count
+    expect(board(1, 7)).toBe('o/4')       // one ticket on two boards
+    expect(board(2, 9)).toBe('o/6')       // the PR's own card wins over an earlier board of its ticket
+    expect(board(3)).toBe('o/4')          // the PR's card on two boards
+  })
+
   it('does not match the same number in another repo', () => {
     expect(run([m(1)], cache([pr(1, [], 'o/other')])).prs[0].board).toBeNull()
   })
