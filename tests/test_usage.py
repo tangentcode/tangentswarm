@@ -152,6 +152,19 @@ def test_codex_reads_wham_usage_with_the_account_header(tmp_path):
     assert f.calls[0][1]['ChatGPT-Account-Id'] == 'acct-1'
 
 
+def test_codex_weekly_only_labels_the_window_by_its_duration(tmp_path):
+    # #1076: the account reports one window, in the primary slot; the other one is null
+    one = {'plan_type': 'prolite', 'rate_limit': {
+        'primary_window': {'used_percent': 6, 'limit_window_seconds': 604800, 'reset_at': NOW + 86400},
+        'secondary_window': None}}
+    f = Fake(tmp_path, {U.CODEX_URL: one})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN}})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert (r['plan'], r['used'], r['window'], r['error']) == ('prolite', 6, '7-day', None)
+    assert r['windows'] == [{'window': '7-day', 'used': 6, 'resets_at': U.iso(NOW + 86400)}]
+    assert TOKEN not in json.dumps(r)
+
+
 def test_codex_api_key_login_has_no_source(tmp_path):
     f = Fake(tmp_path, {U.CODEX_URL: CODEX_ANSWER})
     write_cred(f.home, '.codex/auth.json', {'OPENAI_API_KEY': 'sk-x', 'tokens': None})

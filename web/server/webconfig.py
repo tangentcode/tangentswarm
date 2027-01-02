@@ -42,16 +42,17 @@ SITE_SECRET_FILE = 'site-session-secret'    # in the config directory, mode 0600
 # The tmux windows that are no agent (tangentswarm #895). [web] utility_windows replaces the list.
 DEFAULT_UTILITY_WINDOWS = ('claude-swarm-shells',)
 
-# The short title of each bar of the usage strip, keyed by account (tangentswarm #661,
+# The short title of each bar of the usage strip, in the order of the strip (#1076), keyed by
+# account (tangentswarm #661,
 # Michal 2026-12-17). [web] bar_labels replaces any of them; an empty or unknown entry is ignored.
 DEFAULT_BAR_LABELS = {
     'claude': 'Claude',
+    'codex': 'Codex',
     'grok': 'Grok',
     'muse': 'Muse',
     'gemini': 'Gemini',
     'gh': 'GitHub',
     'minbot': 'minbot',
-    'codex': 'Codex',
     'talk': 'Talk',
 }
 

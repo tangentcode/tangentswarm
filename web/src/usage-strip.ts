@@ -8,7 +8,7 @@
 // The strip is the only place that shows the limits (tangentswarm #548), so it also shows a
 // failed load: fail(why) writes the error while there are no bars. Bars on screen stay.
 import { onDisplayTz, tzFormat, tzLabel } from './display-tz.ts';
-import { barOf, type Bar, type LimitAccount } from './usage-bars.ts';
+import { barOf, usedPct, type Bar, type LimitAccount, type LimitWindow } from './usage-bars.ts';
 
 export interface LimitsAnswer {
   ok: boolean;
@@ -40,10 +40,16 @@ export function barHtml(b: Bar, i: number, open: boolean, name = ''): string {
     + `<span class="upct">${esc(b.text)}</span></button>`;
 }
 
+// "6% used, " before the share that is left, so the detail says the number of the bar too (#1076).
+function usedText(w: LimitWindow): string {
+  const u = usedPct(w);
+  return u === null ? '' : `${Math.round(u * 10) / 10}% used, `;
+}
+
 export function detailHtml(a: LimitAccount): string {
   const ws = (a.windows || []).map((w) => {
     const rem = w.remaining === null || w.remaining === undefined ? 'unknown'
-      : w.unit === '%' ? `${w.remaining}% left` : `${w.remaining}${w.limit ? ` / ${w.limit}` : ''} ${w.unit || ''} left`;
+      : w.unit === '%' ? `${usedText(w)}${w.remaining}% left` : `${w.remaining}${w.limit ? ` / ${w.limit}` : ''} ${w.unit || ''} left`;
     return `<div class="udw"><span>${esc(w.label)}</span><span>${esc(rem)}</span>`
       + `<span class="muted">${w.reset_at ? `resets ${esc(resetTime(w.reset_at))}` : ''}</span></div>`;
   }).join('');
