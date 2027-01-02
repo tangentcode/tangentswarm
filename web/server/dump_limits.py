@@ -19,6 +19,8 @@ Sources:
                                rows MethBot pushes to /api/usage/push, read with
                                usage.Cache.public (a file read: no fetch, no command). A missing
                                row or a row with an error is "unknown"; no number is guessed.
+                               Muse also has "tokens": the local token counts of its row
+                               (#1077). With no percentage they are its number, never a share.
   Anthropic API key (Talk)     existence/readability of the key file only; the key is never read.
   slow-track queue             tangentswarm.slowtrack (config + state file) and the local board
                                snapshot cache (tangentswarm.boardcache.PATH). No GitHub call.
@@ -333,6 +335,60 @@ def from_usage(provider, name, api, rows):
     return a
 
 
+TOKEN_KEYS = ("input", "cached", "output", "total")
+
+
+def token_totals(t):
+    """The token counts of a Muse row for the page, or None. Only known fields pass: numbers,
+    window labels, model names and times."""
+    if not isinstance(t, dict) or not isinstance(t.get("windows"), list):
+        return None
+
+    def nums(x):
+        return {k: x[k] for k in TOKEN_KEYS}
+    try:
+        ws = [dict(nums(w), label=str(w["window"]),
+                   models=[dict(nums(m), model=m["model"]) for m in w["models"]]) for w in t["windows"]]
+    except (KeyError, TypeError):
+        return None
+    if not ws:
+        return None
+    return {"windows": ws, "last_activity_at": iso_epoch(t.get("last_activity_at")),
+            "unreadable": t.get("unreadable") or 0, "bad_lines": t.get("bad_lines") or 0}
+
+
+def muse(name, api, rows):
+    """The Muse account (tangentswarm #1077): each window of the subscription when the server
+    sent them, and the local token counts. A window that reset after the reading has no number.
+    With no percentage and no token count the account is "unknown" with both reasons."""
+    a, r = from_usage("Muse", name, api, rows), rows.get("Muse") or {}
+    a["as_of"] = iso_epoch(r.get("fetched_at"))
+    reasons = [a["reason"]] if a.get("reason") else []
+    if a["status"] == "ok":
+        now, ws = time.time(), []
+        wins = [w for w in r.get("windows") or [] if isinstance(w, dict) and isinstance(w.get("used"), (int, float))]
+        for w in wins or [r]:
+            label, used, reset = w.get("window") or "usage", w["used"], iso_epoch(w.get("resets_at"))
+            if reset is not None and reset <= now:
+                reasons.append("the %s window reset after the last reading" % label)
+                ws.append(window(label, None, 100, "%", None))
+            else:
+                ws.append(window(label, round(100 - used, 1), 100, "%", reset, blocked=used >= 100))
+        flags = [w["blocked"] for w in ws if w["blocked"] is not None]
+        a.update(windows=ws, blocked=any(flags) if flags else None, status="ok" if flags else "unknown")
+    tokens = token_totals(r.get("tokens"))
+    if tokens:
+        a["tokens"] = tokens
+        if a["status"] != "ok":
+            a.update(status="ok", source="Muse session logs on this host (swarm-usage)")
+            reasons.insert(0, "subscription percentage unavailable")
+    elif r.get("tokens_error"):
+        reasons.append("no local token count: %s" % r["tokens_error"])
+    if reasons:
+        a["reason"] = "; ".join(reasons)
+    return a
+
+
 def read_usage_rows():
     """(rows, error): the swarm-usage rows, or ({}, the exception) when the cache is unreadable."""
     try:
@@ -390,7 +446,7 @@ def usage_accounts(read=None):
     if err is not None:
         return [account(n, api, "swarm-usage cache", "unknown", reason=cache_error(err), short=p)
                 for p, n, api in USAGE_ROWS]
-    return [from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
+    return [muse(n, api, rows) if p == "Muse" else from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
 
 
 # ---------------------------------------------------------------- slow-track queue

@@ -13,6 +13,21 @@ export interface LimitWindow {
   note?: string;
 }
 
+// Local token counts (Muse, tangentswarm #1077). input contains cached; total is input + output.
+export interface TokenCount {
+  input: number;
+  cached: number;
+  output: number;
+  total: number;
+}
+
+export interface TokenTotals {
+  windows: (TokenCount & { label: string; models: (TokenCount & { model: string | null })[] })[];
+  last_activity_at: number | null;   // epoch seconds
+  unreadable?: number;               // logs that could not be read: the counts are too low
+  bad_lines?: number;
+}
+
 export interface LimitAccount {
   name: string;
   short?: string;
@@ -23,6 +38,7 @@ export interface LimitAccount {
   plan?: string;
   as_of?: number | null;
   windows?: LimitWindow[];
+  tokens?: TokenTotals;
   blocked?: boolean | null;
 }
 
@@ -39,7 +55,21 @@ export interface Bar {
   lines: BarLine[];   // back to front: the last line is drawn on top
   unknown: boolean;
   blocked: boolean;
-  text: string;       // the short number after the bar: '42%', '12% / 3%' or 'unknown'
+  tokens: boolean;    // text is a token count: there is no share, so the strip draws no bar
+  text: string;       // the short number after the bar: '42%', '12% / 3%', '0 tokens / 7d' or 'unknown'
+}
+
+const TOKEN_WINDOW = '7-day';   // the window of the token count in the strip
+
+// 950, 12.3K, 34.2M
+export function shortCount(n: number): string {
+  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+}
+
+// '0 tokens / 7d', or null when the account has no such count.
+export function tokenText(a: LimitAccount): string | null {
+  const w = a.tokens?.windows.find((x) => x.label === TOKEN_WINDOW);
+  return w && Number.isFinite(w.total) ? `${shortCount(w.total)} tokens / 7d` : null;
 }
 
 // Used share (0..100+) of one window, or null when the window has no number.
@@ -85,10 +115,12 @@ export function barOf(a: LimitAccount): Bar {
     all.sort((x, y) => y.used - x.used);
     lines = all.slice(0, 1);
   }
-  const unknown = lines.length === 0;
+  // a percentage wins; a token count is never turned into one
+  const count = lines.length === 0 ? tokenText(a) : null;
+  const unknown = lines.length === 0 && count === null;
   const blocked = a.blocked === true || lines.some((l) => l.used >= 100);
-  const text = unknown ? 'unknown'
+  const text = count !== null ? count : unknown ? 'unknown'
     : lines.length === 1 ? `${Math.round(lines[0].used)}%`
       : [...lines].reverse().map((l) => `${Math.round(l.used)}%`).join(' / ');
-  return { label: a.short || a.name, lines, unknown, blocked, text };
+  return { label: a.short || a.name, lines, unknown, blocked, tokens: count !== null, text };
 }

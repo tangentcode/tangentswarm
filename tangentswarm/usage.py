@@ -37,6 +37,12 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
           too, and no session log under ~/.local/share/muse ever held a usage event. So the row
           keeps the honest error "no usage data (server_sent_no_usage)" until the server sends
           numbers; the reader then fills used, limit and resets_at with no change.
+          Next to it, the row has `tokens`: the local token counts of the Muse sessions on this
+          host over 5 hours, 7 days and 30 days (muselogs.py, #1077), or `tokens_error` when the
+          logs cannot be read. They are never turned into a percentage.
+          usage/changed (#1077, checked 2027-01-02): a host sends it to its own clients only. A
+          swarm worker is the Muse terminal UI, which has no attach endpoint by default, and it
+          writes no such event to its session log. So there is no observation to save.
   Gemini  `agy usage --json`, the account quota command of the Antigravity CLI (agy, the Gemini
           agent on tcode; no model turn), run on the host (checked 2026-12-08, tangentswarm #377).
           agy reads its own login, ~/.gemini/antigravity-cli/antigravity-oauth-token (chmod 600);
@@ -85,7 +91,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import paths
+from . import muselogs, paths
 
 FIELDS = ('provider', 'plan', 'used', 'limit', 'unit', 'resets_at', 'fetched_at', 'source', 'error')
 NO_SOURCE = 'no source'
@@ -153,14 +159,16 @@ def run_cmd(argv, timeout=RUN_TIMEOUT):
 
 
 class Host:
-    """Where the readers look. home, http, run, which and now can be replaced (tests use fixtures)."""
+    """Where the readers look. home, http, run, which and now can be replaced (tests use fixtures).
+    muse_state: the file that keeps what muselogs read before (None: read every log)."""
 
-    def __init__(self, home=None, http=None, run=None, which=None, now=None):
+    def __init__(self, home=None, http=None, run=None, which=None, now=None, muse_state=None):
         self.home = Path(home) if home else Path.home()
         self.http = http or http_get
         self.run = run or run_cmd
         self.which = which or shutil.which
         self.now = now or time.time
+        self.muse_state = muse_state
 
     def cred(self, rel):
         """The JSON of a private credential file under home. Missing: NoSource."""
@@ -246,6 +254,20 @@ def read_muse(host):
     exe = host.which('muse') or next((str(p) for p in [host.home / '.local/bin/muse'] if p.exists()), None)
     if not exe:
         raise NoSource('no muse CLI')
+    try:
+        r = _muse_allowance(host, exe)
+    except UsageError as e:
+        r = row('Muse', error=str(e))
+    try:
+        r['tokens'] = muselogs.totals(host.home / muselogs.ROOT, host.muse_state, host.now)
+    except muselogs.Unreadable as e:
+        r['tokens_error'] = str(e)
+    except Exception as e:   # the percentage stays when the log reader has a bug
+        r['tokens_error'] = f'log reader failed: {type(e).__name__}'
+    return r
+
+
+def _muse_allowance(host, exe):
     rc, out = host.run([exe, 'usage', '--json'])
     if rc != 0:
         raise UsageError(f'muse usage --json exited {rc}')
@@ -503,7 +525,8 @@ class Cache:
             ts = _num((cur or {}).get('fetched_ts'))
             if not force and ts is not None and 0 <= self.clock() - ts < min_age:
                 return cur, False
-            rows = collect(self.host, self.readers)
+            host = self.host or Host(muse_state=self.path.with_name(muselogs.STATE_FILE))
+            rows = collect(host, self.readers)
             t = self.clock()
             rep = {'providers': rows, 'fetched_at': iso(t), 'fetched_ts': t}
             self._write(rep)
@@ -558,6 +581,9 @@ class Cache:
 # CLI
 
 def _line(r):
+    if r.get('error') and isinstance(r.get('tokens'), dict):
+        counts = ', '.join(f"{w['total']} / {w['window']}" for w in r['tokens']['windows'])
+        return f"{r['provider']}: local tokens {counts} (percentage unknown: {r['error']})"
     if r.get('error'):
         return f"{r['provider']}: unknown ({r['error']})"
     s = f"{r['provider']}: {r['used']}{r.get('unit') or ''}"

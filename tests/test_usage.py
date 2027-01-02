@@ -8,6 +8,7 @@ import time
 import pytest
 
 from tangentswarm import status_api as S
+from tangentswarm import muselogs as ML
 from tangentswarm import usage as U
 from tangentswarm import auth as A
 
@@ -279,6 +280,216 @@ def test_muse_found_in_local_bin_when_not_on_path(tmp_path):
     exe.write_text('')
     U.read_one('Muse', U.read_muse, f.host)
     assert f.ran == [[str(exe), 'usage', '--json']]
+
+
+def log_line(event, at, run='r1', stream='s1', **payload):
+    return json.dumps({'stream': {'kind': 'session', 'id': stream}, 'recorded_at': int(at * 1e6),
+                       'payload': dict({'kind': 'run', 'run_id': run, 'event': event}, **payload)}) + '\n'
+
+
+def attribution(uid, at, inp, cached, out, owner=None, family='provider', **kw):
+    return log_line({'kind': 'goal_usage_attribution', 'record': {
+        'usage_id': uid, 'usage_family': family,
+        'owner': {'owner_id': owner or 'main-root', 'owner_type': 'reminder_child' if owner else 'main_root'},
+        'quantity': {'unit': 'tokens', 'input_tokens': inp, 'cached_tokens': cached, 'output_tokens': out}}}, at, **kw)
+
+
+def completed(model, at, inp, cached, out, **kw):
+    return log_line({'kind': 'model_completed', 'model': model, 'usage': {
+        'input_tokens': inp, 'cached_tokens': cached, 'output_tokens': out}}, at, **kw)
+
+
+def review(rid, at, inp, cached, out, model='muse-spark'):
+    return log_line({'kind': 'automated_review_completed', 'review_id': rid, 'model': {'model_id': model},
+                     'assessment': {'rationale': 'PROMPT-TEXT'}, 'usage': {
+                         'input_tokens': inp, 'cached_input_tokens': cached, 'output_tokens': out}}, at, kind='approval')
+
+
+def call(uid, at, inp, cached, out, model='muse-wonder', **kw):
+    """One model call as Muse logs it: two events with the same numbers."""
+    return attribution(uid, at, inp, cached, out, **kw) + completed(model, at, inp, cached, out, **kw)
+
+
+def muse_log(home, text, rel='2027/01/15/s1/session.jsonl', mode='w'):
+    p = home / ML.ROOT / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, mode) as f:
+        f.write(text)
+    return p
+
+
+def counts(t):
+    return {w['window']: (w['input'], w['cached'], w['output'], w['total']) for w in t['windows']}
+
+
+def muse_row(f, out=MUSE_EMPTY):
+    f.muse = (0, json.dumps(out))
+    return U.read_one('Muse', U.read_muse, f.host)
+
+
+def scan(f, state=None):
+    return ML.totals(f.home / ML.ROOT, state, lambda: NOW)
+
+
+def test_muse_with_no_allowance_has_the_local_token_counts(tmp_path):
+    f = Fake(tmp_path)
+    muse_log(f.home, call('u1', NOW - 20 * 86400, 1000, 900, 10) + call('u2', NOW - 2 * 86400, 200, 100, 20, model='muse-spark')
+             + call('u3', NOW - 3600, 30, 0, 3))
+    r = muse_row(f)
+    assert (r['error'], r['used'], r['limit']) == ('no usage data (server_sent_no_usage)', None, None)   # no percentage
+    assert counts(r['tokens']) == {'5-hour': (30, 0, 3, 33), '7-day': (230, 100, 23, 253),
+                                   '30-day': (1230, 1000, 33, 1263)}
+    assert [(m['model'], m['total']) for m in r['tokens']['windows'][1]['models']] == [('muse-spark', 220), ('muse-wonder', 33)]
+    assert r['tokens']['last_activity_at'] == U.iso(NOW - 3600)
+    assert U._line(r).startswith('Muse: local tokens 33 / 5-hour, 253 / 7-day')
+
+
+def test_muse_allowance_stays_the_number_when_the_logs_cannot_be_read(tmp_path):
+    r = muse_row(Fake(tmp_path), MUSE_ANSWER)           # no session log directory
+    assert (r['used'], r['error']) == (55, None) and 'tokens' not in r
+    assert 'FileNotFoundError' in r['tokens_error']
+
+
+def test_muse_without_the_cli_reads_no_log(tmp_path):
+    f = Fake(tmp_path)
+    muse_log(f.home, call('u1', NOW - 60, 1, 0, 1))
+    r = U.read_one('Muse', U.read_muse, f.host)
+    assert r['error'] == U.NO_SOURCE and 'tokens' not in r
+
+
+def test_muse_counts_each_call_once_over_the_overlapping_events(tmp_path):
+    f = Fake(tmp_path)
+    t = NOW - 60
+    main = (call('u1', t, 100, 50, 5) + attribution('u2', t, 0, 0, 0, family='tool')
+            + attribution('u3', t, 40, 0, 4, family='compaction') + review('v1', t, 7, 1, 2)
+            + attribution('p1', t, 20, 0, 2, owner='child1')      # child1 has its own log
+            + attribution('p2', t, 11, 0, 1, owner='child2'))     # child2 has none
+    muse_log(f.home, main)
+    muse_log(f.home, call('c1', t, 20, 0, 2, owner='child1', stream='child1'), '2027/01/15/s1/subagent/child1/session.jsonl')
+    muse_log(f.home, call('x1', t, 7, 1, 2), '2027/01/15/s1/approval-review/v1.jsonl')   # the log of review v1
+    muse_log(f.home, main, '2027/01/15/s2/session.jsonl')         # a copy repeats the records
+    tok = scan(f)
+    assert counts(tok)['5-hour'] == (100 + 40 + 7 + 20 + 11, 51, 5 + 4 + 2 + 2 + 1, 178 + 14)
+    models = {m['model']: m['input'] for m in tok['windows'][0]['models']}
+    assert models == {'muse-wonder': 120, 'muse-spark': 7, None: 51}
+
+
+def test_muse_window_edges_and_future_records(tmp_path):
+    f = Fake(tmp_path)
+    muse_log(f.home, ''.join(call(f'u{i}', NOW - age, 10 ** i, 0, 0) for i, age in enumerate(
+        (5 * 3600 - 1, 5 * 3600, 7 * 86400 - 1, 7 * 86400, 30 * 86400 - 1, 30 * 86400, -3600))))
+    assert {k: v[0] for k, v in counts(scan(f)).items()} == {'5-hour': 1, '7-day': 111, '30-day': 11111}
+
+
+def test_muse_no_activity_is_zero_tokens(tmp_path):
+    f = Fake(tmp_path)
+    (f.home / ML.ROOT).mkdir(parents=True)
+    tok = scan(f)
+    assert set(counts(tok).values()) == {(0, 0, 0, 0)} and tok['last_activity_at'] is None
+    muse_log(f.home, call('u1', NOW - 90 * 86400, 5, 0, 5))
+    tok = scan(f)
+    assert set(counts(tok).values()) == {(0, 0, 0, 0)} and tok['last_activity_at'] == U.iso(NOW - 90 * 86400)
+
+
+def test_muse_malformed_lines_are_skipped_and_counted(tmp_path):
+    f = Fake(tmp_path)
+    good = call('u1', NOW - 60, 10, 0, 1)
+    no_time = attribution('u5', NOW, 9, 0, 9).replace('"recorded_at"', '"other"')
+    odd = ''.join(json.dumps(x) + '\n' for x in (['"model_completed"'], {'payload': 'goal_usage_attribution'},
+                                                 {'payload': {'event': {'kind': 'goal_usage_attribution', 'record': 3}}}))
+    muse_log(f.home, good[:40] + '"goal_usage_attribution" {\n' + no_time + odd + good)
+    tok = scan(f)
+    assert counts(tok)['5-hour'] == (10, 0, 1, 11) and tok['bad_lines'] >= 2
+
+
+def test_muse_unreadable_logs_are_unknown_or_marked(tmp_path, monkeypatch):
+    f = Fake(tmp_path)
+    bad = muse_log(f.home, call('u1', NOW - 60, 10, 0, 1))
+    real = open
+
+    def deny(p, *a, **k):
+        if str(p) == str(bad):
+            raise PermissionError(13, 'denied')
+        return real(p, *a, **k)
+    monkeypatch.setattr(ML, 'open', deny, raising=False)
+    r = muse_row(f)
+    assert 'tokens' not in r and r['tokens_error'] == 'cannot read any Muse session log'
+    muse_log(f.home, call('u2', NOW - 60, 4, 0, 1), '2027/01/15/s2/session.jsonl')
+    tok = muse_row(f)['tokens']
+    assert counts(tok)['5-hour'] == (4, 0, 1, 5) and tok['unreadable'] == 1
+
+
+def test_muse_incremental_reads_equal_a_full_read(tmp_path, monkeypatch):
+    f, state = Fake(tmp_path), tmp_path / 'state.json'
+    child = '2027/01/15/s1/subagent/child1/session.jsonl'
+    a = muse_log(f.home, call('u1', NOW - 60, 100, 0, 1))
+    muse_log(f.home, call('u2', NOW - 60, 7, 0, 1), '2027/01/15/s2/session.jsonl')
+    opened = []
+    real = open
+    monkeypatch.setattr(ML, 'open', lambda p, *x, **k: opened.append(str(p)) or real(p, *x, **k), raising=False)
+
+    def check(inputs, logs):
+        opened.clear()
+        tok = scan(f, state)
+        assert opened == [str(f.home / ML.ROOT / x) for x in logs]
+        assert tok == scan(f) and counts(tok)['5-hour'][0] == inputs
+    s1, s2 = '2027/01/15/s1/session.jsonl', '2027/01/15/s2/session.jsonl'
+    check(107, [s1, s2])
+    check(107, [])                                      # nothing changed: no log is opened
+    line = call('u3', NOW - 50, 1000, 0, 1)
+    half = len(attribution('u3', NOW - 50, 1000, 0, 1)) // 2
+    muse_log(f.home, line[:half], mode='a')             # Muse is in the middle of a line
+    check(107, [s1])
+    muse_log(f.home, line[half:] + attribution('p1', NOW - 40, 20, 0, 2, owner='child1'), mode='a')
+    check(1127, [s1])
+    c = muse_log(f.home, call('c1', NOW - 41, 20, 0, 2, owner='child1', stream='child1'), child)
+    check(1127, [child])                                # the child's own log takes over from the parent
+    c.unlink()
+    check(1127, [])
+    a.unlink()
+    check(7, [])                                        # a removed log is gone from the counts
+    state.write_text('{"version": 0, "files": {"x": 1}}')
+    check(7, [s2])                                      # a state of another version: a full read
+    state.write_text('{broken')
+    check(7, [s2])
+
+
+def test_muse_a_failed_state_write_keeps_the_counts(tmp_path, monkeypatch):
+    f, state = Fake(tmp_path), tmp_path / 'state.json'
+    muse_log(f.home, call('u1', NOW - 60, 10, 0, 1))
+
+    def full(*a):
+        raise OSError('disk full')
+    with monkeypatch.context() as m:
+        m.setattr(ML.os, 'replace', full)
+        assert counts(scan(f, state))['5-hour'] == (10, 0, 1, 11)
+    assert not state.exists() and not list(tmp_path.glob('.state*'))
+    scan(f, state)
+    assert state.exists()
+
+
+def test_muse_cache_and_state_hold_no_text_of_a_session(tmp_path):
+    f = Fake(tmp_path, muse=(0, json.dumps(MUSE_EMPTY)))
+    muse_log(f.home, call('usage-id-1', NOW - 60, 10, 0, 1, model='PROMPT-TEXT with spaces') + review('review-id-1', NOW - 60, 5, 0, 1)
+             + log_line({'kind': 'user_message', 'text': 'PROMPT-TEXT'}, NOW - 50))
+    f.host.muse_state = tmp_path / ML.STATE_FILE
+    c = U.Cache(tmp_path / 'usage.json', host=f.host, min_age=0, readers=(('Muse', U.read_muse),), clock=lambda: NOW)
+    rep, _ = c.refresh()
+    assert counts(rep['providers'][0]['tokens'])['5-hour'] == (15, 0, 2, 17)
+    for p in (c.path, f.host.muse_state):
+        text = p.read_text()
+        assert not any(x in text for x in ('PROMPT-TEXT', 'usage-id-1', 'review-id-1')), p
+        assert p.stat().st_mode & 0o077 == 0
+
+
+def test_the_cache_gives_its_host_a_muse_state_next_to_it(tmp_path):
+    seen = []
+
+    def reader(host):
+        seen.append(host.muse_state)
+        return U.row('Muse')
+    U.Cache(tmp_path / 'usage.json', min_age=0, readers=(('Muse', reader),)).refresh()
+    assert seen == [tmp_path / ML.STATE_FILE]
 
 
 # -- Gemini ------------------------------------------------------------------------------------

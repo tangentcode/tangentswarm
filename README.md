@@ -3548,7 +3548,8 @@ and writes the rows to `~/.local/state/tangentswarm/usage.json`. Each row is `{p
 used, limit, unit, resets_at, fetched_at, source, error}`. The sources: Claude from the OAuth
 usage endpoint that Claude Code reads (token from `~/.claude/.credentials.json`), Codex from
 the ChatGPT usage endpoint that the Codex CLI reads (`~/.codex/auth.json`), Muse from `muse
-usage --json`, and Gemini from `agy usage --json` (the Antigravity CLI's account quota command,
+usage --json`, with the local token counts of the Muse session logs next to it
+(`tangentswarm/muselogs.py`, #1077), and Gemini from `agy usage --json` (the Antigravity CLI's account quota command,
 "Gemini Models" group; tangentswarm #377). The module docstring records each source. Credential files must be mode 0600, and no token is logged.
 
 A refresh is a no-op while the cache is younger than `$SWARM_USAGE_MIN_AGE_MIN` minutes

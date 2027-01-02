@@ -1,6 +1,6 @@
 // tangentswarm #434: the bar math of the usage strip, and the <usage-strip> element.
 import {describe, expect, it} from 'vitest'
-import {barOf, clampPct, usedPct} from './usage-bars.ts'
+import {barOf, clampPct, shortCount, usedPct} from './usage-bars.ts'
 import './usage-strip.ts'
 
 const pctWin = (label: string, remaining: number | null, extra = {}) =>
@@ -77,6 +77,52 @@ describe('barOf', () => {
     expect(barOf({name: 'x', windows: [pctWin('w', 0)]}).blocked).toBe(true)
     expect(barOf({name: 'x', windows: [pctWin('w', 1)]}).blocked).toBe(false)
     expect(barOf({name: 'x', blocked: true, windows: []}).blocked).toBe(true)
+  })
+})
+
+// Muse with no subscription data (tangentswarm #1077)
+const tok = (input: number, cached: number, output: number) => ({input, cached, output, total: input + output})
+const museTokens = (week = tok(0, 0, 0)) => ({
+  last_activity_at: Date.UTC(2026, 11, 22, 22, 21) / 1000, windows: [
+    {label: '5-hour', ...tok(0, 0, 0), models: []},
+    {label: '7-day', ...week, models: []},
+    {label: '30-day', ...tok(34196898, 31700000, 123000), models: [{model: 'muse-wonder-1.0', ...tok(34000000, 31700000, 120000)}, {model: null, ...tok(196898, 0, 3000)}]},
+  ]})
+const museAccount = (extra = {}) => ({name: 'Muse (muse CLI)', short: 'Muse', windows: [], tokens: museTokens(),
+  reason: 'subscription percentage unavailable; no usage data (server_sent_no_usage)', ...extra})
+
+describe('Muse token counts (#1077)', () => {
+  it('is the 7-day count, with no line and not unknown', () => {
+    expect(barOf(museAccount())).toMatchObject({text: '0 tokens / 7d', tokens: true, unknown: false, blocked: false, lines: []})
+    expect(barOf(museAccount({tokens: museTokens(tok(1200000, 0, 34000))})).text).toBe('1.2M tokens / 7d')
+    expect([0, 950, 12345].map(shortCount)).toEqual(['0', '950', '12.3K'])
+  })
+  it('gives way to a percentage, and is unknown with no 7-day count', () => {
+    expect(barOf(museAccount({windows: [pctWin('5-hour', 88), pctWin('7-day', 45)]}))).toMatchObject({text: '55%', tokens: false})
+    expect(barOf(museAccount({tokens: undefined}))).toMatchObject({text: 'unknown', unknown: true, tokens: false})
+  })
+  it('draws no bar, and its detail has the windows, the models, the last activity in ET and the note', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update({ok: true, generated_at: 1, accounts: [museAccount()]})
+    const b = el.querySelector('button.ubar')
+    expect(b.textContent).toBe('Muse0 tokens / 7d')
+    expect(b.querySelector('.utrack')).toBeNull()
+    expect(b.classList.contains('unknown')).toBe(false)
+    b.click()
+    const rows = [...el.querySelectorAll('.udw')].map((d: any) => d.textContent)
+    expect(rows.slice(0, 2)).toEqual(['5-hour0 tokensinput 0 (cached 0), output 0', '7-day0 tokensinput 0 (cached 0), output 0'])
+    expect(rows[2]).toBe('30-day34,319,898 tokensinput 34,196,898 (cached 31,700,000), output 123,000')
+    expect(rows[3]).toContain('muse-wonder-1.0')
+    expect(rows[4]).toContain('model not recorded')
+    const text = el.querySelector('.udetail').textContent
+    expect(text).toMatch(/last activity: Tue, Dec 22.*5:21.PM (ET|EST)/)
+    expect(text).toContain('subscription percentage unavailable')
+    expect(text).not.toContain('too low')
+    el.update({ok: true, generated_at: 2, accounts: [museAccount({tokens: {...museTokens(), unreadable: 2, last_activity_at: null}})]})
+    expect(el.querySelector('.udetail').textContent).toContain('could not read 2 logs')
+    expect(el.querySelector('.udetail').textContent).toContain('last activity: none recorded')
+    el.remove()
   })
 })
 

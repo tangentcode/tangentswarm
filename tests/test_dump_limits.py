@@ -336,3 +336,78 @@ def test_codex_is_next_to_claude_and_before_grok(codex):
     _, accts = codex(codex_row(('7-day', 6, NOW + 86400)), 'accounts = { claude = true }\n')
     assert shorts(accts) == ['Claude', 'Codex', 'Grok']
     assert accts[2]['status'] == 'ok'
+
+
+# -- Muse (tangentswarm #1077): the percentage windows, or the local token counts ---------------
+
+def _tok(total, **kw):
+    return dict({'input': total, 'cached': 0, 'output': 0, 'total': total}, **kw)
+
+
+def muse_tokens(week=0, **kw):
+    ws = [_tok(n, window=w, models=[_tok(n, model='muse-wonder')] if n else [])
+          for w, n in (('5-hour', 0), ('7-day', week), ('30-day', 900))]
+    return dict({'windows': ws, 'logs': 3, 'unreadable': 0, 'bad_lines': 0,
+                 'last_activity_at': U.iso(NOW - 86400)}, **kw)
+
+
+@pytest.fixture
+def muse(load, monkeypatch):
+    """muse(row) -> the Muse account of the strip at NOW."""
+    def _muse(r):
+        dl = load()
+        monkeypatch.setattr(dl, 'time', SimpleNamespace(time=lambda: NOW))
+        c = cache()
+        c.path.parent.mkdir(parents=True, exist_ok=True)
+        c._write({'providers': [dict(r, fetched_at=U.iso(NOW - 600))], 'fetched_ts': NOW})
+        (a,) = dl.bar_accounts()
+        return a
+    return _muse
+
+
+def muse_pct(five_reset=NOW + 3600, week_reset=NOW + 86400, **kw):
+    return dict(U._pick('Muse', 'muse-pro', 'muse usage --json',
+                        [('5-hour', 12, U.iso(five_reset)), ('7-day', 55, U.iso(week_reset))]), **kw)
+
+
+NO_USAGE = 'no usage data (server_sent_no_usage)'
+
+
+def test_muse_subscription_data_shows_both_windows_with_resets(muse):
+    a = muse(muse_pct(tokens=muse_tokens()))
+    assert [(w['label'], w['remaining'], w['reset_at']) for w in a['windows']] == \
+        [('5-hour', 88, NOW + 3600), ('7-day', 45, NOW + 86400)]
+    assert (a['status'], a['plan'], a['blocked'], a['as_of']) == ('ok', 'muse-pro', False, NOW - 600)
+    assert 'reason' not in a
+
+
+def test_muse_window_that_reset_after_the_reading_has_no_number(muse):
+    a = muse(muse_pct(five_reset=NOW - 1))
+    assert [w['remaining'] for w in a['windows']] == [None, 45]
+    assert a['status'] == 'ok' and '5-hour window reset' in a['reason']
+    a = muse(muse_pct(five_reset=NOW - 1, week_reset=NOW))
+    assert a['status'] == 'unknown' and a['blocked'] is None
+
+
+@pytest.mark.parametrize('week', [0, 250])
+def test_muse_without_subscription_data_shows_the_token_counts(muse, week):
+    a = muse(U.row('Muse', error=NO_USAGE, tokens=muse_tokens(week)))
+    assert (a['status'], a['windows'], a['blocked'], a['as_of']) == ('ok', [], None, NOW - 600)
+    assert [(w['label'], w['total']) for w in a['tokens']['windows']] == [('5-hour', 0), ('7-day', week), ('30-day', 900)]
+    assert a['tokens']['last_activity_at'] == NOW - 86400
+    assert 'session logs on this host' in a['source']
+    assert 'percentage unavailable' in a['reason'] and 'server_sent_no_usage' in a['reason']
+
+
+def test_muse_with_unreadable_logs_is_unknown_with_both_reasons(muse):
+    a = muse(U.row('Muse', error=NO_USAGE, tokens_error='cannot read any Muse session log'))
+    assert a['status'] == 'unknown' and 'tokens' not in a
+    assert NO_USAGE in a['reason'] and 'cannot read any Muse session log' in a['reason']
+
+
+def test_muse_passes_only_known_token_fields_and_survives_a_bad_shape(muse):
+    t = muse_tokens(5, secret='PROMPT')
+    t['windows'][1].update(secret='PROMPT')
+    assert 'PROMPT' not in json.dumps(muse(U.row('Muse', error=NO_USAGE, tokens=t)))
+    for bad in ('x', {}, {'windows': []}, {'windows': [{'window': '7-day'}]}, {'windows': [3]}):
+        assert muse(U.row('Muse', error=NO_USAGE, tokens=bad))['status'] == 'unknown'

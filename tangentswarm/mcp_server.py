@@ -515,7 +515,8 @@ async def swarm_windows(repo: str | None = None, number: int | None = None, stat
 async def usage_limits() -> dict:
     """Return the usage and rate limits of each account the host has: the AI accounts (Claude,
     Codex, Grok, Muse, Gemini) and the GitHub REST and GraphQL limits. Each has status and
-    windows (remaining, limit, unit, reset_at). status 'unknown' comes with a reason."""
+    windows (remaining, limit, unit, reset_at). status 'unknown' comes with a reason. Muse also has
+    tokens: the local token counts of this host, not a share of the subscription."""
     return await _status(status_client.usage_limits)
 
 
