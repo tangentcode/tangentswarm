@@ -96,6 +96,14 @@ def repo_prefixes():
     return _labels('repo_prefixes')
 
 
+def ci_badge_labels():
+    """{"owner/repo": label} of the CI buttons in the header (tangentswarm #1071): MN for the platform
+    and swarm for the swarm's own repo, then [web] ci_badge_label on top. Keys are lower case. An empty
+    label keeps the default, because a button needs a name."""
+    from tangentswarm import localcfg
+    return {localcfg.MAIN_REPO.lower(): 'MN', localcfg.SWARM_REPO.lower(): 'swarm', **_labels('ci_badge_label')}
+
+
 def utility_windows():
     """The tmux windows that are no agent (tangentswarm #895), so the Table view never shows them
     as an interactive session: [web] utility_windows (DEFAULT_UTILITY_WINDOWS when it is no

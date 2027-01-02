@@ -10,10 +10,9 @@ import { VIEW_MENU_HTML } from './view-menu.ts';
 // boards bar (tangentswarm #633): table-view.ts draws them.
 // tangentswarm #962: three rows. The app bar has the title, the usage strip, the server time and Log
 // out. The header has the display dropdown (view-menu.ts), the Events toggle, the Merge Queue button
-// with #mq-status (what the local Merging runner does, #779), the search box, the server load and the
-// RAM and disk bars (host-bars.ts, #1044).
-// The status line has the last hourly full CI run of main (#918, full-ci.ts) and the held launches
-// (#904, launch-status.ts) at the left, and at the right the active workers, in the color of the
+// with #mq-status (what the local Merging runner does, #779), the search box, the server load, the
+// RAM and disk bars (host-bars.ts, #1044) and the two CI buttons (ci-badges.ts, #1071).
+// The status line has the held launches (#904, launch-status.ts) at the left, and at the right the active workers, in the color of the
 // launcher headroom, and #boards-status (the number of shown tickets).
 // In the Table view the board tabs and #boards-tools move from the boards bar into the table head
 // (#663, main.ts, placeBarItems), and the bar is hidden.
@@ -39,18 +38,15 @@ export const SHELL_HTML = `
     <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
     <server-load id="load" class="load small"></server-load>
     <host-bars id="host-bars" class="host-bars small"></host-bars>
+    <ci-badges id="ci-badges" class="ci-badges small"></ci-badges>
   </header>
   <div id="status-line" class="status-line">
-    <button type="button" id="full-ci" class="full-ci" aria-expanded="false" aria-controls="full-ci-detail" hidden></button>
-    <button type="button" id="swarm-ci" class="full-ci" aria-expanded="false" aria-controls="swarm-ci-detail" hidden></button>
     <div id="launch-held" class="launch-held" hidden></div>
     <div class="status-end">
       <span id="agents-active" class="launch-status" hidden></span>
       <span id="boards-status" class="muted" hidden></span>
     </div>
   </div>
-  <div id="full-ci-detail" class="full-ci-detail" hidden></div>
-  <div id="swarm-ci-detail" class="full-ci-detail" hidden></div>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">

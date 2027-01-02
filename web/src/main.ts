@@ -18,7 +18,7 @@ import { effectiveStatus, toneAttr } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { heldHtml, launchIndicator } from './launch-status.ts';
-import { fullCiHtml, fullCiIndicator } from './full-ci.ts';
+import './ci-badges.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -576,27 +576,11 @@ function paintLaunch() {
   launchHeldEl.hidden = !html;
 }
 
-// ---- the last hourly full CI run of main (#918), and that of tangentswarm itself (#1026) -------
-const fullCiParts = [
-  { id: 'full-ci', key: 'full_ci', label: 'full CI' },
-  { id: 'swarm-ci', key: 'swarm_ci', label: 'swarm tests' },
-].map((p) => ({ ...p, el: document.querySelector(`#${p.id}`), detail: document.querySelector(`#${p.id}-detail`), open: false, drawn: '' }));
-
+// ---- the last hourly full CI run of main (#918) and of tangentswarm itself (#1026), in the header (#1071)
+const ciBadgesEl = document.querySelector('#ci-badges');
 function paintFullCi() {
-  for (const p of fullCiParts) {
-    const run = last && last[p.key];
-    const s = fullCiIndicator(run, p.label);
-    const html = s ? fullCiHtml(run) : '';
-    p.el.hidden = !s;
-    p.el.className = `full-ci ${s ? s.cls : ''}`;
-    p.el.textContent = s ? s.text : '';
-    p.el.title = s ? s.title : '';
-    if (p.drawn !== html) p.detail.innerHTML = p.drawn = html;
-    p.detail.hidden = !(p.open && html);
-    p.el.setAttribute('aria-expanded', String(!p.detail.hidden));
-  }
+  ciBadgesEl.update(last);
 }
-for (const p of fullCiParts) p.el.addEventListener('click', () => { p.open = !p.open; paintFullCi(); });
 
 // A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
 function iconClick(e) {
@@ -1497,5 +1481,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#app-bar', '#merged-chart', 'header', '#status-line', '#full-ci-detail', '#swarm-ci-detail', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#app-bar', '#merged-chart', 'header', '#status-line', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();

@@ -364,7 +364,7 @@ tangentswarm/
   dictationci.py   the steps of the dictation run: mna, Piper, an STT service, the drive (#839)
   testpg.py        run one command against a throwaway Postgres server (the auth-postgres group, #838)
   mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
-  fullci.py        the last hourly full CI run of main, for the top of the status page (#918)
+  fullci.py        the last hourly full CI run of main and the one that goes on now, for the status page (#918, #1071)
   launchstatus.py  the launcher status at the top of the status page: start headroom, held launches (#904)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```

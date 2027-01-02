@@ -3,13 +3,16 @@ import configparser
 import contextlib
 import fcntl
 import json
+import os
 import shlex
+import time
 import urllib.error
 from pathlib import Path
 
 import pytest
 
 from tangentswarm import alerts, board, deploy as D, fullci, hourlyci as H, webhook
+from tangentswarm.localtests import _started_at
 
 ROOT = Path(__file__).resolve().parents[1]
 A, B = 'a' * 40, 'b' * 40
@@ -257,6 +260,51 @@ def test_the_status_page_gets_the_record(world):
     assert [s['name'] for s in got['suites']] == ['test_x.py', 'test_y.py']  # the red files
     world.run(Suite(main=B))
     assert [(s['name'], s['status']) for s in fullci.own()['suites']] == [('pytest', 'pass')]
+
+
+def test_the_status_page_gets_the_run_that_goes_on_now(world):
+    world.t = time.time()  # the start of a run is compared with the start of the process that holds the lock
+    seen = []
+
+    class Seen(Suite):
+        def tests(self, *a, **kw):
+            seen.append(fullci.own())
+            return super().tests(*a, **kw)
+    world.run(Seen())
+    first = seen[0]
+    assert (first['repo'], first['status'], first['suites']) == (H.REPO, 'none', [])  # no earlier result
+    assert (first['running']['sha'], first['running']['subject'], first['running']['started']) == (A, 'Merge x', world.t)
+    assert fullci.own()['running'] is None and fullci.own()['status'] == 'pass'
+    world.run(Seen(main=B))
+    assert (seen[1]['status'], seen[1]['sha'], seen[1]['running']['sha']) == ('pass', A, B)  # with the last result
+    assert fullci.own()['running'] is None
+
+
+@contextlib.contextmanager
+def held():
+    H.state_dir().mkdir(parents=True, exist_ok=True)
+    with open(H.state_dir() / 'run.lock', 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def test_the_start_of_a_killed_run_is_not_a_run(world):
+    def mark(**kw):
+        (H.state_dir() / 'running.json').write_text(json.dumps({'sha': A, 'started': time.time(), **kw}))
+    with held():
+        assert fullci.own() is None  # a check that did not start a run
+        mark()
+        assert fullci.own()['running']['sha'] == A
+        mark(finished=time.time())
+        assert fullci.own() is None  # the tests are over: it sends the report
+        mark(started=_started_at(os.getpid()) - 60)
+        assert fullci.own() is None  # the start of a killed run, and a new process that checks
+        (H.state_dir() / 'running.json').write_text('{"sha"')
+        assert fullci.own() is None
+    mark()
+    assert fullci.own() is None  # nobody holds the lock
+    (H.state_dir() / 'run.lock').unlink()
+    assert fullci.own() is None
 
 
 @pytest.mark.parametrize('value, want', [('7', 7), ('0', None), ('"7"', None), ('true', None), (None, None)])
