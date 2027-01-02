@@ -141,3 +141,25 @@ def test_takes_no_arguments(mp, tmp_path):
     out = io.StringIO()
     assert mp.run(['x'], str(tmp_path / 'e.sqlite'), out=out) == 2
     assert json.loads(out.getvalue())['ok'] is False
+
+
+def test_gives_the_title_and_the_closed_tickets_of_the_body(mp, tmp_path):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    p = closed(SW, 5, NOW - 60)
+    p['pull_request'].update(title='Show <b>merged</b> PRs', body='Fixes #3, closes: tangentcode/platform#9\nFixes #3')
+    hook(st, 'a', p, NOW - 50)
+    _, got = read(mp, db)
+    assert got['merges'] == [{'repo': SW, 'n': 5, 'at': NOW - 60, 'title': 'Show <b>merged</b> PRs',
+                              'closes': [f'{SW}#3', f'{PL}#9']}]
+
+
+@pytest.mark.parametrize('text,refs', [
+    (None, []),
+    ('See #3. It fixes nothing. prefixes #4', []),
+    ('<!-- Fixes #1 -->\n```\nFixes #2\n```\n`Closes #3`\nResolved #4', [f'{SW}#4']),
+    ('Fixes https://github.com/tangentcode/platform/issues/12', [f'{PL}#12']),
+    ('Closes #50\nCloses #507', [f'{SW}#50', f'{SW}#507']),
+])
+def test_closing_refs(mp, text, refs):
+    assert mp.closing_refs(text, SW) == refs

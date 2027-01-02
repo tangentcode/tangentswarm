@@ -37,6 +37,7 @@ import { wireColHover } from './col-hover.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
 import { drawBoards, fallbackNote, gsLoader, readPetri, writePetri } from './petri-board.ts';
 import { createMergeQueue } from './merge-queue-modal.ts';
+import { createMergedHistory } from './merged-history.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -236,6 +237,19 @@ const MERGED_API = '/status/api/merged';
 const MERGED_MS = 60000;
 const mergedEl = document.querySelector('#merged-chart');
 let mergedLoading = false;
+// The list of the merged PRs by board (#1074, merged-history.ts): a click on the chart's total
+// opens or closes it. Its range is the Done window of the Table view, in every view.
+const mergedHistory = createMergedHistory(app, {
+  fetch: apiFetch,
+  days: () => tableOpts.doneDays,
+  // Escape is for what is over the list: the worker pane, the event history, the Merge Queue
+  covered: () => !!(view || hist.key || mergeQueue.isOpen()),
+  onToggle: (open) => mergedEl.setHistoryOpen(open),
+  opener: () => mergedEl.querySelector('[data-act="history"]'),
+  // the head of the table, with the Done dropdown, wherever that is in it (#1070)
+  below: () => (tableEl.hidden ? null : tableEl.querySelector('thead, .tv-headbar')),
+});
+mergedEl.addEventListener('merged-history', () => mergedHistory.toggle());
 async function loadMerged() {
   if (mergedLoading || !mergedEl) return;
   mergedLoading = true;
@@ -244,6 +258,7 @@ async function loadMerged() {
     const data = await res.json();
     if (!res.ok && data.ok) data.ok = false;
     mergedEl.update(data);
+    mergedHistory.refresh();   // does nothing while the list is closed
   } catch (e) {
     mergedEl.fail(e.message);
   } finally { mergedLoading = false; }
@@ -1004,6 +1019,7 @@ function setTableOpts(o) {
   tableOpts = o;
   writeTableOpts(tableStore, o);
   renderBoards();
+  mergedHistory.draw();   // it follows the Done window (#1074)
 }
 // Another tab changed the stored options (the label filter, #719, the hidden columns, the sort):
 // read them again, so the next click here starts from them and does not write back an old state.
@@ -1011,6 +1027,7 @@ window.addEventListener('storage', (e) => {
   if (e.key !== TABLE_KEY && e.key !== null) return;
   tableOpts = readTableOpts(tableStore);
   renderBoards();
+  mergedHistory.draw();
 });
 let boardsData = null;
 let boardsLoading = false;
@@ -1271,6 +1288,7 @@ function showView(v) {
   if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);
   if (boards && boardsData) renderBoards();
   if (boards) fitBoards(boardsEl, document.querySelector('#events-dock'));
+  mergedHistory.place();
   if (boards && !boardsData && !wsLive) loadBoards();
   wsSendBoards();
 }

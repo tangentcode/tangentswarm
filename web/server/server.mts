@@ -1,7 +1,7 @@
 // web/server: read-only JSON API (and live push) for the swarm status page, served under /status/.
 // Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
 //
-// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged,why} (and health).
+// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged,merged/history,why} (and health).
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // tangentswarm #781: the Merge Queue modal's two writes, /status/api/merge-queue/order and
 // /status/api/merge-queue/cancel, take a POST too: login cookie, same origin, JSON
@@ -85,6 +85,7 @@ import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
 import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-input-api.mts';
 import { createWhy } from './why.mts';
+import { chartAnswer, historyAnswer } from './merged-history.mts';
 import { logGql, usedUp } from './gql-log.mts';
 import { createLoadHistory, uptimeBody } from './load-history.mts';
 import { createHostHistory, readHost } from './host-history.mts';
@@ -107,7 +108,7 @@ const LIMITS_TIMEOUT_MS = 75000;
 const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
-  '/status/api/events', '/status/api/touched', '/status/api/issue-events', '/status/api/merged',
+  '/status/api/events', '/status/api/touched', '/status/api/issue-events', '/status/api/merged', '/status/api/merged/history',
   MQ_READ,
   '/status/api/why',
 ]);
@@ -205,6 +206,15 @@ const getWhy = createWhy((refs) => runDump(WHY_CARD, DUMP_TIMEOUT_MS, refs) as P
 const MERGED_PRS = path.join(HERE, 'merged_prs.py');
 const MERGED_CACHE_MS = Math.max(10000, Number(process.env.STATUS_MERGED_CACHE_MS || 60000));
 const getMerged = makeCache(MERGED_PRS, MERGED_CACHE_MS);
+// /status/api/merged/history (#1074): the same merges with the title, the board and the closed
+// tickets, read when the history is open. The boards come from the board cache and the swarm
+// snapshot as they are: this never starts a board read, so it spends no GitHub quota.
+async function getMergedHistory() {
+  const [r, list] = await Promise.all([getMerged(), getBoardList()]);
+  let cfg: any = {};
+  try { cfg = JSON.parse(list.body); } catch { /* the cached boards still show, with default labels */ }
+  return { status: r.status, body: historyAnswer(r.body, cfg, boardCache, readP4Snapshot()) };
+}
 
 // ---- ticket titles and PRs (GitHub REST, cached) ---------------------------------------
 const GH_API = 'https://api.github.com';
@@ -1390,6 +1400,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/status/api/merged') {
     const r = await getMerged();
+    return send(res, r.status, chartAnswer(r.body), req.method);
+  }
+  if (p === '/status/api/merged/history') {
+    const r = await getMergedHistory();
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/issue-events') {

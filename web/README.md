@@ -27,7 +27,7 @@ move an issue card.
   - `transcript?...`
   - `boards[?board=N|owner/N|all]`
   - `events` (the events panel, below)
-  - `merged` (the merged-PRs chart, below)
+  - `merged` (the merged-PRs chart, below) and `merged/history` (the list of the merged PRs, below)
   - `merge-queue` (the Merge Queue modal, below)
   - `why?refs=owner/repo#n,...` (why a Table row waits, below)
 - The top of the page has three rows (tangentswarm #962, `src/shell.ts`), the same in every view:
@@ -452,6 +452,21 @@ move an issue card.
     again. The server caches the answer for 60 s (`STATUS_MERGED_CACHE_MS`) and the page reads
     it each 60 s. There is no GitHub call, so a page load spends no API quota. There is no
     backfill: a merge from before the events DB had webhooks does not show.
+- The list of the merged PRs (tangentswarm #1074, `src/merged-history.ts`): a click on the total of
+  the chart ("46 in 2d") opens it, and a second click, its close button or Escape closes it. It
+  lies over the page under the status line, so nothing moves. In the Table view it starts under the
+  head of the table, so the Done dropdown stays in reach.
+  - Each PR has its title, a link, its merge time in the display time zone and a link to each
+    ticket it closed, or "closed no ticket". The newest is first in each board.
+  - The range is the Done window of the Table view (`#table-done`), in every view. The list says
+    its own range, because the chart can show another window. It changes at once with the dropdown.
+  - The groups are boards, in the order of the board tabs, never repos. A PR is in one group: the
+    first board that has its card, else the first board that has the card of a ticket it closed,
+    else "No board", the last group.
+  - The data is `/status/api/merged/history` (`server/merged-history.mts`): the merges of
+    `merged_prs.py`, joined with the board cache and the swarm's snapshot as they are. It starts
+    no board read, so it spends no GitHub quota. The tickets are the ones on the PR's card; a PR
+    with no card uses the closing keywords of its body ("Fixes #3") from the stored webhook.
 - Each bar has a short title: Claude, Codex, Grok, Muse, Gemini, GitHub, minbot (the minbot GitHub
   App) and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
   any of them, keyed `claude`, `codex`, `grok`, `muse`, `gemini`, `gh`, `minbot` or `talk`
@@ -723,6 +738,7 @@ and `web/src/table-layout.test.mts` (the head of the Table view always renders a
 and `web/server/card-labels.test.mts` and `web/src/label-pill.test.mts` (every GitHub label shows, with no allowlist, #871),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
+and `web/src/merged-history.test.mts` and `web/server/merged-history.test.mts` (the list of the merged PRs by board, #1074),
 and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Merging" column, #690; a board whose option is still named "Staging" shows that name, #795).
 `web/src/column-tint.test.mts` tests the tint of the column backgrounds (#999).

@@ -5,9 +5,13 @@
 The Node server runs this with no arguments and caches the answer, so a page load never calls
 GitHub. It is read-only: the events DB is opened with mode=ro. It prints one JSON object:
 
-  {"ok", "generated_at", "since", "merges": [{"repo": "owner/repo", "n": 12, "at": <epoch s>}, ...]}
+  {"ok", "generated_at", "since", "merges": [{"repo": "owner/repo", "n": 12, "at": <epoch s>,
+    "title": "...", "closes": ["owner/repo#3", ...]}, ...]}
 
-oldest first, for the last DAYS days.
+oldest first, for the last DAYS days. "title" and "closes" are for the history of merged PRs
+(#1074, merged-history.mts); each is left out when there is none. "closes" comes from the closing
+keywords of the PR body (closing_refs): the server uses it when the card of
+the PR has no ticket, or there is no card.
 
 The source is the 'received' row of each pull_request webhook with action 'closed' and a good
 signature: the swarm stores the body of every delivery. A row counts only when the payload says
@@ -23,6 +27,7 @@ before the DB had webhooks is not shown.
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -39,9 +44,26 @@ Q = ("SELECT id, received, "
      "json_extract(CAST(body AS TEXT), '$.pull_request.merged') AS merged, "
      "json_extract(CAST(body AS TEXT), '$.pull_request.merged_at') AS merged_at, "
      "json_extract(CAST(body AS TEXT), '$.pull_request.base.ref') AS base, "
+     "json_extract(CAST(body AS TEXT), '$.pull_request.title') AS title, "
+     "json_extract(CAST(body AS TEXT), '$.pull_request.body') AS text, "
      "json_extract(CAST(body AS TEXT), '$.repository.default_branch') AS default_branch "
      "FROM events WHERE event = 'pull_request' AND action = 'closed' AND stage = 'received' "
      "AND sig_ok = 1 AND received >= ? AND json_valid(CAST(body AS TEXT)) ORDER BY id")
+
+
+# What GitHub does not read as a closing keyword: HTML comments, code blocks and inline code.
+NOT_TEXT = re.compile(r'<!--.*?-->|^ {0,3}(```|~~~).*?(?:^ {0,3}\1|\Z)|`[^`\n]*`', re.S | re.M)
+CLOSING = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+'
+                     r'(?:([\w.-]+/[\w.-]+)?#(\d+)|https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+))\b', re.I)
+
+
+def closing_refs(text, repo):
+    """The issues that a PR body of repo closes ("Fixes #3", "Closes o/r#4"), "owner/repo#n", each once."""
+    out = {}
+    for a, n, b, m in CLOSING.findall(NOT_TEXT.sub(' ', text if isinstance(text, str) else '')):
+        ref = f'{a or b or repo}#{int(n or m)}'
+        out.setdefault(ref.lower(), ref)
+    return list(out.values())
 
 
 def epoch(iso):
@@ -55,7 +77,7 @@ def epoch(iso):
 
 
 def merges(rows, since):
-    """One {repo, n, at} per merged PR of rows (see the module doc), oldest first."""
+    """One {repo, n, at, title?, closes?} per merged PR of rows (see the module doc), oldest first."""
     seen = {}
     for r in rows:
         repo, n = r.get('repo'), r.get('n')
@@ -72,6 +94,11 @@ def merges(rows, since):
         k = (repo.lower(), n)
         if k not in seen or at < seen[k]['at']:
             seen[k] = {'repo': repo, 'n': n, 'at': round(float(at), 3)}
+            if isinstance(r.get('title'), str) and r['title']:
+                seen[k]['title'] = r['title']
+            refs = closing_refs(r.get('text'), repo)
+            if refs:
+                seen[k]['closes'] = refs
     return sorted(seen.values(), key=lambda m: (m['at'], m['repo'].lower(), m['n']))
 
 
