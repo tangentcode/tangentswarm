@@ -7,6 +7,7 @@ temp dirs."""
 import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,7 +85,7 @@ def test_configured_accounts_that_fail_stay_unknown_with_the_reason(load, tmp_pa
               f'sudo = "{missing(tmp_path, "sudo")}"\nminbot = "{missing(tmp_path, "minbot")}"\n'
               'minbot_user = "minbot"\n')
     accts = {a['short']: a for a in dl.bar_accounts()}
-    assert list(accts) == ['Claude', 'Gemini', 'GitHub', 'minbot', 'Codex', 'Talk']
+    assert list(accts) == ['Claude', 'Codex', 'Gemini', 'GitHub', 'minbot', 'Talk']
     for a in accts.values():
         assert a['status'] == 'unknown' and a['reason'], a
     assert 'credentials' in accts['Claude']['reason']
@@ -207,7 +208,7 @@ def test_web_accounts_turns_an_account_on_or_off(load, tmp_path):
               f'codex = "{missing(tmp_path, "codex")}"\n'
               'accounts = { talk = false, minbot = true }\n')
     accts = {a['short']: a for a in dl.bar_accounts()}
-    assert list(accts) == ['minbot', 'Codex']
+    assert list(accts) == ['Codex', 'minbot']
     assert accts['minbot']['status'] == 'unknown' and accts['minbot']['reason'] == 'not configured'
 
 
@@ -239,3 +240,99 @@ def test_a_used_up_counter_that_rate_limit_hides_is_shown(load, tmp_path, monkey
     gql = [(w['remaining'], w['limit'], w['reset_at'], w['blocked']) for w in a['windows'] if w['key'] == 'graphql']
     assert gql == [(3942, 5000, now + 2700, False), (0, 5000, now + 300, True)] and a['blocked'] is True
     assert list(dl.gql_log_buckets()) == [iso(now + 900)]  # the minbot fallback skips the gh login's lines
+
+
+# -- Codex (tangentswarm #1076): the windows of its swarm-usage row ----------------------------
+
+def codex_row(*windows, **kw):
+    """A Codex row as usage.read_codex writes it, from (label, used, resets_at epoch) windows."""
+    r = U._pick('Codex', 'prolite', 'chatgpt.com/backend-api/wham/usage',
+                [(lb, used, U.iso(reset)) for lb, used, reset in windows])
+    return dict(r, fetched_at=U.iso(NOW - 600), **kw)
+
+
+@pytest.fixture
+def codex(load, tmp_path, monkeypatch):
+    """codex(row) -> (the Codex account of the strip, every account); None writes no cache file."""
+    def _codex(row, web=''):
+        dl = load(f'codex = "{missing(tmp_path, "codex")}"\n' + web)
+        monkeypatch.setattr(dl, 'time', SimpleNamespace(time=lambda: NOW))
+        monkeypatch.setattr(dl, 'run', lambda *a, **k: pytest.fail('the page runs no Codex command'))
+        if row is not None:
+            c = cache()
+            c.path.parent.mkdir(parents=True, exist_ok=True)
+            c._write({'providers': [row], 'fetched_ts': NOW})
+        accts = dl.bar_accounts()
+        return next((a for a in accts if a['short'] == 'Codex'), None), accts
+    return _codex
+
+
+def wins(a):
+    return [(w['label'], w['remaining'], w['reset_at'], w['blocked']) for w in a['windows']]
+
+
+def test_codex_shows_every_window_with_its_reset_the_plan_and_the_read_time(codex):
+    a, _ = codex(codex_row(('5-hour', 92, NOW + 3600), ('7-day', 30, NOW + 86400)))
+    assert (a['status'], a['plan'], a['as_of'], a['blocked']) == ('ok', 'prolite', NOW - 600, False)
+    assert wins(a) == [('5-hour', 8, NOW + 3600, False), ('weekly', 70, NOW + 86400, False)]
+    assert 'wham/usage' in a['source'] and 'reason' not in a
+
+
+def test_codex_weekly_only_invents_no_other_window(codex):
+    a, _ = codex(codex_row(('7-day', 6, NOW + 86400)))
+    assert wins(a) == [('weekly', 94, NOW + 86400, False)]
+
+
+def test_codex_at_its_limit_is_blocked(codex):
+    a, _ = codex(codex_row(('5-hour', 100, NOW + 60), ('7-day', 30, NOW + 86400)))
+    assert a['blocked'] is True
+
+
+def test_a_codex_row_with_no_window_list_shows_its_one_window(codex):
+    r = codex_row(('7-day', 6, NOW + 86400))
+    del r['windows']
+    assert wins(codex(r)[0]) == [('weekly', 94, NOW + 86400, False)]
+
+
+def test_an_expired_codex_window_has_no_number_and_the_other_one_stays(codex):
+    a, _ = codex(codex_row(('5-hour', 100, NOW), ('7-day', 30, NOW + 86400)))
+    assert wins(a) == [('5-hour', None, None, None), ('weekly', 70, NOW + 86400, False)]
+    assert (a['status'], a['blocked']) == ('ok', False) and '5-hour window reset' in a['reason']
+
+
+def test_codex_with_only_expired_windows_is_unknown_until_a_newer_reading(codex):
+    a, _ = codex(codex_row(('7-day', 6, NOW - 1)))
+    assert a['status'] == 'unknown' and 'weekly window reset' in a['reason'] and a['as_of'] == NOW - 600
+    assert all(w['remaining'] is None for w in a['windows'])
+    a, _ = codex(codex_row(('7-day', 1, NOW + 7 * 86400)))
+    assert a['status'] == 'ok' and wins(a) == [('weekly', 99, NOW + 7 * 86400, False)]
+
+
+@pytest.mark.parametrize('row, why', [
+    (None, 'no swarm-usage row yet'),
+    (U.row('Codex', error='HTTP 401', fetched_at=U.iso(NOW)), 'HTTP 401'),
+    (U.row('Codex', error=U.NO_SOURCE, fetched_at=U.iso(NOW)), 'no ChatGPT login'),
+])
+def test_codex_without_a_reading_is_unknown_with_the_reason(codex, row, why):
+    a, _ = codex(row)
+    assert (a['status'], a['windows']) == ('unknown', []) and why in a['reason']
+
+
+def test_codex_with_a_broken_cache_file_is_unknown(codex):
+    c = cache()
+    _broken(c.path, 'not json')
+    a, _ = codex(None)
+    assert a['status'] == 'unknown' and 'usage.json: not JSON' in a['reason']
+
+
+def test_codex_stays_hidden_when_it_is_off_or_not_set(codex, load):
+    r = codex_row(('7-day', 6, NOW + 86400))
+    assert codex(r, 'accounts = { codex = false }\n') == (None, [])
+    assert load().bar_accounts() == []                       # a cache row alone does not show it
+
+
+def test_codex_is_next_to_claude_and_before_grok(codex):
+    cache().push(U.parse_push(GROK, NOW))
+    _, accts = codex(codex_row(('7-day', 6, NOW + 86400)), 'accounts = { claude = true }\n')
+    assert shorts(accts) == ['Claude', 'Codex', 'Grok']
+    assert accts[2]['status'] == 'ok'

@@ -20,9 +20,10 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
           /status reads. The token is tokens.access_token (and tokens.account_id) in
           ~/.codex/auth.json (chmod 600), written by `codex login`. An API-key login has no plan
           usage: "no source". The Codex CLI renews the token when it runs; a stale token gives
-          "HTTP 401". tcode has no ~/.codex/auth.json today (`codex login status`: "Not logged
-          in", 2026-12-08), so Codex shows "no source" until someone runs `codex login` there
-          with the ChatGPT account (#376).
+          "HTTP 401". With no ~/.codex/auth.json Codex shows "no source" until someone runs
+          `codex login` with the ChatGPT account (#376). The answer names its windows primary and
+          secondary, not 5-hour and weekly, and one can be null: the label comes from the
+          duration, and only a reported window is in the row (#1076).
   Muse    `muse usage --json`, the Muse CLI's own command (no model turn), run on the host.
           It prints {"allowance": SubscriptionUsage or null, "reason", "hint"}. The shape of
           SubscriptionUsage comes from `muse schema generate-json-schema --experimental`:

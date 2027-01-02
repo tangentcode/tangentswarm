@@ -450,7 +450,7 @@ display_timezone = "America/New_York"
 # gh = "gh"                                         # unset: GitHub shows when gh is on PATH
 # gh_label = "gh login"
 # agy = "agy"                                       # unset: no Gemini bar
-# codex = "codex"                                   # unset: no Codex bar
+# codex = "codex"                                   # unset: no Codex bar; the numbers come from swarm-usage
 # claude_credentials = "~/.claude/.credentials.json"  # unset: Claude shows when this file exists
 # minbot = "/opt/minbot/venv/bin/minbot"            # minbot and minbot_user unset: no minbot bar
 # minbot_user = "minbot"
@@ -459,9 +459,9 @@ display_timezone = "America/New_York"
 # Grok shows when the usage push key file exists or a row was pushed. Muse shows when the
 # swarm-usage cache has a Muse row from the muse CLI.
 # Turn an account on or off by hand (true: always show it, false: never). Keys (as in
-# bar_labels): claude, grok, muse, gemini, gh, minbot, codex, talk.
+# bar_labels): claude, codex, grok, muse, gemini, gh, minbot, talk.
 # accounts = { codex = false, grok = true }
 # The short title of each bar of the usage strip. The defaults are in webconfig.DEFAULT_BAR_LABELS:
-# claude "Claude", grok "Grok", muse "Muse", gemini "Gemini", gh "GitHub", minbot "minbot",
-# codex "Codex", talk "Talk". Replace any of them here. An empty or unknown key is ignored.
+# claude "Claude", codex "Codex", grok "Grok", muse "Muse", gemini "Gemini", gh "GitHub", minbot "minbot",
+# talk "Talk". Replace any of them here. An empty or unknown key is ignored.
 # bar_labels = { minbot = "minbot", talk = "Talk" }

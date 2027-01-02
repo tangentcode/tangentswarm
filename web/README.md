@@ -439,9 +439,9 @@ move an issue card.
     again. The server caches the answer for 60 s (`STATUS_MERGED_CACHE_MS`) and the page reads
     it each 60 s. There is no GitHub call, so a page load spends no API quota. There is no
     backfill: a merge from before the events DB had webhooks does not show.
-- Each bar has a short title: Claude, Grok, Muse, Gemini, GitHub, minbot (the minbot GitHub
-  App), Codex and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
-  any of them, keyed `claude`, `grok`, `muse`, `gemini`, `gh`, `minbot`, `codex` or `talk`
+- Each bar has a short title: Claude, Codex, Grok, Muse, Gemini, GitHub, minbot (the minbot GitHub
+  App) and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
+  any of them, keyed `claude`, `codex`, `grok`, `muse`, `gemini`, `gh`, `minbot` or `talk`
   (`webconfig.bar_labels()`, tangentswarm #661).
 - The strip shows only the accounts that are configured on this host (tangentswarm #659), so a
   host that does not use a provider gets no empty "unknown" bar for it. `dump_limits.py`
@@ -453,8 +453,9 @@ move an issue card.
   account whose check fails (a timeout, an expired token, a missing file) still shows, as
   "unknown" with the reason. `[web] accounts = { codex = false, grok = true }` turns an account
   on or off by hand, with the keys of `[web] bar_labels` (`tangentswarm/config.example.toml`). With no account, the strip is hidden.
-- Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
-  `dump_limits.py` as a file read. Grok has no host source: a MethBot routine POSTs its row to
+- Codex, Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
+  `dump_limits.py` as a file read. The Codex detail shows every window that the row reports
+  (5-hour, weekly); a window that reset after the last reading shows no number (#1076). Grok has no host source: a MethBot routine POSTs its row to
   swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
   (chmod 600, 32+ characters). With no key file the push answers 503 and Grok stays "unknown".
   This page itself still serves only `GET`/`HEAD`.
@@ -708,7 +709,7 @@ and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pendi
 `web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `web/src/markdown.test.mts` tests the Markdown of the transcript messages and its safety (#949).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_status_snapshotter.py` tests the screen cache and `dump_status.py --serve` (#966). `pytest tests/test_launchstatus.py` tests the launcher status (#904). `pytest tests/test_usage_push.py` tests the Grok push and the
-Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
+Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659) and the Codex windows (#1076). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.
 

@@ -584,7 +584,7 @@ def dump_limits(monkeypatch, tmp_path):
 def test_bar_accounts_default_titles(dump_limits):
     dl = dump_limits('[project]\nnumber = 4\n')
     accts = dl.bar_accounts()
-    assert [a['name'] for a in accts] == ['claude', 'grok', 'muse', 'gemini', 'gh', 'minbot', 'codex', 'talk']
+    assert [a['name'] for a in accts] == ['claude', 'codex', 'grok', 'muse', 'gemini', 'gh', 'minbot', 'talk']
     shorts = {a['name']: a['short'] for a in accts}
     assert shorts == dl.webconfig.DEFAULT_BAR_LABELS
     assert shorts['minbot'] == 'minbot' and shorts['talk'] == 'Talk'

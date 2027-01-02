@@ -170,6 +170,25 @@ describe('<usage-strip>', () => {
     el.remove()
   })
 
+  it('shows the used share, the reset in ET and the read time of each Codex window (#1076)', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    const reset = Date.UTC(2027, 0, 8, 1, 7) / 1000
+    el.update({ok: true, generated_at: 1, accounts: [{name: 'Codex CLI (local)', short: 'Codex', plan: 'prolite', source: 'wham/usage',
+      as_of: Date.UTC(2027, 0, 2, 18, 45) / 1000, reason: 'the 5-hour window reset after the last reading',
+      windows: [pctWin('5-hour', null), pctWin('weekly', 94, {reset_at: reset})]}]})
+    expect(el.querySelector('.upct').textContent).toBe('6%')
+    el.querySelector('button.ubar').click()
+    const rows = [...el.querySelectorAll('.udw')].map((d: any) => d.textContent)
+    expect(rows[0]).toBe('5-hourunknown')
+    expect(rows[1]).toContain('weekly6% used, 94% left')
+    expect(rows[1]).toMatch(/resets Thu, Jan 7.*8:07.PM (ET|EST)/)
+    const text = el.querySelector('.udetail').textContent
+    expect(text).toContain('plan prolite')
+    expect(text).toMatch(/source: wham\/usage · as of Sat, Jan 2.*1:45.PM (ET|EST)/)
+    el.remove()
+  })
+
   it('escapes the text of an answer', () => {
     const el = document.createElement('usage-strip') as any
     document.body.append(el)

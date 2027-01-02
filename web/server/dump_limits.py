@@ -15,8 +15,7 @@ Sources:
                                costs no quota). The status service runs with NoNewPrivileges,
                                so sudo is refused there; then the last GraphQL reading in the
                                swarm gql.log for the minbot reset bucket is shown, marked stale.
-  Codex CLI                    `codex login status`.
-  Grok, Muse                   the rows of tangentswarm.usage (swarm-usage): its cache file and the
+  Codex, Grok, Muse            the rows of tangentswarm.usage (swarm-usage): its cache file and the
                                rows MethBot pushes to /api/usage/push, read with
                                usage.Cache.public (a file read: no fetch, no command). A missing
                                row or a row with an error is "unknown"; no number is guessed.
@@ -56,8 +55,7 @@ MINBOT = webconfig.get("minbot")                  # the minbot CLI; optional
 MINBOT_USER = webconfig.get("minbot_user")        # the user that may run it; optional
 AGY_SET = webconfig.get("agy")                    # unset: no Gemini account
 AGY = AGY_SET or "agy"
-CODEX_SET = webconfig.get("codex")                # unset: no Codex account
-CODEX = CODEX_SET or "codex"
+CODEX_SET = webconfig.get("codex")                # unset: no Codex account (the command is not run here)
 CLAUDE_CREDS_SET = webconfig.path("claude_credentials")  # unset: shown when the default file exists
 CLAUDE_CREDS = CLAUDE_CREDS_SET or os.path.expanduser("~/.claude/.credentials.json")
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -267,16 +265,7 @@ def github_minbot(user_acct):
                    reason="live read unavailable to this service (%s) and no minbot reading in gql.log" % why)
 
 
-# ---------------------------------------------------------------- Codex, API keys
-def codex():
-    name, api, src = "Codex CLI (local)", "OpenAI ChatGPT login", "`codex login status`"
-    code, out, err = run([CODEX, "login", "status"], timeout=20)
-    text = (out + err).strip()
-    if re.search(r"not logged in", text, re.I):
-        return account(name, api, src, "unknown", reason="Codex CLI is not logged in on this host; no local quota source")
-    return account(name, api, src, "unknown", reason="Codex CLI has no local quota readout")
-
-
+# ---------------------------------------------------------------- API keys
 def anthropic_api_key():
     name, api, src = "Anthropic API key (Talk)", "Anthropic API (pay-as-you-go key)", "key file presence only"
     if not TALK_KEY:
@@ -290,7 +279,7 @@ def anthropic_api_key():
     return account(name, api, src, "unknown", reason="no free usage/limit endpoint for a regular Anthropic API key")
 
 
-# ---------------------------------------------------------------- Grok, Muse (swarm-usage rows)
+# ---------------------------------------------------------------- Codex, Grok, Muse (swarm-usage rows)
 USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed by a bot routine"),
               ("Muse", "Muse (muse CLI)", "Muse subscription (`muse usage --json`)"))
 
@@ -352,11 +341,54 @@ def read_usage_rows():
         return {}, e
 
 
+def cache_error(err):
+    return "cannot read: %s" % (err if isinstance(err, CacheUnreadable) else err.__class__.__name__)
+
+
+CODEX_NAME, CODEX_API = "Codex CLI (local)", "OpenAI ChatGPT login"
+CODEX_LABELS = {"7-day": "weekly"}                # the window labels of tangentswarm.usage, as the page says them
+
+
+def codex(read=None):
+    """The Codex account from the swarm-usage row, with every window that the row reports
+    (tangentswarm #1076). A file read only: no Codex command, no token.
+
+    A window whose reset time has passed since the reading has no number: the old percentage is
+    no longer true. With no window left the account is "unknown"."""
+    rows, err = read or read_usage_rows()
+    if err is not None:
+        return account(CODEX_NAME, CODEX_API, "swarm-usage cache", "unknown", reason=cache_error(err), short="Codex")
+    r = rows.get("Codex") or {}
+    a = from_usage("Codex", CODEX_NAME, CODEX_API, rows)
+    a["as_of"] = iso_epoch(r.get("fetched_at"))
+    if r.get("error") == usage.NO_SOURCE:
+        a["reason"] = "no source: Codex has no ChatGPT login on this host (codex login)"
+    if a["status"] != "ok":
+        return a
+    now, ws, past = time.time(), [], []
+    wins = r.get("windows")
+    for w in [x for x in wins if isinstance(x, dict)] if isinstance(wins, list) and wins else [r]:  # no list: the one window of the row
+        used, reset = w.get("used"), iso_epoch(w.get("resets_at"))
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
+            continue
+        label = CODEX_LABELS.get(w.get("window"), w.get("window") or "usage")
+        if reset is not None and reset <= now:
+            past.append(label)
+            ws.append(window(label, None, 100, "%", None))
+        else:
+            ws.append(window(label, round(100 - used, 1), 100, "%", reset, blocked=used >= 100))
+    reason = "the %s window reset after the last reading" % " and the ".join(past) if past else None
+    out = account(CODEX_NAME, CODEX_API, a["source"], "ok" if len(past) < len(ws) else "unknown", ws,
+                  reason=reason or (None if ws else "no number in the row"), short="Codex", plan=r.get("plan"))
+    out["as_of"] = a["as_of"]
+    return out
+
+
 def usage_accounts(read=None):
     """The Grok and Muse accounts from read_usage_rows() (read again when read is None)."""
     rows, err = read or read_usage_rows()
     if err is not None:
-        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % (err if isinstance(err, CacheUnreadable) else err.__class__.__name__), short=p)
+        return [account(n, api, "swarm-usage cache", "unknown", reason=cache_error(err), short=p)
                 for p, n, api in USAGE_ROWS]
     return [from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
 
@@ -505,8 +537,6 @@ def bar_accounts():
             f["claude"] = ex.submit(claude)
         if on["gemini"]:
             f["gemini"] = ex.submit(gemini)
-        if on["codex"]:
-            f["codex"] = ex.submit(codex)
         if on["gh"] or on["minbot"]:
             # the gh chain runs in the pool too, so the slowest source bounds the whole read
             # (Codex P2 on PR #387); the server waits LIMITS_TIMEOUT_MS for it. The minbot
@@ -516,7 +546,7 @@ def bar_accounts():
     grok, muse = usage_accounts(read)
     g, m = got.get("gh", (None, None))
     keyed = {"claude": got.get("claude"), "grok": grok, "muse": muse, "gemini": got.get("gemini"),
-             "gh": g, "minbot": m, "codex": got.get("codex"),
+             "gh": g, "minbot": m, "codex": codex(read) if on["codex"] else None,
              "talk": anthropic_api_key() if on["talk"] else None}
     return [with_short(keyed[k], labels[k]) for k in ACCOUNT_KEYS if on[k]]
 
