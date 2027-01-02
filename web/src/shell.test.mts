@@ -76,7 +76,7 @@ describe('the status page shell', () => {
   it('has the header controls in the order of #962; the table is inside the boards section', () => {
     const app = mount()
     const header = app.querySelector('header')!
-    expect([...header.children].map((e) => e.id)).toEqual(['view-menu', 'events-toggle', 'mq-open', 'mq-status', 'table-search', 'load'])
+    expect([...header.children].map((e) => e.id)).toEqual(['view-menu', 'events-toggle', 'mq-open', 'mq-status', 'table-search', 'load', 'host-bars', 'ci-badges'])
     for (const id of ['events-toggle', 'mq-open']) {
       const b = header.querySelector(`#${id}`) as HTMLElement
       expect(b.textContent, id).toBe('')   // an icon only, with a name and a tooltip
@@ -192,7 +192,7 @@ describe('the status page shell', () => {
   // #962: the active workers and the shown tickets are at the right end of the status line.
   it('has one status line below the header, with the active and shown counts at the right', () => {
     const line = mount().querySelector('header + #status-line')!
-    expect([...line.children].map((e) => e.id || e.className)).toEqual(['full-ci', 'launch-held', 'status-end'])
+    expect([...line.children].map((e) => e.id || e.className)).toEqual(['launch-held', 'status-end'])
     expect([...line.lastElementChild!.children].map((e) => e.id)).toEqual(['agents-active', 'boards-status'])
     expect(src('./style.css')).toMatch(/\.status-end \{[^}]*margin-left: auto/)
     expect(src('./main.ts')).toContain('boardsStatusEl.hidden = !boards')

@@ -300,9 +300,30 @@ def test_the_windows_snapshot_carries_the_last_full_ci_run(dump_status, monkeypa
     assert ds.snapshot('swarm-test')['full_ci'] is None
     want = {'status': 'pass', 'sha': 'a' * 40, 'suites': []}
     monkeypatch.setattr(ds.fullci, 'status', lambda: want)
-    assert ds.snapshot('swarm-test')['full_ci'] == want
+    assert ds.snapshot('swarm-test')['full_ci'] == dict(want, label='MN')
     monkeypatch.setattr(ds.fullci, 'own', lambda: dict(want, sha='b' * 40))  # tangentswarm #1026
-    assert ds.snapshot('swarm-test')['swarm_ci']['sha'] == 'b' * 40
+    got = ds.snapshot('swarm-test')['swarm_ci']
+    assert (got['sha'], got['label']) == ('b' * 40, 'swarm')
+
+
+# ---- tangentswarm #1071: the labels of the CI buttons ----------------------------------------
+
+@pytest.mark.parametrize('toml', ['[project]\nnumber = 4\n', '[web]\nci_badge_label = "x"\n',
+                                  '[web]\nci_badge_label = { "%s" = " ", "%s" = 7 }\n'])
+def test_a_ci_button_without_a_label_has_the_default(webconfig, toml):
+    from tangentswarm import localcfg
+    repos = localcfg.MAIN_REPO, localcfg.SWARM_REPO
+    got = webconfig(toml % repos if '%s' in toml else toml).ci_badge_labels()
+    assert [got[r.lower()] for r in repos] == ['MN', 'swarm']
+
+
+def test_the_ci_button_labels_come_from_the_config(dump_status):
+    from tangentswarm import localcfg
+    main, own = localcfg.MAIN_REPO, localcfg.SWARM_REPO
+    ds = dump_status(f'[web]\nci_badge_label = {{ "{main.upper()}" = " plat " }}\n')
+    assert ds.ci_run({'status': 'pass'}, main)['label'] == 'plat'
+    assert ds.ci_run({'status': 'pass'}, own)['label'] == 'swarm'  # the other one keeps its default
+    assert ds.ci_run(None, main) is None
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):

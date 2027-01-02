@@ -43,7 +43,7 @@ h1 { font-size: 18px; margin: 0; }
 .view-list { position: absolute; top: calc(100% + 4px); left: 0; z-index: 60; min-width: 100%; padding: 4px; background: var(--head); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
 .view-list button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 10px; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .view-list button:hover, .view-list button:focus-visible, .view-list button[aria-checked="true"] { color: var(--fg); background: var(--line); }
-/* The status line: the full CI and the held launches, then the active workers and the shown tickets. */
+/* The status line: the held launches, then the active workers and the shown tickets. */
 .status-line { display: flex; align-items: baseline; gap: 2px 18px; padding: 4px 18px; border-bottom: 1px solid var(--line); font-size: 12px; }
 .status-end { flex: none; margin-left: auto; text-align: right; white-space: nowrap; }
 #agents-active:not([hidden]) + #boards-status:not(:empty)::before { content: '\00b7  '; }
@@ -310,6 +310,26 @@ tr.row-parked td { opacity: 0.9; }
 .hb-spark svg { display: block; width: 100%; height: auto; margin-top: 6px; }
 .hb-pop .ls-line { stroke: var(--hb-color); }
 .hb-axis { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 11px; }
+
+/* the CI buttons beside them (#1071, ci-badges.ts): the state sets the color of the icon */
+.ci-badges { display: inline-flex; align-items: center; gap: 2px; }
+.ci { position: relative; }
+.ci-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 5px; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.ci-btn:hover, .ci-btn[aria-expanded="true"] { color: var(--fg); background: var(--head); }
+.ci-label { max-width: 10em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ci-icon { width: 14px; height: 14px; color: var(--muted); }
+.ci-icon svg { display: block; }
+.ci-btn[data-state="pass"] .ci-icon { color: var(--working); }
+.ci-btn[data-state="fail"] .ci-icon { color: var(--error); }
+.ci-btn[data-state="running"] .ci-icon { color: var(--program); animation: ci-turn 1.6s linear infinite; }
+@keyframes ci-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ci-btn .ci-icon { animation: none !important; } }
+.ci-pop { position: absolute; top: 100%; left: 0; z-index: 60; width: max-content; max-width: min(480px, calc(100vw - 16px)); overflow-y: auto; overflow-wrap: anywhere; padding: 8px 10px; background: var(--head); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.ci-pop a { color: var(--program); }
+.ci-pop .fc-ok { color: var(--working); }
+.ci-pop .fc-bad { color: var(--error); }
+.ci-pop .fc-run { color: var(--program); }
+.ci-pop .fc-muted { color: var(--muted); }
 
 /* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
 .usage-strip { display: block; font-size: 11px; }
@@ -645,17 +665,6 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .launch-held { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 6em; overflow-y: auto; }
 .launch-held a { color: var(--fg); }
 .launch-held .lh-reason { color: var(--muted); }
-/* the last hourly full CI run of main (#918): its result on the status line, its suites below on a click */
-.full-ci { flex: 0 1 auto; padding: 0; text-align: left; border: 0; background: none; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; }
-.full-ci.fc-ok { color: var(--working); }
-.full-ci.fc-bad { color: var(--error); }
-.full-ci-detail { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 8em; overflow-y: auto; padding: 4px 18px; border-bottom: 1px solid var(--line); font-size: 12px; }
-.full-ci-detail[hidden] { display: none; }
-.full-ci-detail a { color: var(--fg); }
-.full-ci-detail .fc-ok { color: var(--working); }
-.full-ci-detail .fc-bad { color: var(--error); }
-.full-ci-detail .fc-muted { color: var(--muted); }
-
 /* The Petri net view of the Boards view (#371, petri-board.ts): the net on white, a chip per card
    beside its place, a "+N" badge when a place is crowded, and the statuses with no place below. */
 .petri-note { margin: 8px 18px; font-size: 12px; }
@@ -738,5 +747,5 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 @media (max-width: 700px) {
   .app-bar, header, .status-line { flex-wrap: wrap; }
   .app-bar .usage-strip { order: 1; flex-basis: 100%; }
-  .hb-btn { min-width: 44px; height: 36px; justify-content: center; }   /* a finger, not a pointer (#1044) */
+  .hb-btn, .ci-btn { min-width: 44px; height: 36px; justify-content: center; }   /* a finger, not a pointer (#1044) */
 }

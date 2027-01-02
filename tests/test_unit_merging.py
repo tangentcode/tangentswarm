@@ -10,13 +10,17 @@ Edge cases (the checklist of the brief):
     a config with no full_only key; a record without the newer fields
   4 concurrent callers: the status page only reads; the run record keeps its lock (run_once)
 """
+import fcntl
 import json
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tangentswarm import config, fullci, localcfg, localtests as L, scheduledci as S, suiteprogress as P
+from tangentswarm.localtests import _started_at
 
 PTW = S.REPO
 H = 'c' * 40
@@ -191,6 +195,41 @@ def test_a_half_written_record_is_read_again(tmp_path, monkeypatch):
     p.write_text('{"status": "pa')
     monkeypatch.setattr(fullci, 'time', SimpleNamespace(sleep=lambda s: p.write_text(json.dumps(RECORD))))
     assert fullci.status(p)['status'] == 'fail'
+
+
+def stamp(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+def test_the_run_that_goes_on_now_comes_from_the_log_and_the_lock_of_the_runner(tmp_path):
+    p, log, now = tmp_path / 'last-run.json', tmp_path / 'checks.log', int(time.time())
+    line = '{} run: origin/main {} has new merges (aaaaaaaa..{} (3 commits)); log /x/{}.log\n'
+    old = line.format(stamp(now - 7200), 'b' * 8, 'b' * 8, 'b') + f'{stamp(now - 7000)} done: fail at bbbbbbbb in 3m20s\n'
+    going = old + line.format(stamp(now), 'c' * 8, 'c' * 8, 'c') + f'{stamp(now)} skip: a previous full CI run is still going\n'
+    p.write_text(json.dumps(RECORD))
+    with open(tmp_path / 'run.lock', 'a') as f:
+        log.write_text(going)
+        assert fullci.status(p)['running'] is None  # the runner was killed: nobody holds the lock
+        fcntl.flock(f, fcntl.LOCK_EX)
+        st = fullci.status(p)
+        assert st['status'] == 'fail' and st['running'] == {
+            'started': now, 'sha': 'c' * 8, 'subject': '', 'range': 'aaaaaaaa..cccccccc (3 commits)', 'log': '/x/c.log'}
+        p.write_text('[]')  # a record that cannot be read does not hide the run
+        assert fullci.status(p)['status'] == 'unknown' and fullci.status(p)['running']
+        p.write_text(json.dumps(dict(RECORD, started=now, finished=now + 1)))
+        assert fullci.status(p)['running'] is None  # it has its result, and only sends the report
+        p.write_text(json.dumps(RECORD))
+        log.write_text(old.replace(stamp(now - 7200), stamp(_started_at(os.getpid()) - 60)))
+        assert fullci.status(p)['running'] is None  # a check holds the lock, and the last start is not its own
+        log.unlink()
+        assert fullci.status(p)['running'] is None
+
+
+def test_a_look_at_the_lock_never_takes_it(tmp_path, monkeypatch):
+    """A runner that finds its lock taken skips the hour."""
+    (tmp_path / 'run.lock').touch()
+    monkeypatch.setattr(fcntl, 'flock', lambda *a: pytest.fail('took the lock'))
+    assert fullci._holder_started(tmp_path / 'run.lock') is None
 
 
 def test_the_path_comes_from_the_config_or_the_name_of_the_repo(cfg, tmp_path):

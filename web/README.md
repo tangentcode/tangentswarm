@@ -34,9 +34,9 @@ move an issue card.
   - The app bar: the title, the account limits, the server time and Log out at the far right.
   - The header, on one row: the display dropdown (`src/view-menu.ts`: Table, Boards or Windows), the
     Events toggle, the Merge Queue button and its status, the search box (Table view only), the
-    load, and the RAM and disk bars. With no hash in the URL the page opens on Windows; each view has its own hash
+    load, the RAM and disk bars, and the two CI buttons. With no hash in the URL the page opens on Windows; each view has its own hash
     (`#table`, `#boards`, `#windows`). On a phone the header wraps.
-  - The status line: the full CI and the held launches at the left; the active workers and, in the
+  - The status line: the held launches at the left; the active workers and, in the
     Table view, the number of shown tickets at the right.
 - The load is one number (the 1-minute load average) and a sparkline of the past hour next to it
   (tangentswarm #854, `src/server-load.ts`, `src/load-spark.ts`). The dashed
@@ -512,18 +512,26 @@ move an issue card.
   `/status/api/windows`: `{headroom, held, error}` (`tangentswarm/launchstatus.py`). It reads
   `tslaunch-held.json`, and what is still in the old `p6launch-held.json` (#905). When the headroom or
   the held queue cannot be read, the indicator says "unknown".
-- The full CI (tangentswarm #918, `src/full-ci.ts`) is at the left of the status line in
-  every view: the result of the last hourly full CI run of `main`, its commit and the time it
-  ended, for example `full CI: pass fd4117c2 Dec 29, 12:19 AM ET`. A red run names its red suites. A
-  click shows a line below the header with the commit, each suite with its result and time, the
-  error and the path of the log. The hourly run tests `main` only when it has new merges, so the
-  result can be some hours old. The data is `full_ci` of `/status/api/windows`
-  (`tangentswarm/fullci.py`), read from the record of the runner (`[web] full_ci_run`). With no record
-  nothing is shown; a record that cannot be read shows as "unknown".
-- The swarm's own tests (tangentswarm #1026) are beside it in the same form, for example
-  `swarm tests: pass 67a3d21f Dec 31, 5:36 AM ET`. A red run names its red test files. The data is
-  `swarm_ci` of `/status/api/windows`, from the record of `tangentswarm.hourlyci`.
-- `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `host-bars.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
+- The CI buttons (tangentswarm #1071, `src/ci-badges.ts`, `src/full-ci.ts`) are beside the RAM and disk
+  bars in every view: one for the last hourly full CI run of `main` of the staged repo (#918), and one
+  for the swarm's own tests (#1026). A button has only its label and an icon: a green check (pass), a
+  red cross (fail, or error: the run has no result), a blue turning ring (a run goes on now), or a
+  dashed grey question mark (the record cannot be read). The tooltip says the same and names the red suites.
+  - A click opens the details: the run that goes on now, and the last result with its commit, the time
+    it ended, the total time and the wait for the test slot, each suite with its result and time (for
+    the swarm the red test files), the error and the path of the log. A second click, a click outside or Escape closes
+    them. The hourly run tests `main` only when it has new merges, so a result can be some hours old.
+  - The labels are `[web] ci_badge_label` in `config.toml`, keyed "owner/repo". A missing or empty
+    label is the default: `MN` for the staged repo and `swarm` for the swarm's own repo
+    (`webconfig.ci_badge_labels()`).
+  - The data is `full_ci` and `swarm_ci` of `/status/api/windows` (`tangentswarm/fullci.py`), read from
+    the record of the runner (`[web] full_ci_run`) and the record of `tangentswarm.hourlyci`. With no
+    record and no run, the button is not shown.
+  - `running` in that data comes from the files next to the record: the start of the run
+    (`running.json`, or the last `run:` line of `checks.log` for the platform runner), and `run.lock`.
+    It counts only when a process holds the lock now and that process is not younger than the start.
+    So a run that was killed, or a check that finds nothing new, never shows as running.
+- `src/` is the page (`main.ts`, `shell.ts`, `head-icons.ts`, `server-clock.ts`, `server-load.ts`, `host-bars.ts`, `ci-badges.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
 ### Login
@@ -690,7 +698,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/server/snapshotter.test.mts` (the long-running windows reader, #966), `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/launch-status.test.mts` (the launcher status, #904), `web/src/full-ci.test.mts` (the hourly full CI, #918), `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/launch-status.test.mts` (the launcher status, #904), `web/src/full-ci.test.mts` (the hourly full CI, #918, and its buttons, #1071), `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),

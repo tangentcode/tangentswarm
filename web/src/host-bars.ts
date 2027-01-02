@@ -60,7 +60,15 @@ const BARS = [
 ] as const;
 type Key = typeof BARS[number]['key'];
 
-const EDGE = 8;   // px between the details and the edge of the screen
+export const EDGE = 8;   // px between the details and the edge of the screen
+
+// Keep open details inside the visible width: the button can be at either end of a row. The details
+// are at the left edge of the parent of anchor, below it. Also for <ci-badges> (#1071).
+export function placePop(anchor: HTMLElement, pop: HTMLElement): void {
+  const at = anchor.getBoundingClientRect();
+  const room = (window.visualViewport?.width ?? window.innerWidth) - pop.offsetWidth - EDGE;
+  pop.style.left = `${Math.round(Math.max(EDGE, Math.min(at.left, room)) - at.left)}px`;
+}
 
 export class HostBars extends HTMLElement {
   private at = -Infinity;
@@ -155,13 +163,8 @@ export class HostBars extends HTMLElement {
     }
   }
 
-  // Keep the open details inside the visible width: the bars can be at either end of a row.
   private place(): void {
-    if (!this.openKey) return;
-    const pop = this.inBar(this.openKey, '.hb-pop');
-    const left = this.bar(this.openKey).getBoundingClientRect().left;
-    const room = (window.visualViewport?.width ?? window.innerWidth) - pop.offsetWidth - EDGE;
-    pop.style.left = `${Math.round(Math.max(EDGE, Math.min(left, room)) - left)}px`;
+    if (this.openKey) placePop(this.bar(this.openKey), this.inBar(this.openKey, '.hb-pop'));
   }
 
   private onDocClick = (e: Event): void => { if (this.isOpen && !e.composedPath().includes(this)) this.close(); };

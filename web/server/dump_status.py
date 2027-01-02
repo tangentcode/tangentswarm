@@ -28,7 +28,7 @@ import time
 STARTED = time.time()   # before the imports: a source file that is newer may not be the one in use
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import fullci, launchstatus, livestate, mergequeue, slots, tmux_status  # noqa: E402
+from tangentswarm import fullci, launchstatus, livestate, localcfg, mergequeue, slots, tmux_status  # noqa: E402
 
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.parked_dir() or ''
@@ -205,6 +205,11 @@ def merge_queue(rows):
     return dict(st, window=mergequeue.WINDOW, pane=pane)
 
 
+def ci_run(run, repo):
+    """A fullci result with the label of its button (tangentswarm #1071), or None."""
+    return run and dict(run, label=webconfig.ci_badge_labels()[repo.lower()])
+
+
 def transcript_of(path, session='', cwd=''):
     """(directory, session id) of the Claude transcript that the status page can show for a
     worker, or ('', '') when there is none (tangentswarm #896). session is the recorded one (the
@@ -312,8 +317,8 @@ def snapshot(session, screens=None):
         'parked': parked_sessions(),
         'merge_queue': merge_queue(rows),
         'launcher': launchstatus.status(),   # #904: the start headroom and the held launches
-        'full_ci': fullci.status(),          # #918: the last hourly full CI run of main
-        'swarm_ci': fullci.own(),            # #1026: the same for tangentswarm itself
+        'full_ci': ci_run(fullci.status(), localcfg.MAIN_REPO),   # #918: the last hourly full CI run of main
+        'swarm_ci': ci_run(fullci.own(), localcfg.SWARM_REPO),    # #1026: the same for tangentswarm itself
     }
 
 

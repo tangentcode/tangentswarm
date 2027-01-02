@@ -1,9 +1,12 @@
-// The last hourly full CI run of main at the top of the page (tangentswarm #918).
+// The last hourly full CI run of main as a small button of the header and its details (tangentswarm
+// #918, #1071). ci-badges.ts draws them.
 //
 // The data is `full_ci` (and `swarm_ci`, the swarm's own tests, #1026) of the windows snapshot
 // (tangentswarm/fullci.py), or null with no run:
-//   {repo, status: pass|fail|error|unknown, sha, subject, range, started, finished (unix s), total_s,
-//    slot_wait_s, error, log, suites: [{name, status: pass|fail|timeout, seconds}]}
+//   {repo, label, status: pass|fail|error|unknown|none, sha, subject, range, started, finished (unix s),
+//    total_s, slot_wait_s, error, log, suites: [{name, status: pass|reused|fail|timeout, seconds}],
+//    running: {sha, subject, range, started, log} | null}
+// running is the run that goes on now; the rest is the last result ("none": there is none yet).
 // This file is plain data and strings, so it is tested in node.
 import { fmtDayTime } from './display-tz.ts';
 
@@ -12,8 +15,16 @@ export interface FullCiSuite {
   status: string;
   seconds?: number | null;
 }
+export interface FullCiRunning {
+  sha?: string;
+  subject?: string;
+  range?: string;
+  started?: number | null;
+  log?: string;
+}
 export interface FullCi {
   repo?: string;
+  label?: string;
   status: string;
   sha?: string;
   subject?: string;
@@ -25,12 +36,14 @@ export interface FullCi {
   error?: string;
   log?: string;
   suites?: FullCiSuite[];
+  running?: FullCiRunning | null;
 }
 type Cls = 'fc-ok' | 'fc-bad' | 'fc-muted';
-export interface FullCiIndicator {
-  text: string;
-  cls: Cls;
-  title: string;
+export type CiState = 'pass' | 'fail' | 'running' | 'unknown';
+export interface CiBadge {
+  label: string;
+  state: CiState;
+  title: string;   // the tooltip and the accessible name
 }
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -45,32 +58,58 @@ export function fmtSeconds(s: number): string {
   return n < 60 ? `${n}s` : `${Math.floor(n / 60)}m${String(n % 60).padStart(2, '0')}s`;
 }
 
-// The header indicator. null: an older server, or no run yet: nothing is shown.
-export function fullCiIndicator(r: FullCi | null | undefined, label = 'full CI'): FullCiIndicator | null {
+// reused: the runner took the earlier pass of a suite whose inputs did not change.
+const suiteOk = (s: FullCiSuite): boolean => s.status === 'pass' || s.status === 'reused';
+const redSuites = (r: FullCi): string[] => (r.suites || []).filter((s) => !suiteOk(s)).map((s) => s.name);
+
+// The header button. null: an older server, or no run yet: nothing is shown. label: when the server sends none.
+export function ciBadge(r: FullCi | null | undefined, label: string): CiBadge | null {
   if (!r || typeof r !== 'object') return null;
-  const red = (r.suites || []).filter((s) => s.status !== 'pass').map((s) => s.name);
-  const text = [`${label}: ${r.status}${red.length ? ` (${red.join(', ')})` : ''}`, r.sha && r.sha.slice(0, 8),
-    num(r.finished) && fmtDayTime(r.finished * 1000)].filter(Boolean).join(' ');
-  const title = [`The last hourly full run of main${r.repo ? ` of ${r.repo}` : ''}. Click for its suites.`, r.subject, r.error].filter(Boolean).join('\n');
-  return { text, cls: clsOf(r.status), title };
+  const name = r.label || label;
+  const state: CiState = r.running ? 'running' : r.status === 'pass' ? 'pass' : r.status === 'unknown' ? 'unknown' : 'fail';
+  const red = redSuites(r);
+  const result = `${r.status}${red.length ? ` (${red.join(', ')})` : ''}`;
+  const now = !r.running ? result : r.status === 'none' ? 'running' : `running, last result ${result}`;
+  return { label: name, state, title: `${name} tests: ${now}` };
 }
 
-// The line below the header: the commit, each suite with its result and time, the error and the log.
+function commit(r: FullCi, c: { sha?: string; subject?: string }): string {
+  const short = esc((c.sha || '').slice(0, 8));
+  const link = r.repo ? `<a href="https://github.com/${esc(r.repo)}/commit/${esc(c.sha)}" target="_blank" rel="noopener">${short}</a>` : short;
+  return `${link} ${esc(c.subject)}`.trim();
+}
+
+const logLine = (log: string): string => `<span class="fc-muted">log: ${esc(log)}</span>`;
+
+// The details, one line each: the run that goes on now, then the last result with its commit, times,
+// suites, error and log.
 export function fullCiHtml(r: FullCi | null | undefined): string {
   if (!r || typeof r !== 'object') return '';
-  const parts: string[] = [];
-  if (r.sha) {
-    const short = esc(r.sha.slice(0, 8));
-    const link = r.repo ? `<a href="https://github.com/${esc(r.repo)}/commit/${esc(r.sha)}" target="_blank" rel="noopener">${short}</a>` : short;
-    parts.push(`Tested ${link} ${esc(r.subject)}`);
+  const parts: string[] = [`<b>Hourly full tests of main${r.repo ? ` of ${esc(r.repo)}` : ''}</b>`];
+  const now = r.running;
+  if (now) {
+    parts.push(`<span class="fc-run">Running now</span>${num(now.started) ? `, started ${esc(fmtDayTime(now.started * 1000))}` : ''}`);
+    if (now.sha) parts.push(`Testing ${commit(r, now)}`);
+    if (now.log) parts.push(logLine(now.log));
   }
-  for (const s of r.suites || []) {
-    parts.push(`${esc(s.name)} <span class="${clsOf(s.status)}">${esc(s.status)}</span>${num(s.seconds) ? ` ${fmtSeconds(s.seconds)}` : ''}`);
+  if (r.status === 'none') {
+    parts.push('No earlier result');
+    return lines(parts);
   }
+  parts.push(`${now ? 'Last result' : 'Result'}: <span class="${clsOf(r.status)}">${esc(r.status)}</span>`
+    + (num(r.finished) ? `, finished ${esc(fmtDayTime(r.finished * 1000))}` : ''));
+  if (r.sha) parts.push(`Tested ${commit(r, r)}`);
   if (num(r.total_s)) {
-    parts.push(`total ${fmtSeconds(r.total_s)}${r.slot_wait_s ? `, of which ${fmtSeconds(r.slot_wait_s)} waiting for the test slot` : ''}`);
+    parts.push(`Total ${fmtSeconds(r.total_s)}${r.slot_wait_s ? `, of which ${fmtSeconds(r.slot_wait_s)} waiting for the test slot` : ''}`);
+  }
+  const red = redSuites(r);
+  if (red.length) parts.push(`<span class="fc-bad">Not passed: ${esc(red.join(', '))}</span>`);
+  for (const s of r.suites || []) {
+    parts.push(`${esc(s.name)} <span class="${suiteOk(s) ? 'fc-ok' : clsOf(s.status)}">${esc(s.status)}</span>${num(s.seconds) ? ` ${fmtSeconds(s.seconds)}` : ''}`);
   }
   if (r.error) parts.push(`<span class="fc-bad">${esc(r.error)}</span>`);
-  if (r.log) parts.push(`<span class="fc-muted">log: ${esc(r.log)}</span>`);
-  return parts.map((p) => `<span>${p}</span>`).join('');
+  if (r.log) parts.push(logLine(r.log));
+  return lines(parts);
 }
+
+const lines = (parts: string[]): string => parts.map((p) => `<div>${p}</div>`).join('');
