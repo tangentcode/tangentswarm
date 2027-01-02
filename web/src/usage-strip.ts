@@ -2,13 +2,14 @@
 // (tangentswarm #434). update(data) takes an /status/api/limits answer; the bar math is in
 // usage-bars.ts. A bar is an outline with a clear background and a fill for the used share.
 // GitHub has two lines in one bar (REST core and GraphQL), the smaller one in front.
-// An account with no number is an empty outline marked "unknown".
+// An account with no number is an empty outline marked "unknown". An account with only local token
+// counts (Muse, #1077) has the count and no outline: a count is not a share of a limit.
 // A click on a bar opens its detail (plan, windows, reset times, source) under the strip;
 // a second click, or Escape anywhere on the page, closes it.
 // The strip is the only place that shows the limits (tangentswarm #548), so it also shows a
 // failed load: fail(why) writes the error while there are no bars. Bars on screen stay.
 import { onDisplayTz, tzFormat, tzLabel } from './display-tz.ts';
-import { barOf, usedPct, type Bar, type LimitAccount, type LimitWindow } from './usage-bars.ts';
+import { barOf, usedPct, type Bar, type LimitAccount, type LimitWindow, type TokenCount, type TokenTotals } from './usage-bars.ts';
 
 export interface LimitsAnswer {
   ok: boolean;
@@ -33,10 +34,11 @@ function width(p: number): string {
 
 export function barHtml(b: Bar, i: number, open: boolean, name = ''): string {
   const fills = b.lines.map((l) => `<span class="ufill u-${esc(l.shade)}" style="width:${width(l.pct)}"></span>`).join('');
-  const tip = b.unknown ? `${b.label}: unknown` : `${b.label}: ${b.lines.map((l) => `${l.label} ${l.used}% used`).join(', ')}`;
-  const cls = ['ubar', b.unknown ? 'unknown' : '', b.blocked ? 'blocked' : '', open ? 'open' : ''].filter(Boolean).join(' ');
+  const tip = b.unknown ? `${b.label}: unknown` : b.tokens ? `${b.label}: ${b.text} on this host`
+    : `${b.label}: ${b.lines.map((l) => `${l.label} ${l.used}% used`).join(', ')}`;
+  const cls = ['ubar', b.unknown ? 'unknown' : '', b.tokens ? 'tokens' : '', b.blocked ? 'blocked' : '', open ? 'open' : ''].filter(Boolean).join(' ');
   return `<button type="button" class="${cls}" data-i="${i}" data-name="${esc(name)}" title="${esc(tip)}" aria-expanded="${open}">`
-    + `<span class="ulabel">${esc(b.label)}</span><span class="utrack">${fills}</span>`
+    + `<span class="ulabel">${esc(b.label)}</span>${b.tokens ? '' : `<span class="utrack">${fills}</span>`}`
     + `<span class="upct">${esc(b.text)}</span></button>`;
 }
 
@@ -44,6 +46,22 @@ export function barHtml(b: Bar, i: number, open: boolean, name = ''): string {
 function usedText(w: LimitWindow): string {
   const u = usedPct(w);
   return u === null ? '' : `${Math.round(u * 10) / 10}% used, `;
+}
+
+const count = (n: number): string => n.toLocaleString('en-US');
+
+function tokenRow(label: string, t: TokenCount, cls = ''): string {
+  return `<div class="udw udtok${cls}"><span>${esc(label)}</span><span>${esc(count(t.total))} tokens</span>`
+    + `<span class="muted">input ${esc(count(t.input))} (cached ${esc(count(t.cached))}), output ${esc(count(t.output))}</span></div>`;
+}
+
+function tokensHtml(t: TokenTotals): string {
+  const rows = t.windows.map((w) => tokenRow(w.label, w)
+    + w.models.map((m) => tokenRow(m.model || 'model not recorded', m, ' udmodel')).join('')).join('');
+  const missed = [t.unreadable ? `${t.unreadable} logs` : '', t.bad_lines ? `${t.bad_lines} log lines` : ''].filter(Boolean).join(' and ');
+  return `<div class="small udtokens">Tokens of the sessions on this host (not a share of the subscription):</div>${rows}`
+    + (missed ? `<div class="reason small">could not read ${esc(missed)}: the counts can be too low</div>` : '')
+    + `<div class="muted small">last activity: ${t.last_activity_at ? esc(resetTime(t.last_activity_at)) : 'none recorded'}</div>`;
 }
 
 export function detailHtml(a: LimitAccount): string {
@@ -56,7 +74,8 @@ export function detailHtml(a: LimitAccount): string {
   return `<div class="udhead"><strong>${esc(a.name)}</strong>${a.plan ? ` <span class="muted">plan ${esc(a.plan)}</span>` : ''}`
     + `${a.api ? ` <span class="muted small">${esc(a.api)}</span>` : ''}</div>`
     + `${a.reason ? `<div class="reason small">${esc(a.reason)}</div>` : ''}`
-    + (ws || '<div class="muted small">no window with a number</div>')
+    + (ws || (a.tokens ? '' : '<div class="muted small">no window with a number</div>'))
+    + (a.tokens ? tokensHtml(a.tokens) : '')
     + `<div class="muted small">source: ${esc(a.source || 'none')}${a.as_of ? ` · as of ${esc(resetTime(a.as_of))}` : ''}</div>`;
 }
 

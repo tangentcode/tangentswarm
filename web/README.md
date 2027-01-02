@@ -419,7 +419,10 @@ move an issue card.
   0-100% bars at the very top, one per account of `/status/api/limits`. GitHub shows its REST
   core and GraphQL limits as two lines in one bar, each normalized to its own limit, the
   smaller one in front. An account with no number is an empty dashed outline marked
-  "unknown". A click on a bar opens its detail. The strip is the only place that shows the
+  "unknown". A click on a bar opens its detail. When the server of Muse sends no percentage,
+  the Muse entry has no bar: it shows the tokens of the Muse sessions on this host, for example
+  "0 tokens / 7d", and its detail shows 5 hours, 7 days and 30 days by model (tangentswarm
+  #1077). The strip is the only place that shows the
   limits: the page has no limits side panel (tangentswarm #548). When the limits do not load
   and there are no bars yet, the strip shows the error.
 - The display time zone (tangentswarm #855, `src/display-tz.ts`). Every time on the page is in
