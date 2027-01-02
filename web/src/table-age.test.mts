@@ -150,14 +150,14 @@ describe('the stopwatch column in the table', () => {
     expect(h).toMatch(/<span class="age sortable" data-sort="age" title="sort by [^"]*">\u23f1<\/span>/)
     expect(h).toContain(`. ${AGE_TIP}">\u23f1</span>`)
     expect(h.match(/<span class="age age-/g)).toHaveLength(2)
-    expect(h).toMatch(/<td class="t tk"><div class="tkrow"><span class="id mono">.*?<\/span><span class="cage [^>]*>[^<]*<\/span><span class="age age-slow clickable"[^>]*>40m<\/span><span class="wk">/)
+    expect(h).toMatch(/<td class="t tid"><span class="id mono">.*?<\/span><\/td><td class="t tn"><span class="cage [^>]*>[^<]*<\/span><\/td><td class="t tn"><span class="age age-slow clickable"[^>]*>40m<\/span><\/td><td class="t tn"><span class="wk">/)
   })
 
   it('makes the lane and note rows span the new column too', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const t = buildTable([b], 'all', true, {now: NOW})
     const h = tableHtml(t)
-    expect(h).toContain(`<td colspan="${t.columns.length + 2}">`)   // + the ticket column (#962), title
+    expect(h).toContain(`<td colspan="${t.columns.length + 5}">`)   // + ID, hourglass, stopwatch, worker icon, title (#1070)
   })
 })
 
@@ -297,7 +297,7 @@ describe('the hourglass column in the table', () => {
   it('has an hourglass head that sorts by created, right before the stopwatch head', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'age'}), undefined, null, {}, NOW)
-    expect(h).toMatch(/<span class="cage sortable" data-sort="created" title="sort by [^"]*">\u23f3<\/span><span class="age sortable/)
+    expect(h).toMatch(/<span class="cage sortable" data-sort="created" title="sort by [^"]*">\u23f3<\/span><\/th><th class="t tn"><span class="age sortable/)
     expect(h).toContain(`. ${CREATED_TIP}">\u23f3</span>`)
   })
 
@@ -313,7 +313,7 @@ describe('the hourglass column in the table', () => {
     const b = board([issue(R, 1, 'In Progress', {created: new Date(NOW - 3 * DAY).toISOString()}), issue(R, 2, 'Backlog')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW}), undefined, null, {[`${R}#1`]: s(NOW - 40 * MIN)}, NOW)
     expect(h.match(/<span class="cage age-/g)).toHaveLength(2)
-    expect(h).toMatch(/<span class="id mono">[^]*?<\/span><span class="cage age-stuck"[^>]*>3d<\/span><span class="age age-slow clickable"/)
+    expect(h).toMatch(/<span class="id mono">[^]*?<\/span><\/td><td class="t tn"><span class="cage age-stuck"[^>]*>3d<\/span><\/td><td class="t tn"><span class="age age-slow clickable"/)
   })
 
   it('a click on the hourglass head sorts by created, and a second click reverses it', () => {

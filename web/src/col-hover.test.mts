@@ -46,7 +46,7 @@ describe('colOf', () => {
     expect(colOf(cellsOf(root, 'Active')[0])).toBe('Active')
     expect(colOf(head(root, 'Review'))).toBe('Review')
     expect(colOf(head(root, 'Triage').querySelector('.rot'))).toBe('Triage')
-    expect(colOf(root.querySelector('td.tk'))).toBe('')
+    expect(colOf(root.querySelector('td.tid'))).toBe('')
     expect(colOf(root.querySelector('th[data-sort]'))).toBe('')
     expect(colOf(null)).toBe('')
   })
@@ -76,7 +76,7 @@ describe('wireColHover', () => {
     hover(cellsOf(root, 'Review')[0])
     expect(h.col).toBe('Review')
     expect(marked(root).every((el) => el.dataset.ci === head(root, 'Review').dataset.ci)).toBe(true)
-    hover(root.querySelector('td.tk')!)
+    hover(root.querySelector('td.tid')!)
     expect(marked(root)).toEqual([])
     hover(cellsOf(root, 'Active')[0])
     root.dispatchEvent(new PointerEvent('pointerleave', {pointerType: 'mouse'}))
@@ -154,7 +154,7 @@ describe('the page', () => {
   it('main.ts wires the hover on the Table view and marks the column again after each draw', () => {
     const main = src('./main.ts')
     expect(main).toMatch(/const colHover = wireColHover\(tableEl\)/)
-    expect(main).toMatch(/tableEl\.innerHTML = [^\n]*tableHtml\([^\n]*\n\s*colHover\.refresh\(\)/)
+    expect(main).toMatch(/tableEl\.innerHTML = [^\n]*tableHtml\([^\n]*\n[^\n]*pillScroll[^\n]*\n\s*colHover\.refresh\(\)/)
   })
 
   it('style.css highlights the marked cells and the slanted head, and keeps the solo color', () => {

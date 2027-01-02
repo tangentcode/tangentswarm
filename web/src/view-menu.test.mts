@@ -117,10 +117,10 @@ describe('the page', () => {
     pick('table')
     await flush()
     for (const k of ['id', 'age', 'worker', 'created']) {
-      q(`thead .tkrow [data-sort="${k}"]`).click()
+      q(`thead th > [data-sort="${k}"]`).click()
       expect([...document.querySelectorAll<HTMLElement>('thead .sortable.on')].map((e) => e.dataset.sort), k).toEqual([k])
     }
-    q('tr[data-key] .tkrow > .age').click()
+    q('tr[data-key] td > .age').click()
     await flush()
     expect(urls.some((u) => u.includes('/issue-events?refs='))).toBe(true)
     expect(document.querySelector('.tv-pop')).toBeNull()

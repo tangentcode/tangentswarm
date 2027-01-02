@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, clickSolo, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, clickSolo, colLabel, controlsHtml, clickSort, headbarHtml, labelPillsHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import {columnOrder, sharedColumns, type Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -123,7 +123,7 @@ describe('the table', () => {
     it('shows the rows of the picked boards together, one group each with swimlanes on', () => {
       const t = buildTable([P4, P6, P9], ['tangentcode/9', 'tangentcode/4'], true)
       expect(t.groups.map((g) => [g.tag!.label, g.rows.map((r) => r.number)])).toEqual([['mn', [881]], ['bex', [70]]])
-      expect(t.columns).not.toContain('Active')
+      expect(t.only).toContain('Active')   // only the board not picked has it; it keeps its place (#1070)
     })
     it('shows them in one group with swimlanes off', () => {
       const t = buildTable([P4, P6, P9], ['tangentcode/4', 'tangentcode/6'], false)
@@ -202,19 +202,21 @@ describe('the table HTML', () => {
     return {t, html: tableHtml(t)}
   }
 
-  it('puts the matrix columns first, with rotated labels, then one ticket column (#962) with the ID, the hourglass, the stopwatch and the worker icon, then the title', () => {
+  it('puts the matrix columns first, with rotated labels, then the ID, the hourglass, the stopwatch and the worker icon, each a column (#1070), then the title', () => {
     const {t, html: h} = html([P4, P6])
     const heads = [...h.matchAll(/<th class="col[^"]*"[^>]*><div class="rot">([^<]*)<\/div><\/th>/g)].map((m) => m[1])
     expect(heads).toEqual(t.columns.map((c) => colLabel(t, c)))
-    expect(h.match(/<th /g)).toHaveLength(t.columns.length + 2)
-    // each part of the ticket column keeps its own sort head
-    const head = h.match(/<th class="t tk"><div class="tkrow">(.*?)<\/div><\/th><th class="t ttl">/)![1]
-    expect([...head.matchAll(/data-sort="(\w+)" title="[^"]*">(.*?)<\/span>(?=<span class="(?:cage|age|wk) |$)/g)].map((m) => [m[1], m[2]]))
-      .toEqual([['id', 'ID'], ['created', '\u23f3'], ['age', '\u23f1'], ['worker', '<span class="wicon w-working" data-tone="active"></span>']])
+    expect(h.match(/<th /g)).toHaveLength(t.columns.length + 6)   // ID, the toolbar over the other four, and those four
+    // the column labels and ID span both head rows; the toolbar is above the other four (#1070)
+    for (const m of h.match(/<th class="col[^>]*>/g)!) expect(m).toContain('rowspan="2"')
+    expect(h).toMatch(/<th class="t tid" rowspan="2"><span class="id sortable[^>]*>ID<\/span><\/th><th class="t tv-bar" colspan="4"><div class="tv-headbar">.*<div class="tv-controls">/)
+    const head = h.slice(h.indexOf('<tr class="tv-sorts">'), h.indexOf('</thead>'))
+    expect([...head.matchAll(/<th class="t tn"><span class="\w+ sortable[^"]*" data-sort="(\w+)" title="[^"]*">(.*?)<\/span><\/th>/g)].map((m) => [m[1], m[2]]))
+      .toEqual([['created', '\u23f3'], ['age', '\u23f1'], ['worker', '<span class="wicon w-working" data-tone="active"></span>']])
+    expect(head).toMatch(/<th class="t ttl">Ticket<\/th><\/tr>$/)
     const rows = h.split('<tr class="row').slice(1)
     expect(rows.length).toBeGreaterThan(0)
-    for (const r of rows) expect(r).toMatch(/<td class="t tk"><div class="tkrow"><span class="id mono">.*?<span class="cage .*?<span class="age .*?<span class="wk">.*?<\/div><\/td><td class="t ttl">/)
-    expect(h).toMatch(/<th class="t ttl"><div class="tv-headbar">.*<div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
+    for (const r of rows) expect(r).toMatch(/<td class="t tid"><span class="id mono">.*?<\/td><td class="t tn"><span class="cage .*?<\/td><td class="t tn"><span class="age .*?<\/td><td class="t tn"><span class="wk">.*?<\/td><td class="t ttl">/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
     expect(z).toHaveLength(t.columns.length)
@@ -587,11 +589,11 @@ describe('compact head (#633)', () => {
     expect(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: ['deferred', 'triage', 'active', 'auto review']}).shown).toBe(0)
   })
 
-  it('draws the Done window and Sort by menus in the Ticket head, with the current choices selected', () => {
+  it('draws the Done window and Sort by menus in the toolbar above Ticket, with the current choices selected', () => {
     for (const doneDays of DONE_DAYS) for (const [sort] of SORTS) {
       const t = buildTable([B], 'all', false, {...DEFAULT_OPTS, doneDays, sort})
       const h = tableHtml(t)
-      const head = h.slice(h.indexOf('<th class="t ttl">'), h.indexOf('</thead>'))
+      const head = h.slice(h.indexOf('<th class="t tv-bar"'), h.indexOf('</thead>'))
       expect(head).toContain(controlsHtml(t))
       expect(h.split('id="table-done"')).toHaveLength(2)
       expect(h.split('id="table-sort"')).toHaveLength(2)
@@ -611,14 +613,13 @@ describe('compact head (#633)', () => {
 describe('the head bar of the Table view (#663)', () => {
   const R = 'tangentcode/tangentswarm'
   const B: Board = {...P6, columns: ['Triage', 'Active', 'Done'], cards: [issue(R, 1, 'Triage'), issue(R, 2, 'Active')]}
-  it('has one tabs slot at the left and one tools slot under the menus at the right', () => {
+  it('has the menus and the tools slot on the top line, then the tabs slot, then the pills (#1070)', () => {
     const t = buildTable([B], 'all', false, DEFAULT_OPTS)
     const bar = headbarHtml(t)
-    // #719: the tabs slot and the label pills (none here: no row has a label) share the left column.
-    expect(bar).toBe(`<div class="tv-headbar"><div class="tv-headleft"><div class="${TABS_SLOT}"></div></div>`
-      + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`)
+    expect(bar).toBe(`<div class="tv-headbar"><div class="tv-headtop">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div>`
+      + `<div class="${TABS_SLOT}"></div>${labelPillsHtml(t)}</div>`)
     const h = tableHtml(t)
-    expect(h).toContain(`<th class="t ttl">${bar}Ticket</th>`)
+    expect(h).toContain(`<th class="t tv-bar" colspan="4">${bar}</th>`)
     expect(h.split(TABS_SLOT)).toHaveLength(2)
     expect(h.split(TOOLS_SLOT)).toHaveLength(2)
   })
@@ -626,7 +627,7 @@ describe('the head bar of the Table view (#663)', () => {
   it('keeps the slots when no item or no search match shows, so the tabs and Reload stay', () => {
     const empty = buildTable([{...B, cards: []}], 'all', false, DEFAULT_OPTS)
     const none = buildTable([B], 'all', false, {...DEFAULT_OPTS, query: 'zzz-no-such-ticket'})
-    for (const t of [empty, none]) expect(tableHtml(t)).toContain(`<div class="tv-empty">${headbarHtml(t)}`)
+    for (const t of [empty, none]) expect(tableHtml(t)).toContain(`<th class="t tv-bar" colspan="4">${headbarHtml(t)}</th>`)
   })
 })
 
@@ -1182,7 +1183,7 @@ describe('Merge Queue right before Staging (#776)', () => {
   })
 
   it('keeps the order when empty columns are hidden', () => {
-    const t = buildTable(boards(), 'all', false, {now: NOW, showEmpty: false})
+    const t = buildTable(boards().slice(0, 1), 'all', false, {now: NOW, showEmpty: false})   // no empty board (#1070)
     expect(t.columns).toEqual(['Auto Review', 'Needs Input', 'Human Review', 'Merge Queue', 'Staging', 'Ready'])
   })
 

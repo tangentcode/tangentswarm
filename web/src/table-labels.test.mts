@@ -112,32 +112,32 @@ describe('the pills (#719)', () => {
     expect(h).toMatch(/<button type="button" class="lbl lbl-slow-track tv-lpill off" data-label="slow-track" aria-pressed="false"/)
     expect(h).toMatch(/<button type="button" class="lbl lbl-blocked tv-lpill" data-label="blocked" aria-pressed="true"/)
     expect(headbarHtml(t)).toContain('<div class="tv-labels"')
-    expect(tableHtml(t)).toMatch(/<th class="t ttl"><div class="tv-headbar">.*<div class="tv-labels".*<\/div>Ticket<\/th>/)
+    expect(tableHtml(t)).toMatch(/<th class="t tv-bar" colspan="4"><div class="tv-headbar">.*<div class="tv-labels".*<\/div><\/th><\/tr>.*<th class="t ttl">Ticket<\/th>/)
     expect(tableHtml(t)).toContain('2 rows are hidden by the label filter. Click a label pill above Ticket to change it.')
     const css = src('./style.css')
     expect(css).toMatch(/\.tv-labels \.tv-lpill\.off \{[^}]*background: transparent;/)
     expect(css).toMatch(/\.tv-labels \.tv-lpill \{[^}]*user-select: none;[^}]*-webkit-touch-callout: none;/)
   })
 
-  // Codex on #730: many labels (or many board tabs, or a narrow window) wrap onto more lines. The
+  // Codex on #730: many board tabs or tools (or a narrow window) wrap onto more lines. The
   // head bar must be in the flow of the head cell, so the head grows; an absolute head bar in a
   // head of fixed height would cover "Ticket" and the first rows. Neighbors: the board tabs and
   // the tools slot wrap in the same head bar, so the same rule covers them.
-  it('the head bar is in the flow, so wrapped pills or tabs make the head taller', () => {
+  it('the head bar is in the flow, so wrapped tabs or tools make the head taller; the pill box has one height (#1070)', () => {
     const css = src('./style.css')
     const rule = css.match(/^\.tv-headbar \{[^}]*\}/m)![0]
     expect(rule).toContain('position: static;')
     expect(rule).not.toMatch(/position: (absolute|fixed)/)
     expect(css).toMatch(/\.tv-labels \{[^}]*flex-wrap: wrap;/)
     expect(css).not.toMatch(/\.tv-table thead th \{[^}]*max-height/)
-    expect(css).not.toMatch(/\.tv-labels \{[^}]*max-height/)
+    // #1070: the number of labels does not change the height of the head; more lines scroll
+    expect(css).toMatch(/^\.tv-labels \{[^}]*[^-]height: \d+px;[^}]*overflow-y: auto;/m)
   })
 
-  // #731: in a narrow Ticket column the left part (board tabs, label pills) shrank to about 90px
-  // and the pills stacked one per line, while the right controls kept their full width. The bar
-  // must wrap the controls to a line below, the left part must keep its content width, and no
-  // pill or tab text may break inside the pill.
-  it('the head bar wraps the controls below instead of crushing the pills (#731)', () => {
+  // #731: in a narrow Ticket column the tabs and pills shrank to about 90px beside the controls,
+  // and the pills stacked one per line. Since #1070 the controls, the tabs and the pills each have
+  // the full width of the bar; the top line wraps, and no pill or tab text breaks inside the pill.
+  it('the head bar stacks its lines instead of crushing the pills (#731)', () => {
     const css = src('./style.css')
     const rule = (sel: string) => {
       const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -145,15 +145,11 @@ describe('the pills (#719)', () => {
       expect(m, sel).not.toBeNull()
       return m![0]
     }
-    expect(rule('.tv-headbar')).toContain('flex-wrap: wrap;')
-    const left = rule('.tv-headleft')
-    expect(left).not.toMatch(/min-width: 0/)
-    expect(left).toContain('flex: 1 1 max-content;')
-    expect(left).toContain('max-width: 100%;')
-    expect(rule('.tv-tabs-slot')).not.toMatch(/min-width: 0/)
+    expect(rule('.tv-headbar')).toContain('flex-direction: column;')
+    expect(rule('.tv-headtop')).toContain('flex-wrap: wrap;')
+    expect(rule('.tv-controls')).toContain('flex-wrap: wrap;')
     expect(rule('.tv-labels .tv-lpill')).toContain('white-space: nowrap;')
     expect(rule('.tv-tabs-slot .vtab')).toContain('white-space: nowrap;')
-    expect(rule('.tv-headright')).toContain('margin-left: auto;')
   })
 
   it('escapes a label in the pill', () => {
@@ -163,9 +159,9 @@ describe('the pills (#719)', () => {
     expect(h).toContain('data-label="&lt;x&gt;&quot;"')
   })
 
-  it('draws no pill row when no row has a label', () => {
+  it('draws an empty pill box when no row has a label, so the head keeps its height (#1070)', () => {
     const b = board('tangentcode/6', 'meth', [issue(1, [])])
-    expect(labelPillsHtml(buildTable([b], 'all', false, opts()))).toBe('')
+    expect(labelPillsHtml(buildTable([b], 'all', false, opts()))).toBe('<div class="tv-labels" role="group" aria-label="label filter"></div>')
   })
 })
 
