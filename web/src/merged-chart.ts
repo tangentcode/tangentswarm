@@ -10,6 +10,8 @@
 //   double-click (or "Reset") goes back to the default window. A click on a day bar shows the
 //   hours of that day.
 // - Hover a bar: its time, its total and the count of each repo.
+// - The total ("46 in 2d") is a button: it sends a 'merged-history' event, and main.ts opens or
+//   closes the list of the merged PRs (#1074, merged-history.ts).
 // - The bar size and Expand are kept in localStorage (STORE_KEY). The zoom is not kept.
 // The pure functions below (binsOf, zoomView, panView, ...) are tested in merged-chart.test.mts.
 
@@ -242,6 +244,7 @@ export class MergedChart extends HTMLElement {
   private bins: Bin[] = [];
   private colors = new Map<string, string>();
   private error = '';
+  private historyOpen = false;
   private offTz: (() => void) | null = null;
   private drag: { x: number; view: View; moved: boolean } | null = null;
 
@@ -313,6 +316,12 @@ export class MergedChart extends HTMLElement {
     this.render();
   }
 
+  // Whether the list of the merged PRs is open (#1074): the state of the total's button.
+  setHistoryOpen(open: boolean): void {
+    this.historyOpen = open;
+    this.querySelector('[data-act="history"]')?.setAttribute('aria-expanded', String(open));
+  }
+
   private save(): void { writePrefs(this.store(), { unit: this.unit, expanded: this.expanded }); }
 
   private width(): number {
@@ -321,10 +330,22 @@ export class MergedChart extends HTMLElement {
     return Math.max(120, Math.round(w || 600));
   }
 
+  // Each draw replaces the buttons (also the refresh of each minute): the one with the keyboard
+  // focus gets it back.
   render(): void {
+    const on = document.activeElement;
+    const act = on && this.contains(on) ? on.getAttribute('data-act') : null;
+    this.draw();
+    if (act) (this.querySelector(`[data-act="${act}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+  }
+
+  private draw(): void {
     const zone = esc(tzLabel());
-    const head = (total: string) => `<div class="mc-row"><span class="mc-title" title="PRs merged to the default branch, by repo (from the stored webhooks)">merged</span>`
-      + `<span class="mc-total">${total}</span><div class="mc-plot"></div>`
+    const head = (total: string, button = false) => `<div class="mc-row"><span class="mc-title" title="PRs merged to the default branch, by repo (from the stored webhooks)">merged</span>`
+      + (button
+        ? `<button type="button" class="mc-total" data-act="history" aria-haspopup="dialog" aria-expanded="${this.historyOpen}" aria-controls="merged-history" aria-label="merged ${total}: list the merged PRs" title="list the merged PRs by board">${total}</button>`
+        : `<span class="mc-total">${total}</span>`)
+      + `<div class="mc-plot"></div>`
       + `<span class="mc-ctl">`
       + `<button type="button" data-act="day" class="${this.unit === 'day' ? 'on' : ''}" title="one bar per ${zone} day">Day</button>`
       + `<button type="button" data-act="hour" class="${this.unit === 'hour' ? 'on' : ''}" title="one bar per ${zone} hour">Hour</button>`
@@ -344,7 +365,7 @@ export class MergedChart extends HTMLElement {
     const names = [...this.colors.keys()];
     const total = this.bins.reduce((s, b) => s + b.total, 0);
     const peak = Math.max(0, ...this.bins.map((b) => b.total));
-    this.innerHTML = head(`${total} in ${spanText(v)}`) + (this.expanded ? this.detailHtml(peak, names) : '')
+    this.innerHTML = head(`${total} in ${spanText(v)}`, true) + (this.expanded ? this.detailHtml(peak, names) : '')
       + '<div class="mc-tip" hidden></div>';
     const plot = this.querySelector('.mc-plot') as HTMLElement;
     const big = this.expanded ? (this.querySelector('.mc-big') as HTMLElement) : null;
@@ -394,6 +415,10 @@ export class MergedChart extends HTMLElement {
   };
 
   act(a: string): void {
+    if (a === 'history') {
+      this.dispatchEvent(new CustomEvent('merged-history', { bubbles: true }));
+      return;
+    }
     if (a === 'expand') {
       this.expanded = !this.expanded;
       this.save();

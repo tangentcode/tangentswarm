@@ -5,6 +5,7 @@ import { LOGOUT_PATH } from './site-login.ts';
 import { TABLE_HELP_HTML } from './table-help.ts';
 import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
 import { ICONS } from './head-icons.ts';
+import { MERGED_HISTORY_HTML } from './merged-history.ts';
 import { VIEW_MENU_HTML } from './view-menu.ts';
 // The Table view's own controls (Done window, Sort by) are in the head of the table, not in the
 // boards bar (tangentswarm #633): table-view.ts draws them.
@@ -47,6 +48,7 @@ export const SHELL_HTML = `
       <span id="boards-status" class="muted" hidden></span>
     </div>
   </div>
+  ${MERGED_HISTORY_HTML}
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">

@@ -230,6 +230,26 @@ describe('<merged-chart>', () => {
     expect(readPrefs(localStorage).expanded).toBe(true)
   })
 
+  it('the total is a button that asks for the list of merged PRs and does not change the chart (#1074)', () => {
+    const c = chart()
+    const data = {ok: true, generated_at: NOON, since: NOON - 90 * DAY, merges: [m(SW, 1, NOON - DAY)]}
+    c.update(data)
+    let asked = 0
+    c.addEventListener('merged-history', () => { asked++ })
+    const button = () => c.querySelector('.mc-total') as HTMLButtonElement
+    const view = c.currentView
+    expect(button().tagName).toBe('BUTTON')
+    button().click()
+    button().dispatchEvent(new MouseEvent('dblclick', {bubbles: true}))
+    expect(asked).toBe(1)
+    expect(c.currentView).toEqual(view)
+    c.setHistoryOpen(true)
+    button().focus()
+    c.update({...data, generated_at: NOON + 60})   // the refresh of each minute draws a new button
+    expect(document.activeElement).toBe(button())
+    expect(button().getAttribute('aria-expanded')).toBe('true')
+  })
+
   it('Hour switches to the hour bars of the last 48 hours', () => {
     const c = chart()
     c.update({ok: true, generated_at: NOON, since: NOON - 90 * DAY, merges: [m(SW, 1, NOON - 50 * HOUR), m(SW, 2, NOON - HOUR)]})
