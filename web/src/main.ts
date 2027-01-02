@@ -942,11 +942,11 @@ function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
 function tickAges() {
   if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
   const now = Date.now();
-  for (const el of tableEl.querySelectorAll('tr[data-key] .tkrow > .age')) {
+  for (const el of tableEl.querySelectorAll('tr[data-key] td > .age')) {
     const r = rowByKey(lastTable, el.closest('tr').dataset.key);
     if (r) el.outerHTML = ageCell(r, touched, now);
   }
-  for (const el of tableEl.querySelectorAll('tr[data-key] .tkrow > .cage')) {   // the hourglass (#812)
+  for (const el of tableEl.querySelectorAll('tr[data-key] td > .cage')) {   // the hourglass (#812)
     const r = rowByKey(lastTable, el.closest('tr').dataset.key);
     if (r) el.outerHTML = createdCell(r, now);
   }
@@ -1181,7 +1181,9 @@ function renderBoards() {
   const all = isAll(pick);
   const shown = d.boards.filter((b) => pickHas(pick, boardKeyOf(b)));
   const many = all || shown.length > 1;   // the shared layouts: swimlanes, or one set of columns
-  swimlanesWrapEl.hidden = !many;
+  // In the Table the toggle keeps its place when it has no use, so the other icons do not move (#1070).
+  swimlanesWrapEl.hidden = !many && boardsMode !== 'table';
+  swimlanesWrapEl.classList.toggle('unused', !many);
   swimlanesEl.checked = swimlanes;
   const paused = d.paused_until ? ` · GitHub board reads paused until ${fmtTime(d.paused_until * 1000)}` : '';
   const loaded = `loaded ${fmtTime(d.generated_at * 1000)} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
@@ -1189,9 +1191,11 @@ function renderBoards() {
     showEmptyEl.checked = tableOpts.showEmpty;
     showInteractiveEl.checked = tableOpts.showInteractive;
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched });
+    const pillScroll = tableEl.querySelector('.tv-labels')?.scrollTop || 0;
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
-    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched, Date.now(), (r) => whyCache.get(whyKey(r)));
+    tableEl.innerHTML = tableHtml(t, markCue, workersNow(), touched, Date.now(), (r) => whyCache.get(whyKey(r)), boardNotes(shown));
+    if (pillScroll) tableEl.querySelector('.tv-labels').scrollTop = pillScroll;   // a draw keeps the place in a long pill list
     colHover.refresh();
     placeBarItems(true);
     lastTable = t;
@@ -1323,7 +1327,7 @@ tableEl.addEventListener('click', (e) => {
   if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-key]');
   if (!tr || tr.classList.contains('session')) return;   // an interactive session (#895) has no popover and no events
-  if (e.target.closest('.tkrow > .age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
+  if (e.target.closest('td > .age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
   const popRow = tablePop && lastTable ? rowByKey(lastTable, tablePop.key) : null;
   if (popRow) whyCache.load(whyKey(popRow));   // a row that waits (#788): read why, unless fresh

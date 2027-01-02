@@ -516,9 +516,10 @@ const isTicket = (r: Row): boolean => r.kind !== 'pr' && r.kind !== 'session';
 
 // The table for a pick: "all", one board key, or a list of board keys (#637). The columns are the shared columns of all loaded
 // boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
-// or merged in the Done window), kept to the columns of the shown boards and the columns that a
-// mark on a shown row uses. "only": a column that a shown board lacks. With opts.showEmpty off
-// (the default, #665) a column that no row has a mark in is left out.
+// or merged in the Done window). They do not depend on the pick, so a change of the board moves
+// nothing (#1070). "only": a column that a shown board lacks. With opts.showEmpty off (the
+// default, #665) a column with no item on any loaded board is left out, but the columns of a
+// board with no row always stay, so an empty board has its full head.
 // A row whose marks are all in hidden columns is left out (#631). Swimlanes on: one group per
 // board when all or more than one board is picked, and for a board not picked that has a
 // search row. The rows are sorted by opts.sort in each group.
@@ -565,8 +566,9 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   // The columns: of the shown rows, the search's extra rows included.
   const all2 = rows.concat(extra);
   const used = new Set<string>();
-  for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
-  for (const r of all2) for (const m of r.marks) used.add(m.column);
+  for (const b of boards) for (const c of b.columns || []) used.add(columnOfStatus(c));
+  const all3 = all2.concat(ticketRows);   // the rows of the boards not picked too (#1070)
+  for (const r of all3) for (const m of r.marks) used.add(m.column);
   const isDone = (c: string): boolean => c.toLowerCase() === 'done';
   // Done goes last before the order is made, so a column that only a card has (sharedColumns puts
   // it after Done) also gets its place (#892).
@@ -574,15 +576,18 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const shared = columnOrder([...cols.filter((c) => !isDone(c)), ...cols.filter(isDone)]).filter((c) => used.has(c));
   const columns = shared.filter((c) => !isDone(c));
   // A mark in a column that no board lists (a card status the server did not add) still shows.
-  for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
+  for (const r of all3) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
   for (const c of shared) if (isDone(c)) columns.push(c);
-  for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
-  // Show empty columns off (#665): a column with no mark on any row is left out. The rows of a
+  for (const r of all3) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
+  // Show empty columns off (#665): a column with no mark on any row of any board is left out,
+  // unless a board with no row at all has it (#1070). The pick does not count. The rows of a
   // hidden (struck-out) column and the search's extra rows count, so their marks still show.
   // A soloed column (#666) always stays, so a Ctrl-click on its head can take it out of the solo.
   if (!o.showEmpty) {
     const marked = new Set<string>();
-    for (const r of all2) for (const m of r.marks) marked.add(m.column);
+    for (const r of all3) for (const m of r.marks) marked.add(m.column);
+    const filled = new Set(ticketRows.map((r) => r.board.key));
+    for (const b of boards) if (!filled.has(boardKeyOf(b))) for (const c of b.columns || []) marked.add(columnOfStatus(c));
     const keep = (c: string): boolean => marked.has(c) || soloed.has(c.toLowerCase());
     for (let i = columns.length - 1; i >= 0; i--) if (!keep(columns[i])) columns.splice(i, 1);
   }
@@ -1048,8 +1053,8 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const sess = r.session ? `<span class="lbl lone">interactive</span>${where ? ` <span class="muted small">${esc(where)}</span>` : ''}` : '';
   // A row click opens its popover (#638): main.ts finds the row by data-key. A session row has none.
   return `<tr class="row${r.session ? ' session' : ' clickable'}${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
-    // One column (#962): the ID, the hourglass, the stopwatch and the worker icon.
-    + `<td class="t tk"><div class="tkrow"><span class="id mono">${id}</span>${createdCell(r, now)}${ageCell(r, touched, now)}<span class="wk">${rowIcon(r, workers)}</span></div></td>`
+    // Four columns of a fixed width (#1070): the ID, the hourglass, the stopwatch and the worker icon.
+    + `<td class="t tid"><span class="id mono">${id}</span></td><td class="t tn">${createdCell(r, now)}</td><td class="t tn">${ageCell(r, touched, now)}</td><td class="t tn"><span class="wk">${rowIcon(r, workers)}</span></td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}${sess}</td></tr>`;
 }
 
@@ -1087,7 +1092,7 @@ export const rowByKey = (t: Table, key: string): Row | undefined => {
   return undefined;
 };
 
-// The sort head of one part of the ticket column (#962): a click sorts by it, a second click reverses the order.
+// The sort head of the ID, hourglass, stopwatch or worker column: a click sorts by it, a second click reverses the order.
 // html: the head's own content, already escaped. more: more tooltip text.
 function sortHead(t: Table, cls: string, key: SortKey, html: string, what: string, more = ''): string {
   const on = t.sort === key;
@@ -1097,8 +1102,7 @@ function sortHead(t: Table, cls: string, key: SortKey, html: string, what: strin
 // The label of a column head: the name, and the count in parentheses when the column has items (#633).
 export const colLabel = (t: Table, c: string): string => (t.counts[c] ? `${c} (${t.counts[c]})` : c);
 
-// The Table view's own controls (#631), in the empty top-right corner of the head (#633), so they
-// take no line of their own. The table is drawn again on each change: main.ts listens on the table.
+// The Table view's own controls (#631), at the start of the top line of the head (#1070). The table is drawn again on each change: main.ts listens on the table.
 export function controlsHtml(t: Table): string {
   const days = DONE_DAYS.map((d) => `<option value="${d}"${d === t.doneDays ? ' selected' : ''}>${d} ${d === 1 ? 'day' : 'days'}</option>`).join('');
   const sorts = SORTS.map(([k, x]) => `<option value="${k}"${k === t.sort ? ' selected' : ''}>${esc(x)}</option>`).join('');
@@ -1107,22 +1111,22 @@ export function controlsHtml(t: Table): string {
     + `<label class="toggle">Sort by <select id="table-sort">${sorts}</select></label></div>`;
 }
 
-// The top of the head above ID and Ticket (tangentswarm #663): the board tabs at the left, and
-// at the right the Done and Sort by menus with the Swimlanes toggle, Reload and the status line
-// under them. The table is drawn again on each change, so it has only empty slots: main.ts moves
+// The toolbar in the head (tangentswarm #663, #1070), above the hourglass, stopwatch, worker and
+// Ticket columns. Top line: the Done and Sort by menus, then the icons (Swimlanes, Reload, ...).
+// Then the board tabs, then the label pills. The table is drawn again on each change, so it has only empty slots: main.ts moves
 // the live elements of the boards bar (#board-tabs, #boards-tools) into them after each draw.
 export const TABS_SLOT = 'tv-tabs-slot';
 export const TOOLS_SLOT = 'tv-tools-slot';
 export function headbarHtml(t: Table): string {
-  return `<div class="tv-headbar"><div class="tv-headleft"><div class="${TABS_SLOT}"></div>${labelPillsHtml(t)}</div>`
-    + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`;
+  return `<div class="tv-headbar"><div class="tv-headtop">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div>`
+    + `<div class="${TABS_SLOT}"></div>${labelPillsHtml(t)}</div>`;
 }
 
-// The label filter pills (#719), under the board tabs. An off pill (its rows filtered out) is a
+// The label filter pills (#719), under the board tabs. With no label the box is still there, so
+// the head keeps its height (#1070). An off pill (its rows filtered out) is a
 // hollow outline. main.ts finds the pill by data-label.
 export function labelPillsHtml(t: Table): string {
   const labels = t.labels || [];
-  if (!labels.length) return '';
   const pills = labels.map((p) => {
     const tip = p.solo
       ? `${p.name}: only the rows with this label show. Click, Ctrl-click or long-press to end the focus`
@@ -1138,10 +1142,12 @@ export function labelPillsHtml(t: Table): string {
 // touched: the touch times of /status/api/touched (#664); null while they are not loaded.
 // why: the loaded /status/api/why answer of a row (#788), for the tooltips of its marks.
 export type WhyOf = (r: Row) => WhyState | undefined;
-export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf): string {
-  if (t.query && !t.matches && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 2;   // the ticket column (#962) and the title
+export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf, notes = ''): string {
+  // No row to show: the message is a row under the normal head (#1070).
+  const none = t.solo.length ? ''
+    : t.query && !t.matches ? `No ticket matches "${esc(t.query)}".`
+    : !t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows ? 'No open items.' : '';
+  const n = t.columns.length + 5;   // the ID, the hourglass, the stopwatch, the worker icon and the title
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   // A Ctrl-click or Cmd-click adds the column to the solo, or takes it out (#666, #882); so does a
@@ -1155,9 +1161,9 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
         : !soloed ? 'Ctrl-click (long-press on a phone) to add this column to the focus'
         : soloKeys.size > 1 ? 'Long-press or Ctrl-click to take it out of the focus, Escape to end the focus'
         : 'Long-press, Ctrl-click or Escape to end the focus');
-    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}"${toneAttr(c)} data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" rowspan="2" style="z-index:${3 + t.columns.length - i}"${toneAttr(c)} data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
-  const body = t.groups.map((g) => {
+  const body = none ? `<tr class="tv-hidden tv-none"><td colspan="${n}">${none}</td></tr>` : t.groups.map((g) => {
     const head = g.tag
       ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.tag.key === SESSION_TAG.key ? `${g.rows.length} ${g.rows.length === 1 ? 'session' : 'sessions'}` : `${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues`}</span></td></tr>`
       : '';
@@ -1168,15 +1174,25 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       + `${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. `
       + `<button type="button" class="tv-unsolo">End focus</button> (or press Escape). Ctrl-click or long-press a column label to add it or take it out.</td></tr>`
     : '';
-  const note = soloNote ? soloNote : t.query
+  const note = none ? '' : soloNote ? soloNote : t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
     : t.hiddenRows || t.labelRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${[
-      t.hiddenRows ? `${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.` : '',
+      t.hiddenRows ? `${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.filter((c) => t.counts[c]).join(', '))}. Click a struck-out column label to show them.` : '',
       t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (focus: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}<th class="t tk"><div class="tkrow">${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working" data-tone="active"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}</div></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  // The head has two rows (#1070): the toolbar is above the hourglass, stopwatch, worker and
+  // Ticket heads. The column labels and ID span both rows, so the labels lean over the ID column
+  // only. The widths are fixed (colgroup), so they do not depend on the rows.
+  const cols = `<colgroup>${'<col class="c-k">'.repeat(t.columns.length)}<col class="c-id"><col class="c-n"><col class="c-n"><col class="c-n"><col></colgroup>`;
+  const top = `<tr>${heads}<th class="t tid" rowspan="2">${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}</th><th class="t tv-bar" colspan="4">${headbarHtml(t)}</th></tr>`;
+  const sorts = `<tr class="tv-sorts"><th class="t tn">${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}</th>`
+    + `<th class="t tn">${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}</th>`
+    + `<th class="t tn">${sortHead(t, 'wk', 'worker', '<span class="wicon w-working" data-tone="active"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}</th><th class="t ttl">Ticket</th></tr>`;
+  // notes: HTML of the caller (a board that could not be read), the first row under the head.
+  const noteRow = notes ? `<tr class="tv-hidden"><td colspan="${n}">${notes}</td></tr>` : '';
+  return `<table class="tv-table" style="--cols:${t.columns.length}">${cols}<thead>${top}${sorts}</thead><tbody>${noteRow}${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';

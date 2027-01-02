@@ -181,7 +181,7 @@ move an issue card.
     the card.
   - On the left of each row is a matrix of narrow columns, one per board column, with the
     labels at an angle. The background of a label is a band with the same angle (#962). The columns are the shared columns of the loaded boards
-    (`board-lanes.ts`), kept to the ones the shown boards have or a square uses. A column that
+    (`board-lanes.ts`), for every pick (#1070, see "The layout" below). A column that
     the board of a row does not have is hatched on that row.
   - The issue has a square in its column. Each PR that closes the issue has a
     diamond in the PR's own column (a hollow diamond for a draft). The link comes from the
@@ -196,8 +196,8 @@ move an issue card.
     `card_icon` in config.toml can pick another shape (`square`, `triangle` or `play`).
   - The color of a square or diamond comes from its column (tangentswarm #782, #843): gold for
     Triage, Discuss, Needs Input and Human Review. The legend lists every color.
-  - The ticket column (tangentswarm #962) is one column with four parts: the ID, the hourglass, the
-    stopwatch and the worker icon. Each part has its own sort head.
+  - Right of the matrix are the ID, the hourglass, the stopwatch and the worker icon, each in a
+    column of its own with a fixed width and a sort head (tangentswarm #962, #1070), then the title.
   - The ID (tangentswarm #638) names each row by the short tag of its board and its
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
@@ -256,7 +256,7 @@ move an issue card.
     A click on a block or a legend pill limits the list to that span or phase, and a filter line
     says what it shows. A second click, "All phases", "clear filter" or Escape (before Escape
     closes the popup) clears it. Each event line has a square in the color of its phase.
-  - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is
+  - Sort (#631): the "Sort by" menu on the top line of the toolbar. Created (newest first) is
     the default, a fixed order, so a row does not jump on an update. Furthest along puts the
     rightmost mark first (a tie: the most recently moved). Recently moved or updated uses the
     item and content times of the row card and its linked PRs. ID is a natural sort: by board
@@ -278,8 +278,21 @@ move an issue card.
     their columns, and the table shows the union (tangentswarm #882). The same on a label in
     focus takes it out. Escape or the "End focus" button clears all of them. The rows that the
     filters normally hide show dimmed. The column focus is not stored.
-  - A column with no item is left out by default (tangentswarm #665). The "Show empty
-    columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
+  - The layout is the same for every board (tangentswarm #1070). The grid has the shared columns
+    of all loaded boards, also when one board is picked; a column that a picked board lacks has a
+    muted label and hatched cells. The column widths are fixed, and the title goes to the right
+    edge. So a click on another board tab moves no head, button or menu.
+  - The head always shows: the column labels, the ID, hourglass, stopwatch and worker heads,
+    Ticket and the toolbar. On an empty board, or when a search finds nothing, the message is a
+    row under the head. The error of a board that could not be read is a row there too.
+  - The toolbar starts at the left edge of the hourglass column. Top line: the Done and Sort by
+    menus, then the icons. Then the board tabs, then the label pills. The space above ID is for
+    the slanted column labels. The pill box is two lines high for any number of labels, and more
+    lines scroll in it. With one board picked, the Swimlanes icon is not visible, but its place stays.
+  - A column with no item on any loaded board is left out by default (tangentswarm #665, #1070).
+    The pick and the search do not count. The columns of a loaded board that has no row at all
+    always show, so an empty board has its full head. The "Show empty columns" toggle, next to
+    Swimlanes and shown only in the Table view, shows all columns.
     "Show interactive windows", "Show empty columns" and Swimlanes are small icons (#962); the
     tooltip of each says what it does.
   - Interactive windows have no row by default (tangentswarm #919). The "Show interactive
@@ -697,6 +710,7 @@ must pass `Host`.
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664; the hourglass column, #812),
 and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
 and `web/src/table-labels.test.mts` (the label filter pills above Ticket: hide, solo, outline when off, kept across a reload, #719),
+and `web/src/table-layout.test.mts` (the head of the Table view always renders and is the same for every board, #1070),
 and `web/server/card-labels.test.mts` and `web/src/label-pill.test.mts` (every GitHub label shows, with no allowlist, #871),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
